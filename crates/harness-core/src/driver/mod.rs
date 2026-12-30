@@ -2,13 +2,15 @@
 //!
 //! The kernel decides the agent's history rules, the order of everything it does, what stopped it
 //! and what becomes of an interrupt. A [`Driver`] tells it what happens and carries out the effects
-//! it answers with, before the lock is released. Nothing done under the lock waits, runs code of
-//! the agent's own, or takes the lock of an agent above this one; [`After`] holds what must wait
-//! until it is free.
+//! it answers with, before the lock is released. Nothing done under the lock waits, takes the lock
+//! of another agent, or runs code that is not core's, which may call back into the agent: a waker,
+//! the drop of a user's value, the message of a user's error. [`After`] holds what must wait until
+//! it is free.
 
 mod batch;
 mod pump;
 mod scopes;
+mod told;
 mod waiting;
 
 use std::collections::HashMap;
@@ -23,17 +25,19 @@ use harness_kernel::Cause;
 use harness_kernel::Effect;
 use harness_kernel::Entry;
 use harness_kernel::Input;
+use harness_kernel::Invalid;
 use harness_kernel::Item;
 use harness_kernel::Outcome as Done;
 use harness_kernel::Phase;
 use harness_kernel::Receive;
 use harness_kernel::Request;
+use harness_kernel::Rule;
+use harness_kernel::Source;
 use harness_kernel::State;
 use harness_kernel::Ticket;
 use harness_kernel::Written;
 use parking_lot::Mutex;
-use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
+use parking_lot::MutexGuard;
 use uuid::Uuid;
 
 pub(crate) use self::batch::Body;
@@ -47,6 +51,8 @@ pub(crate) use self::scopes::Held;
 pub(crate) use self::scopes::ROOT;
 pub(crate) use self::scopes::ScopeId;
 use self::scopes::Scopes;
+pub(crate) use self::scopes::Under;
+use self::told::Told;
 pub(crate) use self::waiting::Asked;
 use self::waiting::Waiter;
 pub(crate) use self::waiting::Waiting;
@@ -61,8 +67,11 @@ use crate::event::AgentSpawned;
 use crate::event::DeliveryDropped;
 use crate::event::DropReason;
 use crate::event::ModelCallFailed;
+use crate::foreign;
+use crate::foreign::Guarded;
 use crate::harness::LiveAgent;
 use crate::harness::LiveReservation;
+use crate::harness::Running;
 use crate::harness::RuntimeShared;
 use crate::id::AgentId;
 use crate::lineage::Lineage;
@@ -80,6 +89,9 @@ use crate::shape::Ids;
 use crate::spawn::Lifetime;
 use crate::subscription::Event;
 use crate::tool::ToolSet;
+use crate::watched::Signal;
+use crate::watched::Stop;
+use crate::watched::Watched;
 
 /// One agent, from the reservation of its inbox to its finish.
 pub(crate) struct Driver {
@@ -87,12 +99,13 @@ pub(crate) struct Driver {
     /// Names its inbox in a [`DeliveryId`].
     inbox: Uuid,
     pub(crate) rt: Arc<RuntimeShared>,
-    /// Cancelled once the agent is stopped, or its policy has returned.
-    pub(crate) stopped: CancellationToken,
-    /// Cancelled once nothing more happens to the agent, or its reservation is dropped.
-    pub(crate) over: CancellationToken,
+    /// Fires once the agent is stopped, or its policy has returned.
+    pub(crate) stopped: Arc<Stop>,
+    /// Fires once nothing more happens to the agent, or its reservation is dropped.
+    pub(crate) over: Signal,
     /// The agent's result, once it has finished.
-    finished: watch::Sender<Option<Result<Arc<Message>>>>,
+    finished: Watched<Option<Result<Arc<Message>>>>,
+    told: Arc<Told>,
     inner: Mutex<Inner>,
 }
 
@@ -113,8 +126,8 @@ pub(crate) struct Facts {
 
 /// What a start needs once the agent is journaled.
 pub(crate) struct Start {
-    pub(crate) policy: Arc<dyn Policy>,
-    pub(crate) session: Session,
+    pub(crate) policy: Guarded<Arc<dyn Policy>>,
+    pub(crate) session: Guarded<Session>,
     /// How many messages of the history the start brings.
     pub(crate) brought: usize,
 }
@@ -129,6 +142,7 @@ pub(crate) struct Launch {
     pub(crate) seed: Vec<Arc<Message>>,
     pub(crate) resumed: Option<Resumed>,
     pub(crate) live: LiveReservation,
+    pub(crate) running: Running,
 }
 
 /// What a resumed agent's journal holds.
@@ -150,6 +164,38 @@ pub(crate) struct Live {
     pub(crate) last_reply: Option<LastReply>,
     /// See [`Session::is_interrupted`].
     pub(crate) interrupted: bool,
+}
+
+impl Live {
+    /// Whether a session showing this shows `other` too.
+    pub(crate) fn shows(&self, other: &Self) -> bool {
+        let reply = |live: &Self| {
+            let reply = live.last_reply.as_ref();
+            reply.map(|reply| (Arc::as_ptr(&reply.outcome.message), reply.measures_context))
+        };
+        Arc::ptr_eq(&self.history, &other.history)
+            && self.interrupted == other.interrupted
+            && reply(self) == reply(other)
+    }
+}
+
+/// An error and its message, made before the agent's lock was taken: the error may be of a user's
+/// own type.
+#[derive(Clone)]
+struct Failure {
+    error: Error,
+    text: String,
+}
+
+impl Failure {
+    fn new(error: Error) -> Self {
+        Self { text: foreign::text(&error), error }
+    }
+
+    /// The same for an error that core made, which may be under the lock.
+    fn of_core(error: Error) -> Self {
+        Self::new(error)
+    }
 }
 
 /// What the pump has to do.
@@ -174,6 +220,8 @@ struct CallRun {
     scope: ScopeId,
     /// It was told to stop.
     cut: bool,
+    /// Its task was dropped.
+    lost: bool,
 }
 
 /// What a tool call returned: its content, and whether it is an error.
@@ -195,11 +243,13 @@ struct Inner {
     /// The text a model call had streamed when it ended.
     cut: HashMap<Ticket, String>,
     /// The error a middleware chain ended with.
-    failed: HashMap<Ticket, Error>,
-    returned: HashMap<(Ticket, CallId), Answer>,
+    failed: HashMap<Ticket, Failure>,
+    /// What calls returned, until it is written, each with the newest request there was by then.
+    returned: HashMap<(Ticket, CallId), (Answer, Ticket)>,
     recovered: HashMap<CallId, Answer>,
-    /// Requests that are answered, though what they brought may still be written.
-    abandoned: Vec<Ticket>,
+    /// Requests that are answered, though what they brought may still be written, each with the
+    /// newest request there was by then.
+    abandoned: Vec<(Ticket, Ticket)>,
     /// A write is in progress. While none is, none waits to be made.
     writing: bool,
     /// The number and turn of each model call that has not completed or failed.
@@ -223,13 +273,18 @@ struct Inner {
 
     /// Set when the agent starts.
     facts: Option<Arc<Facts>>,
+    told: Arc<Told>,
+    /// An agent is being launched here, or has been.
+    claimed: bool,
     start: Option<Box<Start>>,
     start_op: Ticket,
     /// The start's write has been asked for.
     start_written: bool,
+    /// The start was dropped before that.
+    given_up: bool,
     spawned: Option<AgentSpawned>,
     instructions: Option<Arc<Message>>,
-    recovery: CancellationToken,
+    recovery: Arc<Stop>,
     /// Its `AgentSpawned` is journaled, and it is not over.
     listed: bool,
     /// An agent that [`Cx::for_test`](crate::Cx::for_test) made. Its spawn is not journaled, and
@@ -237,16 +292,17 @@ struct Inner {
     test: bool,
     held: Option<Held>,
     reserved: Option<LiveReservation>,
+    running: Option<Running>,
 
     work: VecDeque<Work>,
     pump: Pump,
 
     /// The policy's result, and then the agent's.
-    result: Option<Result<Arc<Message>>>,
+    result: Option<Result<Arc<Message>, Failure>>,
     /// The write in progress is the agent's last.
     finishing: bool,
     /// The error of the first write that failed.
-    failure: Option<Error>,
+    failure: Option<Failure>,
     /// Nothing more happens to it.
     over: bool,
     /// Those who wait for its end have been told.
@@ -256,7 +312,8 @@ struct Inner {
 impl Driver {
     /// An agent that has not started. Its inbox takes deliveries.
     pub(crate) fn new(rt: Arc<RuntimeShared>, id: AgentId) -> Arc<Self> {
-        let stopped = CancellationToken::new();
+        let stopped = Arc::<Stop>::default();
+        let told = Arc::<Told>::default();
         let inbox_id = Uuid::now_v7();
         Arc::new_cyclic(|me| {
             let inner = Inner {
@@ -287,16 +344,20 @@ impl Driver {
                 live: Live::default(),
                 changes: Vec::new(),
                 facts: None,
+                told: told.clone(),
+                claimed: false,
                 start: None,
                 start_op: 0,
                 start_written: false,
+                given_up: false,
                 spawned: None,
                 instructions: None,
-                recovery: CancellationToken::new(),
+                recovery: Arc::default(),
                 listed: false,
                 test: false,
                 held: None,
                 reserved: None,
+                running: None,
                 work: VecDeque::new(),
                 pump: Pump::Idle,
                 result: None,
@@ -310,8 +371,9 @@ impl Driver {
                 inbox: inbox_id,
                 rt,
                 stopped,
-                over: CancellationToken::new(),
-                finished: watch::channel(None).0,
+                over: Signal::default(),
+                finished: Watched::new(None),
+                told,
                 inner: Mutex::new(inner),
             }
         })
@@ -403,9 +465,9 @@ impl Driver {
         self.input(Input::Stop(cause));
     }
 
-    /// [`stop`](Self::stop), from a change to the agent it belongs to.
-    fn stop_with(&self, cause: Cause, after: &mut After) {
-        self.inner.lock().input(Input::Stop(cause), after);
+    /// Stop the agent if something above it was stopped.
+    pub(crate) fn hear(&self, after: &mut After) {
+        self.inner.lock().hear(after);
     }
 
     /// Interrupt the agent's work, or the work that serves `delivery`.
@@ -474,7 +536,7 @@ impl Driver {
     /// What stopped the agent, if anything did.
     pub(crate) fn stop_cause(&self) -> Option<Cause> {
         self.with(|inner, after| {
-            inner.shut_down(after);
+            inner.hear(after);
             inner.state.stop()
         })
     }
@@ -514,9 +576,7 @@ impl Driver {
 
     /// The agent's result, once it has finished.
     pub(crate) async fn finished(&self) -> Result<Arc<Message>> {
-        let mut finished = self.finished.subscribe();
-        let result = finished.wait_for(Option::is_some).await.map(|result| result.clone());
-        result.ok().flatten().expect("the driver holds the sender")
+        self.finished.until(|result| result.clone()).await
     }
 
     /// The operation's middleware chain ended with `end`, which brings `bodies`, or with `error`.
@@ -527,9 +587,10 @@ impl Driver {
         ended: Result<Vec<Body>>,
         input: impl FnOnce(&mut Ids) -> Input,
     ) {
+        let ended = ended.map_err(Failure::new);
         self.with(|inner, after| {
             // First and once, since hearing of it forgets what no write is to use.
-            inner.shut_down(after);
+            inner.hear(after);
             match ended {
                 Ok(bodies) => _ = inner.given.insert(op, bodies.into()),
                 Err(error) => _ = inner.failed.insert(op, error),
@@ -551,60 +612,125 @@ impl Driver {
 
     /// The policy returned `result`, or panicked.
     fn returned(&self, result: Result<Arc<Message>>) {
+        let result = result.map_err(Failure::new);
         self.with(|inner, after| {
-            inner.result.get_or_insert(result);
+            match inner.result {
+                Some(_) => after.release(result),
+                None => inner.result = Some(result),
+            }
             inner.input(Input::Returned, after);
         });
     }
 
+    /// Whether its start was given up before anything of it was to be journaled.
+    pub(crate) fn is_given_up(&self) -> bool {
+        self.inner.lock().given_up
+    }
+
     /// Nothing more happens to the agent: release its id, fail the requests that wait on it, and
     /// tell those who wait for it.
-    pub(crate) fn end(self: &Arc<Self>) {
-        let ended = self.with(|inner, after| {
-            if std::mem::replace(&mut inner.ended, true) {
-                return None;
-            }
-            inner.over = true;
-            inner.listed = false;
-            inner.state_closed(after);
-            for (_, (call, turn)) in std::mem::take(&mut inner.model_calls) {
-                inner.model_call_failed(call, turn, &dropped_call(), after);
-            }
-            let ends = (inner.held.take(), inner.reserved.take(), inner.result.clone());
-            Some((ends, inner.start.take()))
+    fn end(self: &Arc<Self>) {
+        let mut after = After::default();
+        self.end_with(&mut after);
+        after.run();
+    }
+
+    /// The same, for an inbox no agent has taken. Does nothing to another.
+    pub(crate) fn end_unstarted(self: &Arc<Self>) {
+        let mut after = After::default();
+        let unstarted = self.inner.lock();
+        if unstarted.state.phase() == Phase::New {
+            self.end_locked(unstarted, &mut after);
+        }
+        after.run();
+    }
+
+    /// The same, for an agent that [`Cx::for_test`](crate::Cx::for_test) made. Its sub-agents are
+    /// told to stop.
+    pub(crate) fn end_test(self: &Arc<Self>) {
+        self.with(|inner, after| {
+            inner.hear(after);
+            inner.scopes.stop(ROOT, Cause::ParentFinished, after);
         });
-        let Some(((held, reserved, result), start)) = ended else { return };
+        self.end();
+    }
+
+    pub(crate) fn end_with(self: &Arc<Self>, after: &mut After) {
+        self.end_locked(self.inner.lock(), after);
+    }
+
+    fn end_locked(self: &Arc<Self>, mut inner: MutexGuard<'_, Inner>, after: &mut After) {
+        if std::mem::replace(&mut inner.ended, true) {
+            return;
+        }
+        inner.over = true;
+        inner.listed = false;
+        inner.state_closed(after);
+        for (_, (call, turn)) in std::mem::take(&mut inner.model_calls) {
+            inner.model_call_failed(call, turn, &dropped_call(), after);
+        }
+        let result = inner.result.clone().unwrap_or_else(|| Err(ended_without_result()));
+        let (reserved, held) = (inner.reserved.take(), inner.held.take());
+        after.release(inner.start.take());
+        after.release_running(inner.running.take());
+        drop(inner);
         // Before anyone learns of the end, so that they can resume it.
-        self.rt.router.unregister(self.id);
-        self.over.cancel();
+        after.release(self.rt.router.retire(self, || {}));
         drop(reserved);
-        drop(held);
-        self.finished.send_replace(Some(result.unwrap_or_else(|| Err(ended_without_result()))));
-        // Last, since dropping a policy may panic.
-        drop(start);
+        after.release_held(held);
+        self.over.fire(after);
+        self.finished.change(after, |finished| {
+            finished.get_or_insert(result.map_err(|failure| failure.error));
+        });
+    }
+
+    /// End an inbox reserved while its agent is finished without running, and publish `finished`,
+    /// which says so and is journaled. Its id is free for whoever sees that.
+    pub(crate) fn finish_unstarted(self: &Arc<Self>, finished: Arc<Event>) {
+        self.with(|inner, after| {
+            inner.state_closed(after);
+            let route = self.rt.router.retire(self, || self.rt.events.queue(finished, after));
+            after.release(route);
+        });
     }
 }
 
-fn ended_without_result() -> Error {
+fn ended_without_result() -> Failure {
+    Failure::of_core(lost_task())
+}
+
+/// The error of an agent whose task its executor dropped.
+fn lost_task() -> Error {
     Error::AgentTaskFailed("the agent's task ended without a result".into())
 }
 
 /// The error of a request whose future was dropped, which only a model call's events show.
-fn dropped_call() -> Error {
-    Error::Failed("the call was dropped before it ended".into())
+fn dropped_call() -> Failure {
+    Failure::of_core(Error::Failed("the call was dropped before it ended".into()))
 }
 
 impl Inner {
-    /// Tell the kernel of a shutdown it has not heard of. The runtime's flag is what orders a
-    /// shutdown among everything else that happens to its agents.
-    fn shut_down(&mut self, after: &mut After) {
-        if self.rt.is_shutting_down() && self.state.stop().is_none() {
-            self.step(Input::Stop(Cause::ShutDown), after);
+    /// Tell the kernel of a stop from above that it has not heard of. What the agent was told, and
+    /// the runtime's flag, are what order such a stop among everything else that happens to it.
+    fn hear(&mut self, after: &mut After) {
+        if self.state.stop().is_some() {
+            return;
+        }
+        let cause = if self.state.phase() == Phase::New {
+            // What stops a launch leaves the inbox for another.
+            self.rt.is_shutting_down().then_some(Cause::ShutDown)
+        } else if self.rt.is_shutting_down() {
+            Some(self.told.cause_in_shutdown())
+        } else {
+            self.told.cause()
+        };
+        if let Some(cause) = cause {
+            self.step(Input::Stop(cause), after);
         }
     }
 
     fn input(&mut self, input: Input, after: &mut After) {
-        self.shut_down(after);
+        self.hear(after);
         self.step(input, after);
     }
 
@@ -623,12 +749,19 @@ impl Inner {
                 self.perform(effect, after);
             }
         }
-        if !self.writing {
-            self.cut.clear();
-            self.returned.clear();
-            for op in std::mem::take(&mut self.abandoned) {
-                self.forget(op, &dropped_call(), after);
-            }
+    }
+
+    /// Request `op` is being written. Writes are made in the order they are asked for, and what an
+    /// answered request or an ended call still has to write has been asked for. So what was kept
+    /// for one that ended before `op` was made is of no more use.
+    fn forget_before(&mut self, op: Ticket, after: &mut After) {
+        self.returned.retain(|_, (_, newest)| *newest >= op);
+        let (kept, over) = std::mem::take(&mut self.abandoned)
+            .into_iter()
+            .partition(|(_, newest): &(Ticket, Ticket)| *newest >= op);
+        self.abandoned = kept;
+        for (abandoned, _) in over {
+            self.forget(abandoned, &dropped_call(), after);
         }
     }
 
@@ -640,7 +773,7 @@ impl Inner {
         after: &mut After,
     ) -> Ticket {
         // First, so that the request's ticket is still the next one when the kernel sees it.
-        self.shut_down(after);
+        self.hear(after);
         self.ticket += 1;
         let op = self.ticket;
         self.waiting.insert(op, Waiter::new(asked));
@@ -652,82 +785,89 @@ impl Inner {
         op
     }
 
-    /// See [`Driver::launch`].
+    /// Start the agent. A start the kernel refuses changes nothing here.
     fn launch(&mut self, launch: Launch, after: &mut After) -> Result<Ticket> {
-        if self.ended && self.state.phase() == Phase::New {
-            // Only a shutdown ends an inbox that is still reserved.
+        self.hear(after);
+        if self.state.stop().is_some() {
             after.release(launch);
             return Err(Error::ShutDown);
         }
-        if self.state.phase() != Phase::New {
-            after.release(launch);
-            return Err(Error::InvalidSpawn(format!(
-                "reserved inbox {} already belongs to an agent",
-                self.id
-            )));
-        }
-        let Launch { facts, start, spawned, keep_parked, seed, resumed, live } = launch;
-        if keep_parked {
-            self.keep_parked(after);
-        }
-        self.facts = Some(facts);
-        self.start = Some(Box::new(start));
-        self.spawned = Some(spawned);
-        self.reserved = Some(live);
-        let mut entries = None;
-        if let Some(resumed) = resumed {
-            self.ids = resumed.ids;
-            let history = Arc::new(resumed.history);
-            self.live = Live { history, last_reply: resumed.last_reply, ..Live::default() };
-            self.instructions = resumed.instructions;
-            entries = Some(resumed.entries);
-        }
-        let shapes = self.ids.shapes(&seed);
-        let bodies = seed.into_iter().map(Body::Message).collect();
-        self.start_op = self.ticket + 1;
-        let input = |op, _: &mut Ids| match entries {
-            None => Input::Spawn { op, seed: shapes },
-            Some(journal) => Input::Resume { op, journal, seed: shapes },
-        };
-        let op = self.ask(Asked::Start, bodies, input, after);
-        if self.state.phase() != Phase::New {
-            return Ok(op);
-        }
-        let refused = self.waiting.remove(&op).and_then(|waiter| waiter.reply);
-        after.release(self.start.take());
-        after.release(self.reserved.take());
-        after.release(self.facts.take());
-        self.live = Live::default();
-        Err(refused.and_then(Result::err).unwrap_or(Error::Closed))
-    }
-
-    /// Have the kernel keep parked calls. What has reached the agent's inbox so far does not depend
-    /// on it.
-    fn keep_parked(&mut self, after: &mut After) {
-        let stop = self.state.stop();
-        let closed = self.state.is_inbox_closed();
-        let mut state = State::new(true);
+        let Launch { facts, start, spawned, keep_parked, seed, resumed, live, running } = launch;
+        // The kernel is asked with a state apart, which holds what has reached the inbox so far.
+        let mut state = State::new(keep_parked);
         for _ in &self.inbox {
             harness_kernel::step(&mut state, Input::Deliver);
         }
-        if closed {
+        if self.state.is_inbox_closed() {
             harness_kernel::step(&mut state, Input::CloseInbox);
         }
-        self.state = state;
-        if let Some(cause) = stop {
-            self.step(Input::Stop(cause), after);
+        let op = self.ticket + 1;
+        let (mut ids, mut restored, mut instructions) = (Ids::default(), Live::default(), None);
+        let input = match resumed {
+            None => Input::Spawn { op, seed: ids.shapes(&seed) },
+            Some(resumed) => {
+                ids = resumed.ids;
+                restored.history = Arc::new(resumed.history);
+                restored.last_reply = resumed.last_reply;
+                instructions = resumed.instructions;
+                Input::Resume { op, journal: resumed.entries, seed: ids.shapes(&seed) }
+            }
+        };
+        let effects = harness_kernel::step(&mut state, input);
+        if state.phase() == Phase::New {
+            after.release((facts, start, live));
+            after.release_running(Some(running));
+            let refused = effects.into_iter().find_map(|effect| match effect {
+                Effect::Reply { reply, .. } => reply.err(),
+                _ => None,
+            });
+            return Err(match refused {
+                Some(harness_kernel::Error::Invalid(invalid)) => {
+                    let open = state.history().open();
+                    broken_rule(Some(Asked::Start), invalid, || ids.names(open))
+                }
+                _ => Error::Closed,
+            });
         }
+        self.state = state;
+        self.ticket = op;
+        self.ids = ids;
+        self.live = restored;
+        self.instructions = instructions;
+        self.facts = Some(facts);
+        self.start = Some(Box::new(start));
+        self.start_op = op;
+        self.spawned = Some(spawned);
+        self.reserved = Some(live);
+        self.running = Some(running);
+        self.waiting.insert(op, Waiter::new(Asked::Start));
+        if !seed.is_empty() {
+            self.given.insert(op, seed.into_iter().map(Body::Message).collect());
+        }
+        for effect in effects {
+            self.perform(effect, after);
+        }
+        self.settle(after);
+        Ok(op)
     }
 
     fn perform(&mut self, effect: Effect, after: &mut After) {
         match effect {
             Effect::Write(items) => {
                 self.writing = true;
+                let newest = items.iter().filter_map(|item| match item.source {
+                    Source::Given(op) | Source::Interrupt(op) | Source::Cut(op) => Some(op),
+                    Source::Returned { dispatch, .. } => Some(dispatch),
+                    _ => None,
+                });
+                if let Some(newest) = newest.max() {
+                    self.forget_before(newest, after);
+                }
                 let starts = matches!(items[..], [Item { entry: Entry::Spawned { .. }, .. }, ..]);
                 if self.test && starts {
                     self.owed.push_back(Input::Written(Written::Durable));
                 } else {
-                    let batch = self.batch(items);
+                    let batch = self.batch(items, after);
                     self.push_work(Work::Write(batch), after);
                 }
             }
@@ -740,16 +880,16 @@ impl Inner {
                 }
             }
             Effect::Recover(call) => self.push_work(Work::Recover(call), after),
-            Effect::StopRecovery => after.cancel(self.recovery.clone()),
+            Effect::StopRecovery => self.recovery.fire(after),
             Effect::Run(op) => {
                 let scope = self.scopes.open(ROOT);
                 match self.waiting.get_mut(&op) {
                     Some(waiter) => {
                         self.chains.insert(op, scope);
-                        waiter.run = Some((scope, self.scopes.token(scope)));
+                        waiter.run = Some((scope, self.scopes.stop_of(scope)));
                         after.wake(waiter.waker.take());
                     }
-                    None => self.scopes.leave(scope, after),
+                    None => self.leave(scope, after),
                 }
             }
             Effect::Abort { op, cause } => {
@@ -759,7 +899,7 @@ impl Inner {
             }
             Effect::StartCall { dispatch, call } => {
                 let scope = self.scopes.open(ROOT);
-                self.calls.insert((dispatch, call), CallRun { scope, cut: false });
+                self.calls.insert((dispatch, call), CallRun { scope, cut: false, lost: false });
                 self.push_work(Work::Call { dispatch, call }, after);
             }
             Effect::AbortCall { dispatch, call, cause } => {
@@ -789,7 +929,7 @@ impl Inner {
         let asked = self.waiting.get(&op).map(|waiter| waiter.asked);
         let dropped = reply == Err(harness_kernel::Error::Dropped);
         let reply = reply.map_err(|error| self.error(op, asked, error));
-        self.failed.remove(&op);
+        after.release(self.failed.remove(&op));
         self.chains.remove(&op);
         if op == self.start_op
             && reply.is_ok()
@@ -799,41 +939,45 @@ impl Inner {
         }
         // What a dropped request brought may be in a write that waits for the one in progress.
         if dropped && self.writing && self.given.contains_key(&op) {
-            self.abandoned.push(op);
+            self.abandoned.push((op, self.ticket));
         } else {
             let ended = reply.as_ref().err().cloned().unwrap_or_else(dropped_call);
             self.forget(op, &ended, after);
         }
         if let Some(waiter) = self.waiting.get_mut(&op) {
-            waiter.reply = Some(reply);
+            waiter.reply = Some(reply.map_err(|failure| failure.error));
             after.wake(waiter.waker.take());
         }
     }
 
     /// Nothing more is written for `op`. A model call that has not completed failed with `error`.
-    fn forget(&mut self, op: Ticket, error: &Error, after: &mut After) {
+    fn forget(&mut self, op: Ticket, error: &Failure, after: &mut After) {
         self.given.remove(&op);
+        self.cut.remove(&op);
         if let Some((call, turn)) = self.model_calls.remove(&op) {
             self.model_call_failed(call, turn, error, after);
         }
     }
 
     /// `error`, the answer to what `asked` made, as core reports it.
-    fn error(&mut self, op: Ticket, asked: Option<Asked>, error: harness_kernel::Error) -> Error {
+    fn error(&mut self, op: Ticket, asked: Option<Asked>, error: harness_kernel::Error) -> Failure {
         use harness_kernel::Error as Kernel;
-        match error {
+        Failure::of_core(match error {
+            Kernel::Failed => {
+                let failed = self.failed.remove(&op);
+                return failed.unwrap_or_else(|| Failure::of_core(Error::Cancelled));
+            }
+            Kernel::Journal | Kernel::AlreadyJournaled | Kernel::Stale => {
+                let broken = || Error::Journal("a write broke a rule of the history".into());
+                return self.failure.get_or_insert_with(|| Failure::of_core(broken())).clone();
+            }
+            Kernel::Dropped => return dropped_call(),
             Kernel::Invalid(invalid) => self.invalid(op, asked, invalid),
             Kernel::Stopped(cause) if asked == Some(Asked::Start) => {
                 crate::error::CancelCause::from(cause).into()
             }
             Kernel::Stopped(_) | Kernel::CallOver => Error::Cancelled,
             Kernel::Interrupted => Error::Interrupted,
-            Kernel::Failed => self.failed.remove(&op).unwrap_or(Error::Cancelled),
-            Kernel::Journal | Kernel::AlreadyJournaled | Kernel::Stale => self
-                .failure
-                .get_or_insert_with(|| Error::Journal("a write broke a rule of the history".into()))
-                .clone(),
-            Kernel::Dropped => dropped_call(),
             Kernel::Closed | Kernel::UsedTicket => Error::Closed,
             Kernel::NotKept => Error::Failed(
                 "the agent does not keep parked calls: see `Agent::keep_parked_calls`".into(),
@@ -842,41 +986,24 @@ impl Inner {
             Kernel::UnknownDelivery => {
                 Error::Failed("the agent's inbox never held this delivery".into())
             }
-        }
+        })
     }
 
-    fn invalid(&self, op: Ticket, asked: Option<Asked>, invalid: harness_kernel::Invalid) -> Error {
-        if invalid.rule == harness_kernel::Rule::CheckpointOpen
+    fn invalid(&self, op: Ticket, asked: Option<Asked>, invalid: Invalid) -> Error {
+        if invalid.rule == Rule::CheckpointOpen
             && let Some(Body::Context(messages)) = self.given.get(&op).and_then(VecDeque::front)
         {
             let open = unanswered(messages).into_iter().map(|tool_use| tool_use.id.clone());
             return Error::UnansweredToolUses(open.collect());
         }
-        let open = self.state.history().open();
-        let why = crate::shape::broken(invalid.rule);
-        if invalid.rule == harness_kernel::Rule::Unanswered && !open.is_empty() {
-            return Error::UnansweredToolUses(self.ids.names(open));
-        }
-        match asked {
-            Some(Asked::Start) => Error::InvalidSpawn(format!(
-                "message {} of the messages it starts with cannot be appended: {why}",
-                invalid.at
-            )),
-            Some(Asked::Checkpoint | Asked::Context) => {
-                Error::Failed(format!("invalid context checkpoint: {why}"))
-            }
-            Some(Asked::Call | Asked::Sample) => {
-                Error::Failed(format!("invalid model reply: {why}"))
-            }
-            Some(Asked::Interrupt) => Error::Failed(format!("invalid interrupt note: {why}")),
-            _ => Error::Failed(format!("the message cannot be appended: {why}")),
-        }
+        broken_rule(asked, invalid, || self.ids.names(self.state.history().open()))
     }
 
     /// The future waiting for `op` was dropped.
     fn dropped(&mut self, op: Ticket, after: &mut After) {
         if op == self.start_op && !self.start_written {
             // Nothing is journaled, so the agent is left as it was.
+            self.given_up = true;
             self.input(Input::Stop(Cause::Cancelled), after);
         }
         self.input(Input::Drop(op), after);
@@ -918,10 +1045,10 @@ impl Inner {
         &mut self,
         call: u64,
         turn: Option<u32>,
-        error: &Error,
+        error: &Failure,
         after: &mut After,
     ) {
-        let error = error.to_string();
+        let error = error.text.clone();
         self.emit(ModelCallFailed { agent: self.id, call, turn, error }, after);
     }
 
@@ -932,5 +1059,33 @@ impl Inner {
             Pump::Idle => {}
         }
         self.work.push_back(work);
+    }
+}
+
+/// The error of what `asked` made, which breaks a rule. `open` names the tool uses that have no
+/// results.
+fn broken_rule(
+    asked: Option<Asked>,
+    invalid: Invalid,
+    open: impl FnOnce() -> Vec<String>,
+) -> Error {
+    if invalid.rule == Rule::Unanswered {
+        let open = open();
+        if !open.is_empty() {
+            return Error::UnansweredToolUses(open);
+        }
+    }
+    let why = crate::shape::broken(invalid.rule);
+    match asked {
+        Some(Asked::Start) => Error::InvalidSpawn(format!(
+            "message {} of the messages it starts with cannot be appended: {why}",
+            invalid.at
+        )),
+        Some(Asked::Checkpoint | Asked::Context) => {
+            Error::Failed(format!("invalid context checkpoint: {why}"))
+        }
+        Some(Asked::Call | Asked::Sample) => Error::Failed(format!("invalid model reply: {why}")),
+        Some(Asked::Interrupt) => Error::Failed(format!("invalid interrupt note: {why}")),
+        _ => Error::Failed(format!("the message cannot be appended: {why}")),
     }
 }

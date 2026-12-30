@@ -3,10 +3,12 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use common::Eager;
 use common::Gate;
 use common::brief;
@@ -19,6 +21,7 @@ use common::tool;
 use common::waiting;
 use futures::FutureExt;
 use futures::executor::block_on;
+use futures::future::Either;
 use harness_core::Agent;
 use harness_core::AgentId;
 use harness_core::CancelCause;
@@ -27,7 +30,12 @@ use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Lifetime;
 use harness_core::Message;
+use harness_core::Outcome;
 use harness_core::ToolValue;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::ModelCall;
+use harness_core::middleware::ModelCallReq;
+use harness_core::middleware::Next;
 use harness_core::text_content;
 use harness_testing::MemoryJournal;
 use harness_testing::Step;
@@ -190,6 +198,33 @@ fn a_tree_that_is_cancelled_finishes_as_cancelled() {
     }
 }
 
+/// Whichever comes first at an agent is what stops all below it.
+#[test]
+fn a_cancel_and_a_shutdown_at_once_leave_no_cancelled_agent_below_a_shut_down_one() {
+    for round in 0..5 * ROUNDS {
+        let (harness, journal) = harness();
+        let root = block_on(harness.spawn(tree(2, 2)).execute()).unwrap();
+        wait_for_waiting(&harness, 7);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_micros(10 * (round as u64 % 10)));
+                root.cancel();
+            });
+            scope.spawn(|| block_on(harness.shutdown()));
+        });
+        let causes: HashMap<_, _> = finishes(&journal).into_iter().map(|f| (f.0, f.1)).collect();
+        assert_eq!(causes.len(), 7);
+        for record in journal.records() {
+            if let Event::AgentSpawned(spawned) = &*record.event
+                && let Some(parent) = spawned.lineage.parent()
+                && causes[&parent] == Some(CancelCause::ShutDown)
+            {
+                assert_eq!(causes[&spawned.agent], Some(CancelCause::ShutDown), "{causes:?}");
+            }
+        }
+    }
+}
+
 /// An agent that joins a sub-agent, which waits for input, in a tool call.
 fn joining(lifetime: Lifetime) -> Agent {
     let join = tool("join", move |_, cx| {
@@ -215,6 +250,80 @@ fn a_shutdown_stops_the_sub_agents_of_a_call_as_shut_down() {
             harness.shutdown().await;
         });
         check_causes(&journal, 20, CancelCause::ShutDown);
+    }
+}
+
+/// The call ends as soon as the shutdown has stopped the sub-agent it joins, and so stops the
+/// others, which the shutdown may not have reached.
+#[test]
+fn a_call_that_a_shutdown_ends_stops_its_other_sub_agents_as_shut_down() {
+    for _ in 0..ROUNDS {
+        let (harness, journal) = harness();
+        block_on(async {
+            let join = tool("join", |_, cx| {
+                async move {
+                    let child = || Agent::new(provider([]), waiting());
+                    let joined = cx.spawn(child(), Lifetime::Call).execute().await?;
+                    for _ in 0..3 {
+                        cx.spawn(child(), Lifetime::Call).execute().await?;
+                    }
+                    joined.join().await?;
+                    Ok(ToolValue::text("joined"))
+                }
+                .boxed()
+            });
+            let agent = looping([calls("join", &["a"])]).tool(join);
+            harness.spawn(agent).prompt("go").execute().await.unwrap();
+            wait_for_waiting(&harness, 4);
+            harness.shutdown().await;
+        });
+        check_causes(&journal, 5, CancelCause::ShutDown);
+    }
+}
+
+/// The policy drops its model call as soon as the shutdown has stopped the sub-agent it joins.
+#[test]
+fn a_call_dropped_in_a_shutdown_stops_its_sub_agents_as_shut_down() {
+    struct Spawns;
+
+    #[async_trait]
+    impl Middleware<ModelCall> for Spawns {
+        async fn handle(
+            &self,
+            req: ModelCallReq,
+            _: Next<ModelCall>,
+        ) -> harness_core::Result<Outcome> {
+            for _ in 0..3 {
+                let child = Agent::new(provider([]), waiting());
+                req.cx.spawn(child, Lifetime::Call).execute().await?;
+            }
+            std::future::pending().await
+        }
+    }
+
+    for _ in 0..ROUNDS {
+        let (harness, journal) = harness();
+        block_on(async {
+            let policy = policy(|session| {
+                async move {
+                    let request = session.build_request().await?;
+                    let child = Agent::new(provider([]), waiting());
+                    let child = session.cx().spawn(child, Lifetime::Agent).execute().await?;
+                    let call = session.call(request).boxed();
+                    let error = match futures::future::select(child.join().boxed(), call).await {
+                        Either::Left((joined, _)) => joined.unwrap_err(),
+                        Either::Right(_) => unreachable!("it never ends"),
+                    };
+                    Err(error)
+                }
+                .boxed()
+            });
+            let agent = Agent::new(provider([]), policy).layer_model(Arc::new(Spawns));
+            harness.spawn(agent).prompt("go").execute().await.unwrap();
+            wait_for_waiting(&harness, 4);
+            harness.shutdown().await;
+        });
+        check_causes(&journal, 5, CancelCause::ShutDown);
     }
 }
 

@@ -147,6 +147,7 @@ mod error;
 pub mod event;
 mod event_json;
 mod executor;
+mod foreign;
 mod harness;
 mod id;
 mod journal;
@@ -162,6 +163,7 @@ mod spawn;
 mod subscription;
 mod terminal;
 mod tool;
+mod watched;
 
 pub use agent::Agent;
 pub use agent::AgentHandle;

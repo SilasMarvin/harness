@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use harness_kernel::Cause;
 use parking_lot::RwLock;
-use tokio_util::sync::CancellationToken;
 
 use crate::ask::Wait;
 use crate::ask::Waits;
@@ -18,6 +17,7 @@ use crate::id::AgentId;
 use crate::mailbox::Delivery;
 use crate::mailbox::DeliveryId;
 use crate::mailbox::EndpointInbox;
+use crate::watched::Signal;
 
 tokio::task_local! {
     /// The agent whose policy, or one of whose tool calls, runs on this task: its requests made
@@ -54,8 +54,8 @@ impl Route {
         queued.map_err(|_| Error::Unreachable(id))
     }
 
-    /// Cancelled once nothing is behind the route to answer a request.
-    pub(crate) fn over(&self) -> &CancellationToken {
+    /// Fires once nothing is behind the route to answer a request.
+    pub(crate) fn over(&self) -> &Signal {
         match self {
             Route::Agent(driver) => &driver.over,
             Route::Endpoint(inbox) => &inbox.over,
@@ -87,11 +87,25 @@ impl Router {
         }
     }
 
-    /// Remove the route for `id`, if any.
+    /// Remove the route of the endpoint at `id`.
     pub(crate) fn unregister(&self, id: AgentId) {
         let removed = self.routes.write().remove(&id);
         // Dropped only now that the lock is free.
         drop(removed);
+    }
+
+    /// Remove `driver`'s route, unless its id is another's by now, and `publish` its end before
+    /// anyone can register the id again: whoever sees the end finds the id free, and whatever
+    /// happens next under the id is published after it.
+    pub(crate) fn retire(&self, driver: &Driver, publish: impl FnOnce()) -> Option<Route> {
+        let mut routes = self.routes.write();
+        let its = |route: &Route| matches!(route, Route::Agent(at) if std::ptr::eq(&**at, driver));
+        let retired = match routes.get(&driver.id).is_some_and(its) {
+            true => routes.remove(&driver.id),
+            false => None,
+        };
+        publish();
+        retired
     }
 
     /// The route for `id`. Fails with [`Error::Unreachable`] when there is none.
@@ -143,10 +157,7 @@ impl Router {
         for route in self.all() {
             if let Route::Agent(driver) = route {
                 driver.stop(Cause::ShutDown);
-                // A stopped agent cannot start any more.
-                if !driver.is_started() {
-                    driver.end();
-                }
+                driver.end_unstarted();
             }
         }
     }

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::Weak;
 
 use futures::stream::BoxStream;
 use parking_lot::Mutex;
@@ -308,23 +309,30 @@ impl AgentUsage {
 pub(crate) struct UsageMeter {
     own: Mutex<AgentUsage>,
     with_descendants: Mutex<AgentUsage>,
-    parent: Option<Arc<UsageMeter>>,
+    /// The ancestors' meters, nearest first. One goes with its agent and the last handle to read
+    /// it.
+    ancestors: Vec<Weak<UsageMeter>>,
 }
 
 impl UsageMeter {
-    /// A meter that also counts into `parent`'s descendants.
-    pub(crate) fn new(parent: Option<Arc<UsageMeter>>) -> Self {
+    /// A meter that also counts into `parent`'s descendants, and those of `parent`'s ancestors.
+    pub(crate) fn new(parent: Option<&Arc<UsageMeter>>) -> Self {
         let zero = || Mutex::new(AgentUsage::default());
-        Self { own: zero(), with_descendants: zero(), parent }
+        let ancestors = parent.map_or_else(Vec::new, |parent| {
+            // Only those that something can still read, so that a long line of agents which each
+            // spawn the next does not add up.
+            let above = parent.ancestors.iter().filter(|meter| meter.strong_count() > 0);
+            std::iter::once(Arc::downgrade(parent)).chain(above.cloned()).collect()
+        });
+        Self { own: zero(), with_descendants: zero(), ancestors }
     }
 
     /// Count one model call that used `usage`.
     pub(crate) fn add(&self, usage: Usage) {
         self.own.lock().add(usage);
-        let mut meter = Some(self);
-        while let Some(at) = meter {
-            at.with_descendants.lock().add(usage);
-            meter = at.parent.as_deref();
+        self.with_descendants.lock().add(usage);
+        for ancestor in self.ancestors.iter().filter_map(Weak::upgrade) {
+            ancestor.with_descendants.lock().add(usage);
         }
     }
 

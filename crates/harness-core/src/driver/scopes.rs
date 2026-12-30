@@ -11,15 +11,18 @@ use std::task::Poll;
 use std::task::Waker;
 
 use harness_kernel::Cause;
-use tokio_util::sync::CancellationToken;
+use harness_kernel::Phase;
+use uuid::Uuid;
 
 use super::Driver;
+use super::Inner;
 use super::Launch;
 use super::Waiting;
 use crate::after::After;
 use crate::error::CancelCause;
 use crate::error::Error;
-use crate::id::AgentId;
+use crate::harness::RuntimeShared;
+use crate::watched::Stop;
 
 /// Names a scope of one agent. A scope inside another has the greater id.
 pub(crate) type ScopeId = u64;
@@ -35,7 +38,7 @@ pub(super) struct Scopes {
 
 struct Scope {
     parent: Option<ScopeId>,
-    token: CancellationToken,
+    stop: Arc<Stop>,
     stopped: Option<Cause>,
     /// What it holds that has not ended, that of the scopes inside it included.
     held: usize,
@@ -50,10 +53,10 @@ struct Scope {
 }
 
 impl Scope {
-    fn new(parent: Option<ScopeId>, token: CancellationToken, stopped: Option<Cause>) -> Self {
+    fn new(parent: Option<ScopeId>, stop: Arc<Stop>, stopped: Option<Cause>) -> Self {
         Self {
             parent,
-            token,
+            stop,
             stopped,
             held: 0,
             inside: 0,
@@ -65,9 +68,9 @@ impl Scope {
 }
 
 impl Scopes {
-    /// The root scope alone, which `token` stops.
-    pub(super) fn new(token: CancellationToken) -> Self {
-        Self { open: BTreeMap::from([(ROOT, Scope::new(None, token, None))]), next: ROOT + 1 }
+    /// The root scope alone, whose stop fires `stop`.
+    pub(super) fn new(stop: Arc<Stop>) -> Self {
+        Self { open: BTreeMap::from([(ROOT, Scope::new(None, stop, None))]), next: ROOT + 1 }
     }
 
     /// Open a scope inside `parent`, which is open.
@@ -76,7 +79,9 @@ impl Scopes {
         self.next += 1;
         let outer = self.get(parent);
         outer.inside += 1;
-        let scope = Scope::new(Some(parent), outer.token.child_token(), outer.stopped);
+        // Inside a stopped scope, it has that scope's stop, which has fired.
+        let stop = if outer.stopped.is_some() { outer.stop.clone() } else { Arc::default() };
+        let scope = Scope::new(Some(parent), stop, outer.stopped);
         self.open.insert(id, scope);
         id
     }
@@ -85,8 +90,9 @@ impl Scopes {
         self.open.get_mut(&id).expect("a scope stays open while something refers to it")
     }
 
-    pub(super) fn token(&mut self, id: ScopeId) -> CancellationToken {
-        self.get(id).token.clone()
+    /// What fires when scope `id` stops.
+    pub(super) fn stop_of(&mut self, id: ScopeId) -> Arc<Stop> {
+        self.get(id).stop.clone()
     }
 
     pub(super) fn is_empty(&self, id: ScopeId) -> bool {
@@ -101,11 +107,7 @@ impl Scopes {
     /// Stop scope `id`, the scopes inside it, and the sub-agents of each, for `cause`. A scope
     /// already stopped keeps its cause, and so do its sub-agents.
     pub(super) fn stop(&mut self, id: ScopeId, cause: Cause, after: &mut After) {
-        let Some(scope) = self.open.get(&id) else { return };
-        if scope.stopped.is_none() {
-            after.cancel(scope.token.clone());
-        }
-        let mut stopped = vec![id];
+        let mut stopped = Vec::new();
         for (inner, scope) in self.open.range_mut(id..) {
             if *inner != id && !scope.parent.is_some_and(|parent| stopped.contains(&parent)) {
                 continue;
@@ -113,8 +115,10 @@ impl Scopes {
             stopped.push(*inner);
             if scope.stopped.is_none() {
                 scope.stopped = Some(cause);
+                scope.stop.fire(after);
                 for agent in &scope.agents {
-                    agent.stop_with(cause, after);
+                    agent.told.tell(cause);
+                    after.hear(agent.clone());
                 }
             }
         }
@@ -143,8 +147,8 @@ impl Scopes {
         self.forget(id);
     }
 
-    /// Stop scope `id`, whose guard is gone, and forget it once it is empty.
-    pub(super) fn leave(&mut self, id: ScopeId, after: &mut After) {
+    /// See [`Inner::leave`].
+    fn leave(&mut self, id: ScopeId, after: &mut After) {
         self.stop(id, Cause::Cancelled, after);
         self.get(id).left = true;
         self.forget(id);
@@ -167,36 +171,70 @@ impl Scopes {
     }
 }
 
-/// Something under a scope that has not ended: a sub-agent, one being spawned, or an invoked tool
-/// call. The scope closes only once this is dropped.
-pub(crate) struct Held {
+/// A scope an agent is about to be spawned under. It does not keep the scope from closing.
+pub(crate) struct Under {
     driver: Arc<Driver>,
     scope: ScopeId,
-    token: CancellationToken,
-    /// The sub-agent, once it has started.
-    agent: Option<AgentId>,
+    stop: Arc<Stop>,
+}
+
+impl Under {
+    /// The agent whose scope it is.
+    pub(crate) fn driver(&self) -> &Arc<Driver> {
+        &self.driver
+    }
+
+    /// Fires when the scope stops.
+    pub(crate) fn stopped(&self) -> Arc<Stop> {
+        self.stop.clone()
+    }
+}
+
+/// Something under a scope that has not ended: a sub-agent or an invoked tool call. The scope
+/// closes only once this is dropped.
+pub(crate) struct Held(Option<Hold>);
+
+struct Hold {
+    driver: Arc<Driver>,
+    scope: ScopeId,
+    /// The sub-agent, by its inbox.
+    agent: Option<Uuid>,
 }
 
 impl Held {
-    /// The token that is cancelled when the scope stops.
-    pub(crate) fn token(&self) -> &CancellationToken {
-        &self.token
+    pub(crate) fn release(mut self, after: &mut After) {
+        if let Some(hold) = self.0.take() {
+            hold.release(after);
+        }
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.driver.with(|inner, after| {
+        if let Some(hold) = self.0.take() {
+            let mut after = After::default();
+            hold.release(&mut after);
+            after.run();
+        }
+    }
+}
+
+impl Hold {
+    fn release(self, after: &mut After) {
+        {
+            let mut inner = self.driver.inner.lock();
             if let Some(agent) = self.agent {
                 let agents = &mut inner.scopes.get(self.scope).agents;
-                if let Some(at) = agents.iter().position(|other| other.id == agent) {
+                if let Some(at) = agents.iter().position(|other| other.inbox == agent) {
                     after.release(agents.swap_remove(at));
                 }
             }
             inner.scopes.release(self.scope, after);
+            inner.lost_calls_ended();
             inner.children_closed();
             inner.settle(after);
-        });
+        }
+        after.release(self.driver);
     }
 }
 
@@ -218,14 +256,20 @@ impl CallScope {
 
     /// Stop the scope and wait until all it holds has ended.
     pub(crate) async fn close(self) {
-        self.driver.stop_scope(self.id, Cause::Cancelled);
+        self.driver.with(|inner, after| {
+            // First, since what stopped the agent is what stops the scope then.
+            inner.hear(after);
+            inner.scopes.stop(self.id, Cause::Cancelled, after);
+        });
         poll_fn(|cx| {
+            let waker = cx.waker().clone();
             self.driver.with(|inner, after| {
                 let scope = inner.scopes.get(self.id);
                 if scope.held == 0 {
+                    after.release_waker(Some(waker));
                     return Poll::Ready(());
                 }
-                after.release(scope.closer.replace(cx.waker().clone()));
+                after.release_waker(scope.closer.replace(waker));
                 Poll::Pending
             })
         })
@@ -235,75 +279,233 @@ impl CallScope {
 
 impl Drop for CallScope {
     fn drop(&mut self) {
-        self.driver.with(|inner, after| inner.scopes.leave(self.id, after));
+        self.driver.with(|inner, after| inner.leave(self.id, after));
+    }
+}
+
+/// An inbox claimed for the agent about to be launched there. Dropping it leaves the inbox as it
+/// was if the launch failed.
+struct Claim<'a>(&'a Driver);
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.0.inner.lock();
+        if inner.state.phase() == Phase::New {
+            inner.claimed = false;
+            self.0.told.forget();
+        }
+    }
+}
+
+impl Inner {
+    /// Stop scope `id`, whose guard is gone, and forget it once it is empty.
+    pub(super) fn leave(&mut self, id: ScopeId, after: &mut After) {
+        // First, since what stopped the agent is what stops the scope then.
+        self.hear(after);
+        self.scopes.leave(id, after);
+    }
+
+    /// Fails with what stopped `scope`, if it is stopped.
+    fn check_open(&mut self, scope: ScopeId, after: &mut After) -> Result<(), Cause> {
+        self.hear(after);
+        match self.scopes.stopped(scope) {
+            // A forgotten scope does not know that a shutdown ended the agent it was in.
+            Some(cause) => Err(self.state.stop().unwrap_or(cause)),
+            None => Ok(()),
+        }
     }
 }
 
 impl Driver {
-    fn stop_scope(&self, scope: ScopeId, cause: Cause) {
-        self.with(|inner, after| inner.scopes.stop(scope, cause, after));
+    /// Name `scope` as the one an agent is to be spawned under. Fails with what stopped it if it is
+    /// stopped.
+    pub(crate) fn under(self: &Arc<Self>, scope: ScopeId) -> Result<Under, Cause> {
+        self.with(|inner, after| {
+            inner.check_open(scope, after)?;
+            let stop = inner.scopes.stop_of(scope);
+            Ok(Under { driver: self.clone(), scope, stop })
+        })
     }
 
-    /// Keep `scope` from closing. Fails with what stopped it if it is stopped.
+    /// Keep `scope` from closing for a tool call. Fails with what stopped it if it is stopped.
     pub(crate) fn hold(self: &Arc<Self>, scope: ScopeId) -> Result<Held, Cause> {
-        let token = self.with(|inner, after| {
-            inner.shut_down(after);
-            if let Some(cause) = inner.scopes.stopped(scope) {
-                // A forgotten scope does not know that a shutdown ended the agent it was in.
-                return Err(inner.state.stop().unwrap_or(cause));
-            }
+        self.with(|inner, after| {
+            inner.check_open(scope, after)?;
             inner.scopes.hold(scope);
-            Ok(inner.scopes.token(scope))
-        })?;
-        Ok(Held { driver: self.clone(), scope, token, agent: None })
+            Ok(Held(Some(Hold { driver: self.clone(), scope, agent: None })))
+        })
     }
 
-    /// Start the agent as `launch` describes, under the scope that `held` holds. What answers the
-    /// request is the end of its spawn or resume. A failure here changes nothing: the agent can be
-    /// started another time.
+    /// Put `agent`, which is claimed, under `scope`. A stop of the scope reaches it from now on.
+    fn adopt(self: &Arc<Self>, scope: ScopeId, agent: &Arc<Driver>) -> Result<Held, Cause> {
+        self.with(|inner, after| {
+            inner.check_open(scope, after)?;
+            inner.scopes.hold(scope);
+            agent.told.under(&self.told);
+            inner.scopes.get(scope).agents.push(agent.clone());
+            let agent = Some(agent.inbox);
+            Ok(Held(Some(Hold { driver: self.clone(), scope, agent })))
+        })
+    }
+
+    /// Claim the inbox for an agent to be launched by `rt`. Fails if it is taken.
+    fn claim(&self, rt: &Arc<RuntimeShared>) -> Result<Claim<'_>, Error> {
+        if !Arc::ptr_eq(&self.rt, rt) {
+            return Err(Error::InvalidSpawn(format!(
+                "inbox {} is reserved in another harness",
+                self.id
+            )));
+        }
+        let mut inner = self.inner.lock();
+        if inner.claimed {
+            return Err(Error::InvalidSpawn(format!(
+                "reserved inbox {} already belongs to an agent",
+                self.id
+            )));
+        }
+        inner.claimed = true;
+        Ok(Claim(self))
+    }
+
+    /// Start the agent as `launch` describes, in `rt` and under `under`. What answers the request
+    /// is the end of its spawn or resume. A failure here changes nothing: the agent can be started
+    /// another time.
     pub(crate) fn launch(
         self: &Arc<Self>,
+        rt: &Arc<RuntimeShared>,
         launch: Launch,
-        held: Option<Held>,
+        under: Option<Under>,
     ) -> Result<Waiting, Error> {
-        let op = match held {
-            None => self.with(|inner, after| inner.launch(launch, after)),
-            Some(mut held) => held.driver.clone().with(|outer, after| {
-                // Under the parent's lock, so that a stop of the scope finds the agent there or
-                // is seen here.
-                let started = match outer.scopes.stopped(held.scope) {
-                    Some(cause) => {
-                        after.release(launch);
-                        Err(CancelCause::from(outer.state.stop().unwrap_or(cause)).into())
-                    }
-                    None => {
-                        let mut inner = self.inner.lock();
-                        inner.launch(launch, after)
-                    }
-                };
-                match started {
-                    Ok(op) => {
-                        outer.scopes.get(held.scope).agents.push(self.clone());
-                        held.agent = Some(self.id);
-                        self.inner.lock().held = Some(held);
-                        Ok(op)
-                    }
-                    Err(error) => {
-                        after.release(held);
-                        Err(error)
-                    }
-                }
-            }),
-        };
-        op.map(|op| Waiting::new(self.clone(), op))
+        // Three steps, each under one agent's lock alone. The inbox is claimed first, so that the
+        // parent never takes on an agent that is already another's, or itself.
+        let _claim = self.claim(rt)?;
+        let held = under.map(|under| under.driver.adopt(under.scope, self));
+        self.launch_held(launch, held.transpose().map_err(CancelCause::from)?)
     }
 
-    /// Open a scope inside `scope`, which `held` keeps open.
-    pub(crate) fn open_scope(self: &Arc<Self>, held: &Held) -> (CallScope, CancellationToken) {
-        let (id, token) = self.with(|inner, _| {
-            let id = inner.scopes.open(held.scope);
-            (id, inner.scopes.token(id))
+    /// The last step. What `held` keeps open may have been stopped since it was taken.
+    fn launch_held(
+        self: &Arc<Self>,
+        launch: Launch,
+        mut held: Option<Held>,
+    ) -> Result<Waiting, Error> {
+        let op = self.with(|inner, after| {
+            if let Some(cause) = self.told.cause() {
+                after.release(launch);
+                return Err(Error::from(CancelCause::from(cause)));
+            }
+            let op = inner.launch(launch, after)?;
+            inner.held = held.take();
+            Ok(op)
+        })?;
+        Ok(Waiting::new(self.clone(), op))
+    }
+
+    /// Open a scope inside `scope`, which something it holds keeps open.
+    pub(crate) fn open_scope(self: &Arc<Self>, scope: ScopeId) -> (CallScope, Arc<Stop>) {
+        let (id, stop) = self.with(|inner, _| {
+            let id = inner.scopes.open(scope);
+            (id, inner.scopes.stop_of(id))
         });
-        (CallScope::new(self.clone(), id), token)
+        (CallScope::new(self.clone(), id), stop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use futures::stream::BoxStream;
+
+    use super::*;
+    use crate::AgentId;
+    use crate::Cx;
+    use crate::Harness;
+    use crate::Lifetime;
+    use crate::Lineage;
+    use crate::Message;
+    use crate::ModelParams;
+    use crate::ModelRequest;
+    use crate::NoopJournal;
+    use crate::Policy;
+    use crate::Provider;
+    use crate::ProviderEvent;
+    use crate::Session;
+    use crate::driver::Start;
+    use crate::event::AgentSpawned;
+    use crate::foreign::Guarded;
+    use crate::middleware::Next;
+    use crate::terminal::ContextUpdateTerminal;
+    use crate::terminal::ModelCallTerminal;
+
+    struct Nothing;
+
+    #[async_trait]
+    impl Policy for Nothing {
+        fn name(&self) -> std::borrow::Cow<'static, str> {
+            "Nothing".into()
+        }
+
+        async fn run(&self, _: &mut Session) -> crate::Result<Arc<Message>> {
+            unreachable!("it is stopped first")
+        }
+    }
+
+    impl Provider for Nothing {
+        fn model(&self) -> &str {
+            "nothing"
+        }
+
+        fn complete(&self, _: ModelRequest) -> BoxStream<'static, ProviderEvent> {
+            unreachable!("it is stopped first")
+        }
+    }
+
+    fn launch(rt: &Arc<RuntimeShared>, child: &Arc<Driver>, cx: &Cx) -> Launch {
+        let session = Session::new(
+            Cx::for_agent(child, cx.facts()),
+            Arc::new(Nothing),
+            ModelParams::default(),
+            Next::new(Arc::new([]), Arc::new(ContextUpdateTerminal)),
+            Next::new(Arc::new([]), Arc::new(ModelCallTerminal)),
+        );
+        let spawned = AgentSpawned {
+            agent: child.id,
+            lineage: Lineage::root(),
+            policy: "Nothing".into(),
+            name: None,
+            resumed: false,
+            after: None,
+            tool_use: None,
+            lifetime: Some(Lifetime::Agent),
+        };
+        Launch {
+            facts: cx.facts().clone(),
+            start: Start {
+                policy: Guarded::new(Arc::new(Nothing)),
+                session: Guarded::new(session),
+                brought: 0,
+            },
+            spawned,
+            keep_parked: false,
+            seed: Vec::new(),
+            resumed: None,
+            live: rt.reserve_live().0,
+            running: rt.track(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_reaches_a_sub_agent_that_is_not_launched_yet() {
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
+        let (rt, cx) = (&harness.shared, Cx::for_test(&harness));
+        let child = Driver::new(rt.clone(), AgentId::new());
+        let claim = child.claim(rt).unwrap_or_else(|_| panic!("it is free"));
+        let held = cx.driver().adopt(ROOT, &child).unwrap_or_else(|_| panic!("it runs"));
+        cx.driver().stop(Cause::Cancelled);
+        let launched = child.launch_held(launch(rt, &child, &cx), Some(held));
+        assert!(matches!(launched, Err(Error::Cancelled)));
+        drop(claim);
+        assert!(!child.is_started());
+        assert!(cx.driver().inner.lock().scopes.is_empty(ROOT), "its parent waits for nothing");
     }
 }
