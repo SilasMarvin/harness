@@ -37,11 +37,13 @@ use harness_core::Events;
 use harness_core::Executor;
 use harness_core::Harness;
 use harness_core::Journal;
+use harness_core::Lifetime;
 use harness_core::Message;
 use harness_core::Policy;
 use harness_core::Record;
 use harness_core::TokioExecutor;
 use harness_core::ToolError;
+use harness_core::ToolSet;
 use harness_core::ToolValue;
 use harness_core::event::CustomEvent;
 use harness_core::middleware::Middleware;
@@ -289,6 +291,47 @@ async fn an_agent_that_has_finished_emits_nothing() {
         assert_eq!(seen.iter().filter(|tag| *tag == "custom").count(), 1, "{seen:?}");
         assert_eq!(seen.last().unwrap() == "agent_finished", !fails, "{seen:?}");
     }
+}
+
+/// `Error::Closed` names what returns it once an agent has finished, and what else its `Cx` does.
+#[tokio::test]
+async fn what_the_cx_of_a_finished_agent_still_does() {
+    let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
+    let kept = Arc::new(Mutex::new(None::<Cx>));
+    let keep = kept.clone();
+    let keeps = policy(move |session| {
+        *keep.lock().unwrap() = Some(session.cx().clone());
+        async { done() }.boxed()
+    });
+    let handle = harness.spawn(Agent::new(provider([]), keeps)).execute().await.unwrap();
+    handle.join().await.unwrap();
+    let cx = kept.lock().unwrap().take().unwrap();
+    let endpoint = harness.endpoint();
+
+    assert!(matches!(cx.record(&Mark).await, Err(Error::Closed)));
+    assert!(matches!(cx.emit(&Mark), Err(Error::Closed)));
+    let asked = cx.request(endpoint.id(), text_content("late"), Duration::MAX).await;
+    assert!(matches!(asked, Err(Error::Closed)), "{asked:?}");
+    assert!(matches!(cx.wait_for_delivery().await, Err(Error::Closed)));
+    assert!(endpoint.try_recv().unwrap().is_none(), "the request was not sent");
+
+    cx.send(endpoint.id(), text_content("late")).unwrap();
+    assert_eq!(endpoint.recv().await.unwrap().text(), "late");
+    cx.reserve_inbox_at(AgentId::new()).unwrap();
+    let detached = cx.spawn(looping([Step::text("on its own")]), Lifetime::Detached).prompt("go");
+    let detached = detached.execute().await.unwrap();
+    assert_eq!(detached.join().await.unwrap().text(), "on its own");
+
+    let spawned = cx.spawn(looping([]), Lifetime::Agent).execute().await;
+    assert!(matches!(spawned, Err(Error::Cancelled)), "{:?}", spawned.err());
+    let tools = Arc::new(ToolSet::new(vec![common::ok_tool()]).unwrap());
+    let invoked = cx.invoke_tool(tools, "ok", serde_json::json!({})).await;
+    assert!(matches!(invoked, Err(ToolError::Cancelled(_))), "{invoked:?}");
+    let me = cx.agent_id();
+    for own in [cx.close_inbox(me), cx.cancel(me), cx.interrupt(me, None)] {
+        assert!(matches!(own, Err(Error::Unreachable(id)) if id == me), "{own:?}");
+    }
+    harness.shutdown().await;
 }
 
 /// Emits a [`Mark`] each time it is woken.
