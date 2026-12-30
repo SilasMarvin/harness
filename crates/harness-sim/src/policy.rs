@@ -196,7 +196,7 @@ impl Moves {
             Move::StepAndWatch(wait) => {
                 let request = self.call(agent, "build_request", session.build_request()).await?;
                 let cx = session.cx().clone();
-                let watch = race(cx.wait_for_delivery(), world.wait(*wait));
+                let watch = race(self.call(agent, WAIT, cx.wait_for_delivery()), world.wait(*wait));
                 let step = self.call(agent, "step", session.step(request, self.at_once));
                 futures::join!(step, watch).0?;
             }
@@ -222,8 +222,9 @@ impl Moves {
             }
             Move::Compact => self.compact(session).await?,
             Move::CompactAndWatch(wait) => {
+                let agent = session.cx().agent_id();
                 let cx = session.cx().clone();
-                let watch = race(cx.wait_for_delivery(), world.wait(*wait));
+                let watch = race(self.call(agent, WAIT, cx.wait_for_delivery()), world.wait(*wait));
                 futures::join!(self.compact(session), watch).0?;
             }
             Move::IgnoreInterrupts => {}
