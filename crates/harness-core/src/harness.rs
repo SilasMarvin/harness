@@ -12,6 +12,7 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::executor::Executor;
 use crate::executor::TokioExecutor;
+use crate::foreign::Shared;
 use crate::foreign::discard;
 use crate::id::AgentId;
 use crate::journal::Journal;
@@ -20,6 +21,7 @@ use crate::lineage::Lineage;
 use crate::mailbox::Endpoint;
 use crate::mailbox::InboxReservation;
 use crate::middleware::ContextUpdate;
+use crate::middleware::Layer;
 use crate::middleware::Middleware;
 use crate::middleware::ModelCall;
 use crate::middleware::Spawn;
@@ -37,10 +39,10 @@ use crate::watched::Signal;
 use crate::watched::Watched;
 
 pub(crate) struct RuntimeShared {
-    pub(crate) spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
-    pub(crate) model_mw: Vec<Arc<dyn Middleware<ModelCall>>>,
-    pub(crate) context_mw: Vec<Arc<dyn Middleware<ContextUpdate>>>,
-    pub(crate) tool_mw: Vec<Arc<dyn Middleware<ToolCall>>>,
+    pub(crate) spawn_mw: Vec<Layer<Spawn>>,
+    pub(crate) model_mw: Vec<Layer<ModelCall>>,
+    pub(crate) context_mw: Vec<Layer<ContextUpdate>>,
+    pub(crate) tool_mw: Vec<Layer<ToolCall>>,
     pub(crate) spawn_terminal: Arc<dyn Terminal<Spawn>>,
     pub(crate) model_terminal: Arc<dyn Terminal<ModelCall>>,
     pub(crate) tool_terminal: Arc<dyn Terminal<ToolCall>>,
@@ -225,8 +227,8 @@ impl Harness {
     /// [`NoopJournal`](crate::NoopJournal) to journal nothing, so that nothing can be resumed.
     pub fn builder(journal: Arc<dyn Journal>) -> HarnessBuilder {
         HarnessBuilder {
-            journal,
-            executor: Arc::new(TokioExecutor),
+            journal: Shared::new(journal),
+            executor: Shared::new(Arc::new(TokioExecutor)),
             spawn_mw: Vec::new(),
             model_mw: Vec::new(),
             context_mw: Vec::new(),
@@ -323,8 +325,10 @@ impl Harness {
     ///
     /// Waits without a timeout for every agent that has started and every journal write already
     /// asked for. A policy must stop on cancellation; a journal append that never returns blocks
-    /// shutdown. A spawn, resume or [`abandon`](Self::abandon) that has not come that far is not
-    /// waited for, polled or not: it journals nothing and fails with [`Error::ShutDown`].
+    /// shutdown, and so does a policy, tool or middleware of one of these agents that awaits it: it
+    /// waits for itself, and neither returns. A spawn, resume or [`abandon`](Self::abandon) that
+    /// has not come that far is not waited for, polled or not: it journals nothing and fails
+    /// with [`Error::ShutDown`].
     ///
     /// Shutdown is not a cancel: an agent it stops reports
     /// [`CancelCause::ShutDown`](crate::CancelCause::ShutDown) from
@@ -355,48 +359,48 @@ impl Drop for Harness {
 
 /// Configures a [`Harness`].
 pub struct HarnessBuilder {
-    journal: Arc<dyn Journal>,
-    executor: Arc<dyn Executor>,
-    spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
-    model_mw: Vec<Arc<dyn Middleware<ModelCall>>>,
-    context_mw: Vec<Arc<dyn Middleware<ContextUpdate>>>,
-    tool_mw: Vec<Arc<dyn Middleware<ToolCall>>>,
+    journal: Shared<dyn Journal>,
+    executor: Shared<dyn Executor>,
+    spawn_mw: Vec<Layer<Spawn>>,
+    model_mw: Vec<Layer<ModelCall>>,
+    context_mw: Vec<Layer<ContextUpdate>>,
+    tool_mw: Vec<Layer<ToolCall>>,
 }
 
 impl HarnessBuilder {
     /// Wrap every agent's spawn chain in `m`. Earlier layers run outside later ones.
     pub fn layer_spawn(mut self, m: Arc<dyn Middleware<Spawn>>) -> Self {
-        self.spawn_mw.push(m);
+        self.spawn_mw.push(Layer::new(m));
         self
     }
 
     /// Wrap every agent's model-call chain in `m`. Earlier layers run outside later ones.
     pub fn layer_model(mut self, m: Arc<dyn Middleware<ModelCall>>) -> Self {
-        self.model_mw.push(m);
+        self.model_mw.push(Layer::new(m));
         self
     }
 
     /// Wrap every agent's context chain in `m`, run by `Session::build_request`. Earlier layers
     /// run outside later ones.
     pub fn layer_context(mut self, m: Arc<dyn Middleware<ContextUpdate>>) -> Self {
-        self.context_mw.push(m);
+        self.context_mw.push(Layer::new(m));
         self
     }
 
     /// Wrap every agent's tool-call chain in `m`. Earlier layers run outside later ones.
     pub fn layer_tool(mut self, m: Arc<dyn Middleware<ToolCall>>) -> Self {
-        self.tool_mw.push(m);
+        self.tool_mw.push(Layer::new(m));
         self
     }
 
     /// Run the runtime's tasks and timers on `executor` rather than on Tokio.
     pub fn executor(mut self, executor: Arc<dyn Executor>) -> Self {
-        self.executor = executor;
+        self.executor = Shared::new(executor);
         self
     }
 
-    /// Start the runtime. Must be called within a Tokio runtime, unless it has another
-    /// [`executor`](Self::executor).
+    /// Start the runtime. Unless it has another [`executor`](Self::executor), its futures must be
+    /// polled in a Tokio runtime; see [`TokioExecutor`].
     pub fn build(self) -> Harness {
         let model_mw = self.model_mw;
         let spawn_mw = self.spawn_mw;
@@ -415,7 +419,7 @@ impl HarnessBuilder {
             events,
             live_agents,
             stopping: Signal::default(),
-            journal: parking_lot::RwLock::new(self.journal),
+            journal: parking_lot::RwLock::new(self.journal.into_inner()),
             router: Arc::new(Router::new(self.executor)),
             running: Watched::default(),
             shutting_down: AtomicBool::new(false),

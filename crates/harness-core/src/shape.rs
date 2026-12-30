@@ -26,6 +26,8 @@ pub(crate) struct Ids {
     names: HashMap<CallId, Arc<str>>,
     /// The number of the next id. None is given twice, so a number forgotten names nothing.
     next: CallId,
+    /// How many were numbered since [`keep`](Self::keep) last looked for ids to forget.
+    added: usize,
 }
 
 impl Ids {
@@ -35,6 +37,7 @@ impl Ids {
         }
         let (number, name) = (self.next, Arc::<str>::from(id));
         self.next += 1;
+        self.added += 1;
         self.names.insert(number, name.clone());
         self.numbers.insert(name, number);
         number
@@ -46,6 +49,10 @@ impl Ids {
         &self.names[&number]
     }
 
+    pub(crate) fn added(&self) -> usize {
+        self.added
+    }
+
     /// Forget every id but those that `messages` hold.
     pub(crate) fn keep<'a>(&mut self, messages: impl IntoIterator<Item = &'a Arc<Message>>) {
         let ids = messages.into_iter().flat_map(|message| &message.content).filter_map(call_id);
@@ -54,6 +61,7 @@ impl Ids {
         self.numbers.retain(|_, number| kept.contains(number));
         self.names.shrink_to(2 * kept.len());
         self.numbers.shrink_to(2 * kept.len());
+        self.added = 0;
     }
 
     pub(crate) fn names(&self, numbers: &[CallId]) -> Vec<String> {

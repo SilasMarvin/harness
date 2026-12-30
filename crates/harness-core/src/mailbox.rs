@@ -14,11 +14,13 @@ use uuid::Uuid;
 
 use crate::after::After;
 use crate::ask::Ask;
+use crate::ask::Question;
 use crate::ask::Requester;
 use crate::ask::reply;
 use crate::ask::request;
 use crate::content::Content;
 use crate::content::render_text;
+use crate::depth::checked_content;
 use crate::driver::Driver;
 use crate::error::Error;
 use crate::error::Result;
@@ -66,7 +68,7 @@ pub struct Delivery {
     /// Pairs a request with its reply.
     correlation: Option<Uuid>,
     /// The request that waits for an answer to this.
-    ask: Option<Arc<Ask>>,
+    ask: Option<Arc<Question>>,
 }
 
 impl Delivery {
@@ -75,9 +77,9 @@ impl Delivery {
     }
 
     /// The delivery that carries `ask`.
-    pub(crate) fn request(from: AgentId, content: Content, ask: Arc<Ask>) -> Self {
+    pub(crate) fn request(from: AgentId, content: Content, ask: Question) -> Self {
         let correlation = Some(ask.correlation);
-        Self { correlation, ask: Some(ask), ..Self::new(from, content) }
+        Self { correlation, ask: Some(Arc::new(ask)), ..Self::new(from, content) }
     }
 
     /// The answer to the request with this `correlation`.
@@ -121,11 +123,13 @@ impl Delivery {
     }
 
     pub(crate) fn ask(&self) -> Option<&Arc<Ask>> {
-        self.ask.as_ref()
+        self.ask.as_ref().map(|question| &***question)
     }
 
     /// Whether the sender asked for a reply. Answer a request with
-    /// [`Cx::reply`](crate::Cx::reply) or [`Endpoint::reply`].
+    /// [`Cx::reply`](crate::Cx::reply) or [`Endpoint::reply`]. Dropping the last clone of one
+    /// unanswered fails it with [`Error::NoReply`], as does
+    /// [`into_content`](Self::into_content) of that clone.
     pub fn is_request(&self) -> bool {
         self.ask.is_some()
     }
@@ -334,8 +338,10 @@ impl Endpoint {
     }
 
     /// Send `content` to agent or endpoint `to`, and return its id among the deliveries `to`
-    /// accepted. Fails with [`Error::Unreachable`] when nothing at `to` accepts deliveries.
+    /// accepted. Fails with [`Error::Unreachable`] when nothing at `to` accepts deliveries, and
+    /// with [`Error::Failed`] for content that nests more than 127 levels deep.
     pub fn send(&self, to: AgentId, content: Content) -> Result<DeliveryId> {
+        let content = checked_content(content, "the content")?;
         self.router.deliver(to, Delivery::new(self.id(), content))
     }
 
@@ -381,9 +387,11 @@ impl Endpoint {
     /// straight to this call and never enters this endpoint's inbox. Dropping the future withdraws
     /// the request, whose answer is then refused.
     ///
-    /// Fails with [`Error::NoReply`] if the recipient stops without replying,
-    /// [`Error::ErrorReply`] if it answers with [`reply_error`](crate::Cx::reply_error), and
-    /// [`Error::TimedOut`] once `timeout` expires. A reply that arrives after a failure is refused.
+    /// Fails with [`Error::NoReply`] if the recipient stops without replying or drops the request
+    /// unanswered, [`Error::ErrorReply`] if it answers with
+    /// [`reply_error`](crate::Cx::reply_error), [`Error::TimedOut`] once `timeout` expires, and
+    /// [`Error::Failed`] for content that nests more than 127 levels deep. A reply that arrives
+    /// after a failure is refused.
     pub async fn request(
         &self,
         to: AgentId,
@@ -394,7 +402,8 @@ impl Endpoint {
     }
 
     /// Answer `to` with `content`. Fails with [`Error::NotARequest`] if its sender did not ask for
-    /// a reply and [`Error::RequestWithdrawn`] if the sender stopped waiting.
+    /// a reply, [`Error::RequestWithdrawn`] if the sender stopped waiting, and [`Error::Failed`],
+    /// leaving the request to be answered, for content that nests more than 127 levels deep.
     pub fn reply(&self, to: &Delivery, content: Content) -> Result<()> {
         reply(self.id(), to, Ok(content))
     }

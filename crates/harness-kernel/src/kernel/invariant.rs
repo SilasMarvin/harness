@@ -374,6 +374,10 @@ impl State {
         holds!(dispatching != self.calls.is_empty(), "a dispatch lasts as long as its calls");
         let ids: Vec<CallId> = self.calls.iter().map(|c| c.id).collect();
         holds!(distinct(&ids), "a call runs once");
+        let halted = self.failed || self.dropped || self.stop.is_some() || self.interrupt.is_some();
+        let in_order = self.history.open().starts_with(&ids);
+        holds!(halted || in_order, "calls start in the order of the open ones");
+        holds!(halted || self.calls.iter().all(|c| !c.cut), "only a halt cuts a call");
         for then in self.thens() {
             if let Then::Call { call, .. } = then {
                 holds!(ids.contains(call), "a write is for a call of the dispatch");

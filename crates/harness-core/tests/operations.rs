@@ -10,7 +10,11 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::FailsWith;
+use common::Fault;
+use common::FaultyJournal;
 use common::ONE;
+use common::SOON;
 use common::brief;
 use common::brief_history;
 use common::calls;
@@ -21,8 +25,11 @@ use common::policy;
 use common::provider;
 use common::tool;
 use futures::FutureExt;
+use futures::StreamExt;
 use futures::future::BoxFuture;
+use futures::stream::BoxStream;
 use harness_core::Agent;
+use harness_core::AgentHandle;
 use harness_core::AgentId;
 use harness_core::Block;
 use harness_core::CancelCause;
@@ -34,11 +41,18 @@ use harness_core::Executor;
 use harness_core::Harness;
 use harness_core::Lifetime;
 use harness_core::Message;
+use harness_core::ModelRequest;
 use harness_core::Outcome;
+use harness_core::Provider;
+use harness_core::ProviderError;
+use harness_core::ProviderEvent;
 use harness_core::Result;
 use harness_core::Role;
+use harness_core::Session;
 use harness_core::StopReason;
 use harness_core::TokioExecutor;
+use harness_core::ToolError;
+use harness_core::ToolSet;
 use harness_core::ToolUse;
 use harness_core::ToolValue;
 use harness_core::Usage;
@@ -49,6 +63,8 @@ use harness_core::middleware::Middleware;
 use harness_core::middleware::ModelCall;
 use harness_core::middleware::ModelCallReq;
 use harness_core::middleware::Next;
+use harness_core::middleware::Spawn;
+use harness_core::middleware::SpawnReq;
 use harness_core::text_content;
 use harness_testing::MemoryJournal;
 use harness_testing::Step;
@@ -459,4 +475,153 @@ async fn a_sub_agent_stopped_because_its_call_ended_reports_a_cancel() {
     let cancelled = Error::Cancelled.to_string();
     assert_eq!(finish(&journal, child), (Some(CancelCause::Cancelled), Some(cancelled)));
     check_settled(&harness, &journal).await;
+}
+
+/// Says how the call ended on a connection that the server then leaves open.
+struct StaysOpen(Vec<ProviderEvent>);
+
+impl Provider for StaysOpen {
+    fn model(&self) -> &str {
+        "stays open"
+    }
+    fn complete(&self, _: ModelRequest) -> BoxStream<'static, ProviderEvent> {
+        futures::stream::iter(self.0.clone()).chain(futures::stream::pending()).boxed()
+    }
+}
+
+/// `Provider::complete`: "The stream ends with `ProviderEvent::Done` or yields a
+/// `ProviderEvent::Error`. Dropping it abandons the call."
+#[tokio::test]
+async fn a_model_call_fails_once_its_stream_yields_an_error() {
+    let (harness, _) = harness();
+    let error = ProviderEvent::Error(ProviderError::stream("overloaded"));
+    let agent = Agent::new(Arc::new(StaysOpen(vec![error])), Arc::new(common::ToolLoop));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let joined = tokio::time::timeout(SOON, handle.join()).await;
+    assert!(joined.is_ok(), "the call still runs {SOON:?} after its stream yielded an error");
+    assert!(joined.unwrap().is_err());
+}
+
+/// Nothing after the first `Done` is read.
+#[tokio::test]
+async fn a_model_call_ends_with_the_first_reply_of_its_stream() {
+    let done = |text: &str| ProviderEvent::Done {
+        content: text_content(text),
+        stop: StopReason::EndTurn,
+        usage: Usage::default(),
+    };
+    let error = || ProviderEvent::Error(ProviderError::stream("overloaded"));
+    for after in [vec![], vec![done("second")], vec![error()]] {
+        let (harness, _) = harness();
+        let events = [vec![done("first")], after].concat();
+        let agent = Agent::new(Arc::new(StaysOpen(events)), Arc::new(common::ToolLoop));
+        let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        let joined = tokio::time::timeout(SOON, handle.join()).await.expect("the call ended");
+        assert_eq!(joined.unwrap().text(), "first");
+    }
+}
+
+/// Asks an agent of a harness of its own whether a call may be made.
+struct Screens(Harness);
+
+#[async_trait]
+impl Middleware<ModelCall> for Screens {
+    async fn handle(
+        &self,
+        req: ModelCallReq,
+        next: Next<ModelCall>,
+    ) -> harness_core::Result<Outcome> {
+        self.0.spawn(looping([Step::text("fine")])).prompt("ok?").execute().await?.join().await?;
+        next.run(req).await
+    }
+}
+
+/// `Error::ShutDown`: "The harness has been shut down: it accepts no new agents, and an agent it
+/// stopped finishes with this error." This agent's harness runs on, and stopped nothing. Another
+/// agent's `Cancelled` or `Interrupted` fails the call with `Error::Failed`, and a tool's
+/// `ShutDown` is its result.
+#[tokio::test]
+async fn an_agent_does_not_finish_as_shut_down_when_another_harness_was() {
+    let screening = harness().0;
+    screening.shutdown().await;
+    let (harness, _) = harness();
+    let agent = Agent::new(provider([Step::text("hello")]), Arc::new(common::ToolLoop))
+        .layer_model(Arc::new(Screens(screening)));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let joined = tokio::time::timeout(SOON, handle.join()).await.unwrap();
+    assert!(matches!(joined, Err(Error::Failed(_))), "it finished with {joined:?}");
+}
+
+/// The errors with which an agent learns that it was stopped, or that it cannot go on.
+fn endings() -> [Error; 4] {
+    [Error::ShutDown, Error::Cancelled, Error::Interrupted, Error::Journal("another's".into())]
+}
+
+/// The agent and its harness run on, so whoever such an error came from, it was not this agent.
+#[tokio::test]
+async fn an_ending_that_a_middleware_brings_is_no_ending_of_the_agent() {
+    for error in endings() {
+        let (harness, journal) = harness();
+        let fails = Arc::new(FailsWith(error.clone()));
+        let plain = || looping([Step::text("hello")]);
+        for agent in [plain().layer_model(fails.clone()), plain().layer_context(fails.clone())] {
+            let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+            let joined = handle.join().await;
+            assert!(matches!(joined, Err(Error::Failed(_))), "{error:?} became {joined:?}");
+        }
+        let spawned = harness.spawn(plain().layer_spawn(fails.clone())).execute().await;
+        assert!(matches!(spawned, Err(Error::Failed(_))), "{error:?}: {:?}", spawned.err());
+        // The same below an agent, which would otherwise finish with it.
+        let spawns = policy(move |session: &mut Session| {
+            let child = looping([]).layer_spawn(fails.clone());
+            async move {
+                session.cx().spawn(child, Lifetime::Agent).execute().await?;
+                unreachable!("the spawn fails")
+            }
+            .boxed()
+        });
+        let parent = harness.spawn(Agent::new(provider([]), spawns)).execute().await.unwrap();
+        let joined = parent.join().await;
+        assert!(matches!(joined, Err(Error::Failed(_))), "{error:?} became {joined:?}");
+        check_settled(&harness, &journal).await;
+    }
+}
+
+/// Passes on whatever becomes of the spawn, as most do.
+struct PassesOn;
+
+#[async_trait]
+impl Middleware<Spawn> for PassesOn {
+    async fn handle(&self, req: SpawnReq, next: Next<Spawn>) -> Result<AgentHandle> {
+        next.run(req).await
+    }
+}
+
+#[tokio::test]
+async fn a_spawn_fails_with_its_own_ending_whatever_middleware_it_has() {
+    let memory = Arc::new(MemoryJournal::new());
+    let fails = FaultyJournal::new(&memory, |_, _| Some(Fault::Fail));
+    let harness = Harness::builder(fails).build();
+    let agent = || looping([]).layer_spawn(Arc::new(PassesOn));
+    let spawned = harness.spawn(agent()).execute().await;
+    assert!(matches!(spawned, Err(Error::Journal(_))), "{:?}", spawned.err());
+}
+
+/// A tool's error of another agent's is what the call failed with, and stops nobody who made it.
+#[tokio::test]
+async fn a_nested_call_that_heard_of_another_shutdown_is_not_cancelled() {
+    let inner = tool("inner", |_, _| async { Err(Error::ShutDown.into()) }.boxed());
+    let tools = Arc::new(ToolSet::new(vec![inner]).unwrap());
+    let runs = policy(move |session: &mut Session| {
+        let tools = tools.clone();
+        async move {
+            let invoked = session.cx().invoke_tool(tools, "inner", json!({})).await;
+            let Err(ToolError::Failed(why)) = invoked else { panic!("{invoked:?}") };
+            Ok(Arc::new(Message::assistant(why.to_string())))
+        }
+        .boxed()
+    });
+    let (harness, _) = harness();
+    let handle = harness.spawn(Agent::new(provider([]), runs)).execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "the harness is shut down");
 }

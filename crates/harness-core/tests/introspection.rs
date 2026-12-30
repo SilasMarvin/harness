@@ -9,6 +9,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use common::ToolLoop;
+use common::cap;
+use common::policy;
+use common::provider;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
@@ -493,4 +496,84 @@ async fn usage_counts_for_an_ancestor_above_one_that_is_gone() {
     let late = detached.lock().unwrap().take().unwrap();
     late.join().await.unwrap();
     assert_eq!(lead.usage_with_descendants().tokens, tokens(85));
+}
+
+#[derive(Default)]
+struct Counts(Mutex<Vec<usize>>);
+
+#[async_trait]
+impl Middleware<Spawn> for Counts {
+    async fn handle(&self, req: SpawnReq, next: Next<Spawn>) -> harness_core::Result<AgentHandle> {
+        self.0.lock().unwrap().push(req.live_agent_count());
+        next.run(req).await
+    }
+}
+
+/// `SpawnReq::live_agent_count`: "Live agents in this runtime, counting the one being spawned." The
+/// agent whose end was published is live no more, and `Harness::live_agents` says so.
+#[test]
+fn a_spawn_made_on_an_agents_end_does_not_count_it() {
+    const ROUNDS: usize = 500;
+    let counts = Arc::new(Counts::default());
+    let seen = counts.clone();
+    common::on_a_thread("spawning", move || {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let harness = Harness::builder(Arc::new(NoopJournal)).layer_spawn(seen).build();
+            let mut events = harness.subscribe(cap(64));
+            for _ in 0..ROUNDS {
+                let id = harness.spawn(agent(Done)).execute().await.unwrap().id();
+                loop {
+                    let next = events.next();
+                    let event = tokio::time::timeout(Duration::from_secs(5), next).await.unwrap();
+                    if matches!(&*event.unwrap(), Event::AgentFinished(e) if e.agent == id) {
+                        break;
+                    }
+                }
+                assert!(harness.live_agents().is_empty());
+            }
+        });
+    });
+    let counts = counts.0.lock().unwrap();
+    let wrong = counts.iter().filter(|count| **count != 1).count();
+    assert_eq!(wrong, 0, "of {ROUNDS} spawns while no agent was live, {wrong} counted another");
+}
+
+/// Whoever hears of a model call finds its usage counted.
+#[test]
+fn a_completed_model_call_is_counted_by_the_time_it_is_seen() {
+    const ROUNDS: u64 = 500;
+    common::on_a_thread("counting", || {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let usage = Usage { output_tokens: 1, ..Usage::default() };
+            let harness = Harness::builder(Arc::new(NoopJournal)).build();
+            let mut events = harness.subscribe(cap(64));
+            let calls = policy(move |session: &mut Session| {
+                async move {
+                    for _ in 0..ROUNDS {
+                        let message = Arc::new(Message::assistant("ok"));
+                        let reply = Outcome::new(message, StopReason::EndTurn, usage);
+                        session.append_reply(reply).await?;
+                        session.recv().await?;
+                    }
+                    Ok(Arc::new(Message::assistant("done")))
+                }
+                .boxed()
+            });
+            let agent = Agent::new(provider([]), calls);
+            let handle = harness.spawn(agent).execute().await.unwrap();
+            let me = harness.endpoint();
+            for round in 1..=ROUNDS {
+                loop {
+                    let next = tokio::time::timeout(Duration::from_secs(5), events.next()).await;
+                    if matches!(&*next.unwrap().unwrap(), Event::MessageAppended(_)) {
+                        break;
+                    }
+                }
+                assert_eq!(handle.usage().tokens.output_tokens, round);
+                me.send(handle.id(), text_content("go on")).unwrap();
+            }
+        });
+    });
 }

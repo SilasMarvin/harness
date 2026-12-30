@@ -7,9 +7,11 @@ use crate::content::Message;
 use crate::driver::Driver;
 use crate::driver::Facts;
 use crate::error::Result;
+use crate::foreign::Shared;
 use crate::id::AgentId;
 use crate::mailbox::DeliveryId;
 use crate::middleware::ContextUpdate;
+use crate::middleware::Layer;
 use crate::middleware::Middleware;
 use crate::middleware::ModelCall;
 use crate::middleware::Spawn;
@@ -19,20 +21,21 @@ use crate::provider::AgentUsage;
 use crate::provider::ModelParams;
 use crate::provider::Provider;
 use crate::session::HistorySnapshot;
+use crate::tool::DynTool;
 
 /// What to spawn: a provider, a policy, instructions, tools, per-agent middleware, and model
 /// params.
 #[derive(Clone)]
 pub struct Agent {
-    pub(crate) provider: Arc<dyn Provider>,
+    pub(crate) provider: Shared<dyn Provider>,
     pub(crate) name: Option<String>,
     pub(crate) instructions: Option<String>,
-    pub(crate) tools: Vec<Arc<dyn crate::tool::DynTool>>,
-    pub(crate) spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
-    pub(crate) model_mw: Vec<Arc<dyn Middleware<ModelCall>>>,
-    pub(crate) context_mw: Vec<Arc<dyn Middleware<ContextUpdate>>>,
-    pub(crate) tool_mw: Vec<Arc<dyn Middleware<ToolCall>>>,
-    pub(crate) policy: Arc<dyn Policy>,
+    pub(crate) tools: Vec<Shared<dyn DynTool>>,
+    pub(crate) spawn_mw: Vec<Layer<Spawn>>,
+    pub(crate) model_mw: Vec<Layer<ModelCall>>,
+    pub(crate) context_mw: Vec<Layer<ContextUpdate>>,
+    pub(crate) tool_mw: Vec<Layer<ToolCall>>,
+    pub(crate) policy: Shared<dyn Policy>,
     pub(crate) params: ModelParams,
     pub(crate) keep_parked_calls: bool,
 }
@@ -41,7 +44,7 @@ impl Agent {
     /// An agent with no tools, no middleware, and default params.
     pub fn new(provider: Arc<dyn Provider>, policy: Arc<dyn Policy>) -> Self {
         Self {
-            provider,
+            provider: Shared::new(provider),
             name: None,
             instructions: None,
             tools: Vec::new(),
@@ -49,7 +52,7 @@ impl Agent {
             model_mw: Vec::new(),
             context_mw: Vec::new(),
             tool_mw: Vec::new(),
-            policy,
+            policy: Shared::new(policy),
             params: ModelParams::default(),
             keep_parked_calls: false,
         }
@@ -78,33 +81,33 @@ impl Agent {
     }
 
     /// Give the agent `tool`.
-    pub fn tool(mut self, tool: Arc<dyn crate::tool::DynTool>) -> Self {
-        self.tools.push(tool);
+    pub fn tool(mut self, tool: Arc<dyn DynTool>) -> Self {
+        self.tools.push(Shared::new(tool));
         self
     }
 
     /// Wrap this agent's spawn chain in `m`, inside the runtime's layers.
     pub fn layer_spawn(mut self, m: Arc<dyn Middleware<Spawn>>) -> Self {
-        self.spawn_mw.push(m);
+        self.spawn_mw.push(Layer::new(m));
         self
     }
 
     /// Wrap this agent's model-call chain in `m`, inside the runtime's layers.
     pub fn layer_model(mut self, m: Arc<dyn Middleware<ModelCall>>) -> Self {
-        self.model_mw.push(m);
+        self.model_mw.push(Layer::new(m));
         self
     }
 
     /// Wrap this agent's context chain in `m`, run by `Session::build_request`, inside the
     /// runtime's layers.
     pub fn layer_context(mut self, m: Arc<dyn Middleware<ContextUpdate>>) -> Self {
-        self.context_mw.push(m);
+        self.context_mw.push(Layer::new(m));
         self
     }
 
     /// Wrap this agent's tool-call chain in `m`, inside the runtime's layers.
     pub fn layer_tool(mut self, m: Arc<dyn Middleware<ToolCall>>) -> Self {
-        self.tool_mw.push(m);
+        self.tool_mw.push(Layer::new(m));
         self
     }
 
@@ -187,9 +190,15 @@ impl AgentHandle {
     /// interrupted, a further interrupt does nothing, so the first note stays.
     ///
     /// Sub-agents that belong to an interrupted call are cancelled when it ends, and the call
-    /// waits for them; ones that belong to the agent or are detached keep running. Does nothing
-    /// while the agent waits for input with its inbox open, or once it is cancelled or has
-    /// finished, and its note is dropped then, as it is for an interrupt no session call reports.
+    /// waits for them; ones that belong to the agent or are detached keep running.
+    ///
+    /// Does nothing while the agent rests, or once it is cancelled or has finished, and its note is
+    /// dropped then, as it is for an interrupt no session call reports, or whose write fails. The
+    /// agent rests from when it waits for input until it takes a delivery or begins a session call.
+    /// It also stops resting when its inbox closes while it waits, and when the policy drops its
+    /// wait, or the last of several, before taking a delivery. An interrupt that comes after either
+    /// is for whatever the policy does next: a session call reports it, and another wait for input
+    /// drops it unless the inbox is closed.
     ///
     /// Fails with [`Error::Failed`](crate::Error::Failed), interrupting nothing, for a note that
     /// holds a tool use or a tool result, or nests more than 127 levels deep.
@@ -257,7 +266,8 @@ impl AgentHandle {
     ///
     /// Joining leaves the inbox open, so agents can keep messaging each other while they are
     /// joined. An agent whose policy runs until its inbox closes, such as one serving deliveries,
-    /// finishes only after its inbox is closed or it is cancelled.
+    /// finishes only after its inbox is closed or it is cancelled. An agent never finishes while
+    /// its own policy, or a tool or middleware of its own, awaits its join.
     ///
     /// To handle whichever of several agents finishes next:
     ///

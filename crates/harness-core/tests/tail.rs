@@ -1,4 +1,4 @@
-//! Following a journal whose newest records were removed.
+//! Following a journal with [`JournalRead::tail`].
 
 mod common;
 
