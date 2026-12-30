@@ -245,7 +245,8 @@ mod tests {
         let tools = |r: &mut ModelRequest| r.tools[0] = tool("Repeat");
         let own = |r: &mut ModelRequest| change(r, 2, |c| c[1] = Block::text("two moments"));
         let result = |r: &mut ModelRequest| r.messages[3] = Arc::new(Message::user("no result"));
-        let changes: [(&str, &dyn Fn(&mut ModelRequest)); 5] = [
+        type Change<'a> = &'a dyn Fn(&mut ModelRequest);
+        let changes: [(&str, Change<'_>); 5] = [
             ("messages.2.content.0", &system),
             ("messages.1.content.0", &gone),
             ("messages.2.content.0", &tools),
