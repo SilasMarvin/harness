@@ -90,13 +90,14 @@ theorem write_next (f : Fit past (View.state past g out) none 4) :
         have l : Lost .deliver (View.state past g out) (View.next w.then)
             (View.state past { g with queue := v } out) := by
           rw [← hr]
-          exact .illegal (items := View.items w.items) (by simp [hw]) (by simp [hq]; rfl) h4.symm
+          exact .illegal (items := View.items w.items) rfl (by simp [hw]) (by simp [hq]; rfl)
+            h4.symm
         have m : Small { g with queue := v } out 2 := by
           have hs := f.small
           rw [hq] at hl
           exact ⟨by dsimp only; rw [h2]; simp at hl; omega, by have := hs.opened; dsimp only; omega,
             by have := hs.starting; dsimp only; omega⟩
-        obtain ⟨g', o', h5, h6⟩ := lose (past := past) w.then l hw m
+        obtain ⟨g', o', h5, h6⟩ := lose (past := past) w.then l hw (by simp) m
           (fun u a _ => (f.free a.one).le (by omega))
         refine ⟨false, g', o', ?_, ?_⟩
         · simp only [hw, core.option.Option.is_some, kernel.drain, core.mem.replace, bind_ok,
@@ -284,7 +285,7 @@ theorem settle (f : Fit past (View.state past g out) none 11)
   have f1 := Fit.acts (k := 9) f a1
   rw [← h2] at f1
   obtain ⟨b, g2, o2, h3, h4⟩ := write_next (f1.le (by omega))
-  have a2 := walk_writeNext (i := .deliver) (s := View.state past g1 o1)
+  have a2 := walk_writeNext (s := View.state past g1 o1)
   have f2 := Fit.acts (k := 6) f1 a2
   rw [h4] at a2 f2
   unfold kernel.write.State.settle State.settle

@@ -1,5 +1,6 @@
 import History.Theorems
 import Machine.Refine.Step
+import Machine.Writes
 
 /-!
 # The state machine keeps its promises
@@ -185,5 +186,14 @@ theorem resumed_legal (r : Run keepParked run g) (b : Bounded (View.log run))
     | resumed h => exact legal _ _ _ h
   exact ⟨base, h1, h3.legal hb, fun past items rest e => by
     simp only [List.append_assoc]; exact (h2 past items rest e).legal hb⟩
+
+/-! ## 3. When the kernel writes -/
+
+/-- It has one write unacknowledged at most, writes only the finish after a failure, and nothing
+after the finish or once another may run the agent. -/
+theorem writes_orderly (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    EachWrite Orderly (View.log run) := by
+  have o := (r.model b (.new _) fun _ _ k c o => State.Ordered.step o k.good c).2
+  simpa using o.disciplined.writes
 
 end Machine

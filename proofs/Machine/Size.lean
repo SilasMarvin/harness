@@ -174,7 +174,7 @@ theorem step_log (g : Good s) (c : i.Counted) :
         exact ⟨es ++ es', (h3.trans (congrArg (· ++ es') h1)).trans (List.append_assoc ..),
             by grind⟩
     obtain ⟨es, h1, h2⟩ := t
-    obtain ⟨es', h3, h4⟩ := (walk_settle (i := i) (g.take c)).returns
+    obtain ⟨es', h3, h4⟩ := (walk_settle (g.take c)).returns
     exact ⟨es ++ es', by rw [h3, h1]; simp [State.arrive], by grind⟩
 
 theorem effects_only {es : List Event} (h : ∀ e ∈ es, e.isEffect) :
@@ -242,7 +242,7 @@ theorem Kept.step (k : Kept s) (c : i.Counted) : Kept (s.step i) := by
           (by simp [State.arrive, Fresh]) with ⟨-, a⟩ | ⟨u, h, n, m, a, -, -, -, b⟩
         · exact ka.acts a hi
         · exact (ka.acts a.one hi).acts b hi
-      exact kt.acts (walk_settle (k.good.take c)) hi
+      exact kt.acts (walk_settle (k.good.take c)) (by simp)
   · rw [ht]
     have hk := k.load
     have hh : State.held i.held ≤ 3 := by unfold State.held; split <;> omega
@@ -265,7 +265,7 @@ theorem Kept.step (k : Kept s) (c : i.Counted) : Kept (s.step i) := by
         · have h1 := load_act 0 (.inl rfl) ks k.good.distinct a
           have h2 := load_acts 0 (.inl rfl) (k.good.first c a hu) b
           omega
-      have := load_acts 0 (.inl rfl) (k.good.take c) (walk_settle (i := i) (k.good.take c))
+      have := load_acts 0 (.inl rfl) (k.good.take c) (walk_settle (k.good.take c))
       omega
 
 /-- With inputs of the size `size`, a step that takes `i` has room for `26 * size`. -/

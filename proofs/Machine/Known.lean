@@ -264,7 +264,7 @@ theorem Known.act_after (k : s.Known K h) (a : Act i n m s h s' h') :
     | exact k.after
     | (intro w hw; simp at hw; done)
     | skip
-  rename_i w rest after _ hq ha
+  rename_i w rest after _ _ hq ha
   intro w' hw' id hid
   simp only [Option.some.injEq] at hw'
   subst hw'
@@ -434,7 +434,7 @@ theorem Known.step (k : s.Known K none) (g : Good s) (c : i.Counted) (hi : ∀ i
         ⟨-, a⟩ | ⟨u, h, n, m, a, -, -, -, b⟩
       · exact ka.acts a hi
       · exact (ka.act a hi).acts b hi
-    exact kt.acts (walk_settle (g.take c)) hi
+    exact kt.acts (walk_settle (g.take c)) (by simp [Input.uses])
 
 end State
 end Machine

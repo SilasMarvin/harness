@@ -106,7 +106,7 @@ theorem writesCalled_act (a : Act i n m s h s' h') (k : Sound s) :
     intro id op h
     have := k4 id op (by grind)
     cases next <;> simp only [lessWrite_has] <;> grind [Then.isFor]
-  case lost.illegal next _ _ _ _ _ _ _ _ =>
+  case lost.illegal next _ _ _ _ _ _ _ _ _ =>
     intro id op h
     have := k4 id op (by grind)
     cases next <;> simp only [lessWrite_has] <;> grind [Then.isFor]

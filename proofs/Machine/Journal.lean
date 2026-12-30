@@ -210,7 +210,7 @@ theorem NoStart.act {b : Bool} (k : s.NoStart b) (a : Act i n m s h s' h')
   · by_cases hw : s'.writing = s.writing
     · obtain ⟨⟨es, hl, hq⟩, -⟩ := a.quiet hw
       rwa [hl, handed_quiet hq]
-    · rcases a.moves hw hn with ⟨w, rest, after, -, h2, -, -, -, -, -, h7⟩ |
+    · rcases a.moves hw hn with ⟨w, rest, after, -, h2, -, -, -, -, -, h7, -⟩ |
         ⟨-, -, -, ⟨es, hl, hq⟩, -⟩
       · rw [h7, handed_append, List.mem_append, not_or]
         refine ⟨k1, ?_⟩
@@ -287,7 +287,7 @@ theorem Journaled.act {base : List Entry} (k : Journaled base s) (c : Counted s)
         history := by simpa [hb, hd] using h2
         replays := by simpa [hb, hd] using planResume_replay hr }
   · refine ⟨base, ?_, .inl rfl⟩
-    rcases a.moves hw hn with ⟨w, rest, after, h1, h2, h3, h4, h5, h6, h8, h7⟩ |
+    rcases a.moves hw hn with ⟨w, rest, after, h1, h2, h3, h4, h5, h6, h8, h7, -⟩ |
       ⟨hf, -, -, -, -, w, hw, hi⟩
     · have hb : book s'.log = ⟨(book s.log).durable, some (w.items.map (·.entry))⟩ := by
         rw [h7, book_snoc]; rfl
@@ -320,7 +320,7 @@ theorem Journaled.act {base : List Entry} (k : Journaled base s) (c : Counted s)
       rcases k.flight with ⟨h, -⟩ | ⟨_, _, -, h, -⟩ <;> simp_all
 
 /-- The state once the answer to the write in flight is known, and before the kernel acts on it. -/
-structure Answered (base : List Entry) (i : Input) (s : State) (w : Writing) : Prop where
+structure Arrived (base : List Entry) (i : Input) (s : State) (w : Writing) : Prop where
   writing : s.writing = some w
   bases : Bases base s
   writes : Writes base s.log
@@ -346,7 +346,7 @@ theorem Writes.input {base : List Entry} {log : List Event} (k : Writes base log
 /-- The answer to a write leaves the journal legal. -/
 theorem Journaled.answer {base : List Entry} (k : Journaled base s) {w : Writing}
     (hw : s.writing = some w) (d : Written) (ticket : Nat) :
-    Answered base (.written d) { s with log := s.log ++ [.input (.written d)], ticket := ticket }
+    Arrived base (.written d) { s with log := s.log ++ [.input (.written d)], ticket := ticket }
       w := by
   rcases k.flight with ⟨h, -⟩ | ⟨w', es, h, hf, ha, hl, hm⟩
   · simp [hw] at h
@@ -363,7 +363,7 @@ theorem Journaled.answer {base : List Entry} (k : Journaled base s) {w : Writing
       | simpa [book_snoc, Book.after] using k.replays
 
 /-- The first action after the answer to a write brings the state up to the journal. -/
-theorem Answered.act {base : List Entry} {w : Writing} (k : Answered base i s w)
+theorem Arrived.act {base : List Entry} {w : Writing} (k : Arrived base i s w)
     (a : Act i n m s h s' h') (hn : s.phase = .new → s.writing = none) (hw : s'.writing = none) :
     Journaled base s' := by
   rcases a.moves (by simp [hw, k.writing]) hn with

@@ -33,7 +33,9 @@ def exported : List Name := [
   -- 1. `step` always returns.
   ``Machine.new_total, ``Machine.step_total,
   -- 2. Every write is legal.
-  ``Machine.writes_legal, ``Machine.spawned_legal, ``Machine.resumed_legal]
+  ``Machine.writes_legal, ``Machine.spawned_legal, ``Machine.resumed_legal,
+  -- 3. When the kernel writes.
+  ``Machine.writes_orderly]
 
 def standard : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 

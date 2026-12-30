@@ -96,16 +96,17 @@ theorem take (i : io.Input) (k : Sound (View.state past g out))
           View.interrupt] using this
   | InterruptDelivery op delivery note =>
     exact interrupt_delivery (past := past) op delivery note (m.le (by omega))
-  | Stop cause => exact stopped cause ((fit (by simp [View.input])).le (by omega))
+  | Stop cause => exact stopped cause ((fit (by simp [View.input])).le (by omega)) hf
   | Written how =>
     have failed : ∀ refused, View.input (.Written how) =
         .written (if refused then .refused else .failed) →
         Gives past (kernel.write.State.write_failed g refused out)
           ((View.state past g out).writeFailed refused) := by
       intro refused hi
-      refine write_failed refused (m.le (by omega)) fun w hw => ?_
+      refine write_failed refused (m.le (by omega)) fun w hw hr => ?_
       refine lose (i := View.input (.Written how)) (s := View.state past g out) w.then
         (.journal (after := History.View.history w.after) ?_ hf (by simp [hw, View.writing])) rfl
+        (fun op h => by rw [hi, hr op h]; simp)
         (m.le (by omega)).fields fun u a hu => ⟨ka _ hi u a hu, ?_⟩
       · rw [hi]; cases refused <;> simp
       · have := load_act 1 (.inr rfl) k hd a

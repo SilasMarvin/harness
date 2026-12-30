@@ -34,9 +34,34 @@ def handed (log : List Event) : List Entry := log.flatMap fun
   | .effect (.write items) => items.map (·.entry)
   | _ => []
 
+/-- The journal answered the write of `es` with `how`. -/
+def Answered (log : List Event) (es : List Entry) (how : Written) : Prop :=
+  ∃ past rest, log = past ++ .input (.written how) :: rest ∧ (book past).flight = some es
+
+/-- A write failed. -/
+def Failed (log : List Event) : Prop := ∃ es how, Answered log es how ∧ how ≠ .durable
+
+/-- The journal may be another agent's by now: the write that failed was that of a resume, or that
+of a spawn, refused because the agent is journaled already. -/
+def Superseded (log : List Event) : Prop := ∃ es how, Answered log es how ∧
+  (how ≠ .durable ∧ .spawned true ∈ es ∨ how = .refused ∧ .spawned false ∈ es)
+
 /-- `P past items` holds of each write, with `past` what happened before it. -/
 def EachWrite (P : List Event → List Item → Prop) (log : List Event) : Prop :=
   ∀ past items rest, log = past ++ .effect (.write items) :: rest → P past items
+
+/-- When something may be written, and what. -/
+structure Orderly (past : List Event) (items : List Item) : Prop where
+  /-- No other write is unacknowledged. -/
+  alone : (book past).flight = none
+  /-- The agent has not finished. -/
+  unfinished : ∀ cause, .finished cause ∉ handed past
+  /-- If the write finishes it, that is the last entry. -/
+  last : ∀ before cause after, items.map (·.entry) = before ++ .finished cause :: after → after = []
+  /-- After a failed write there is nothing but the finish. -/
+  failed : Failed past → ∃ cause, items.map (·.entry) = [.finished cause]
+  /-- If another may run the agent, not even that. -/
+  ours : ¬ Superseded past
 
 /-- The newest checkpoint, with what comes before and after it. -/
 def newest : List Entry → Option (List Entry × Ckpt × List Entry)

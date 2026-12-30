@@ -115,7 +115,8 @@ theorem walk_loseRest (hf : s.failed = true) (hw : s.writing = none) :
   · exact b.weaken (by omega) (by omega)
 
 /-- Losing a write begins with one action, after which no write is in flight. -/
-theorem walk_lose {t : State} {next : Then} (l : Lost i s next t) (hw : t.writing = none) :
+theorem walk_lose {t : State} {next : Then} (l : Lost i s next t) (hw : t.writing = none)
+    (hr : ∀ op, next = .spawned op → i ≠ .written .refused) :
     ∃ u n, Act i n 0 s none u none ∧ n ≤ 1 ∧ u.writing = none ∧
       Acts i 2 0 u none (t.lose next) none := by
   have rest : ∀ u, Act i 0 0 s none u none → u.failed = true → u.writing = none →
@@ -129,13 +130,13 @@ theorem walk_lose {t : State} {next : Then} (l : Lost i s next t) (hw : t.writin
   split
   · exact whole _ _ (.finishLost l) (by omega) hw
   · exact whole _ _ (.resumeLost l) (by omega) hw
-  · exact rest _ (Act.spawnLost (t := t) l) rfl hw
+  · exact rest _ (Act.spawnLost (t := t) l (hr _ rfl)) rfl hw
   · rename_i h1 h2 h3
     refine rest _ (.lost l ?_ ?_) (by simp [unwritten_eq]) (by simp [unwritten_eq, hw])
     · cases next <;> simp_all [Then.isStart]
     · simpa using h1
 
-theorem walk_writeNext : Acts i 3 0 s none s.writeNext.2 none := by
+theorem walk_writeNext : Acts .deliver 3 0 s none s.writeNext.2 none := by
   unfold writeNext
   split
   · exact Acts.refl.weaken (by omega) (by omega)
@@ -145,8 +146,9 @@ theorem walk_writeNext : Acts i 3 0 s none s.writeNext.2 none := by
   · exact Acts.refl.weaken (by omega) (by omega)
   rename_i w queue hq
   split
-  · exact (Act.write hw hq ‹_›).one.weaken (by omega) (by omega)
-  · obtain ⟨u, n, a, hn, -, b⟩ := walk_lose (i := i) (.illegal hw hq ‹_›) (by exact hw)
+  · exact (Act.write rfl hw hq ‹_›).one.weaken (by omega) (by omega)
+  · obtain ⟨u, n, a, hn, -, b⟩ := walk_lose (.illegal rfl hw hq ‹_›) (by exact hw)
+      (by simp)
     exact (a.one.trans b).weaken (by omega) (by omega)
 
 /-! ### Beginning what waits -/
@@ -316,9 +318,9 @@ theorem walk_advance (k : Good s) : Acts i 2 0 s none s.advance none := by
     exact e.trans (Act.finish h.1 h.2.1 h.2.2).one
   · exact e.weaken (by omega) (by omega)
 
-theorem walk_settle (k : Good s) : Acts i 10 0 s none s.settle none := by
-  have a := (walk_advance (i := i) k).trans walk_writeNext
-  have b := a.trans ((walk_advance (i := i) (k.acts a)).trans walk_writeNext)
+theorem walk_settle (k : Good s) : Acts .deliver 10 0 s none s.settle none := by
+  have a := (walk_advance k).trans walk_writeNext
+  have b := a.trans ((walk_advance (k.acts a)).trans walk_writeNext)
   unfold settle
   rcases h : s.advance.writeNext with ⟨written, t⟩
   rw [h] at a b
@@ -329,14 +331,14 @@ theorem walk_settle (k : Good s) : Acts i 10 0 s none s.settle none := by
 
 /-! ### Inputs -/
 
-theorem walk_stopped {cause : Cause} (hi : i = .stop cause) :
+theorem walk_stopped {cause : Cause} (hi : i = .stop cause) (hf : s.Fresh i) :
     Acts i 2 0 s none (s.stopped cause) none := by
   unfold stopped
   split
   · exact Acts.refl.weaken (by omega) (by omega)
   rename_i hc
   simp only [not_or, Bool.not_eq_true, Option.isSome_eq_false_iff, Option.isNone_iff_eq_none] at hc
-  have a := (((Act.stop hi hc.1 hc.2.1 hc.2.2).one.trans (walk_abort cause)).trans
+  have a := (((Act.stop hi hf hc.1 hc.2.1 hc.2.2).one.trans (walk_abort cause)).trans
     Act.forgetInterrupts.one).trans (Act.endWaits (.stopped cause)).one
   simp only
   split
@@ -484,9 +486,13 @@ theorem walk_writeFailed {refused : Bool}
   split
   · exact stay _ _ rfl (.inl rfl)
   · exact stay _ _ rfl (.inr rfl)
-  · have l : Lost i s next { s with writing := none } :=
+  · rename_i h1 h2
+    have l : Lost i s next { s with writing := none } :=
       .journal (by cases refused <;> simp [hi]) hf hw
-    obtain ⟨u, n, a, hn, hu, b⟩ := walk_lose l rfl
+    obtain ⟨u, n, a, hn, hu, b⟩ := walk_lose l rfl fun op h => by
+      cases refused
+      · simp [hi]
+      · exact absurd h (h1 op rfl)
     exact ⟨u, none, n, 0, a, by omega, hu, by omega, b⟩
 
 /-- The ticket an input brings, with its messages. -/
@@ -542,7 +548,7 @@ theorem walk_take (k : Sound s) (hf : s.Fresh i) :
       exact walk_interruptWork h.2.2 (by simpa using h.1) h.2.1 ‹_›
   | interruptDelivery op delivery note =>
     exact free (walk_interruptDelivery k) (by omega) (by simp)
-  | stop cause => exact free (walk_stopped rfl) (by omega) (by simp)
+  | stop cause => exact free (walk_stopped rfl hf) (by omega) (by simp)
   | written how =>
     cases how with
     | durable => exact widen (walk_durable rfl hf) rfl

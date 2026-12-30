@@ -334,7 +334,8 @@ theorem interrupt_delivery (op delivery : U64) (note : Option rules.Message) (f 
           exact ⟨{ g with marks := w }, out, by simp [h3, h0, h4, h6, h7, h8, h9], by
             simp [h3, h4, h6, h8, View.state, h10, View.mark, View.interrupt]⟩
 
-theorem stopped (cause : rules.Cause) (f : Fit past (View.state past g out) none 4) :
+theorem stopped (cause : rules.Cause) (f : Fit past (View.state past g out) none 4)
+    (hf : (View.state past g out).Fresh (.stop (History.View.cause cause))) :
     Gives past (kernel.stop.State.stopped g cause out)
       ((View.state past g out).stopped (History.View.cause cause)) := by
   have hl := f.small.lists
@@ -349,7 +350,7 @@ theorem stopped (cause : rules.Cause) (f : Fit past (View.state past g out) none
     have a0 : Act (.stop (History.View.cause cause)) 1 0 (View.state past g out) none
         (View.state past { g with stop := some cause } w) none := by
       rw [h2]
-      exact .stop rfl (by simp [hc.1]) (by simpa using hc.2.1) (by simpa using hc.2.2)
+      exact .stop rfl hf (by simp [hc.1]) (by simpa using hc.2.1) (by simpa using hc.2.2)
     have f0 := Fit.acts (k := 3) f a0.one
     obtain ⟨g1, o1, h3, h4⟩ := abort (past := past) cause (f0.small.le (by omega))
     have f1 := f0.free (State.walk_abort (i := .deliver) (History.View.cause cause))

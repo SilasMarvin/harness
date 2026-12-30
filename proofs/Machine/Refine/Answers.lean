@@ -78,9 +78,9 @@ theorem durable
             simp [ho, h3, h]
 
 theorem write_failed (refused : Bool) (f : Small g out 2)
-    (l : ∀ w, g.writing = some w → Gives past (kernel.write.State.lose { g with writing :=
-        none } w.then out)
-      (({ View.state past g out with writing := none } : State).lose (View.next w.then))) :
+    (l : ∀ w, g.writing = some w → (∀ op, w.then = .Spawned op → refused = false) →
+      Gives past (kernel.write.State.lose { g with writing := none } w.then out)
+        (({ View.state past g out with writing := none } : State).lose (View.next w.then))) :
     Gives past (kernel.write.State.write_failed g refused out)
       ((View.state past g out).writeFailed refused) := by
   unfold kernel.write.State.write_failed State.writeFailed
@@ -104,7 +104,7 @@ theorem write_failed (refused : Bool) (f : Small g out 2)
         (f.wider (m := 1) (by simp [h2])).fields
       exact ⟨g', o', by simp [h1, h4], by rw [h5, h3]; rfl⟩
     cases next <;> cases refused <;> first
-      | simpa [hw, core.option.Option.take, View.writing] using l
+      | simpa [hw, core.option.Option.take, View.writing] using l (by simp)
       | simpa [hw, core.option.Option.take, View.writing] using stay _ .AlreadyJournaled
       | simpa [hw, core.option.Option.take, View.writing] using stay _ .Stale
 

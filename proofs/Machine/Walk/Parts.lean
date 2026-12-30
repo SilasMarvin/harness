@@ -1,4 +1,4 @@
-import Machine.Keep
+import Machine.Good
 
 /-!
 # The parts of a step are sequences of actions

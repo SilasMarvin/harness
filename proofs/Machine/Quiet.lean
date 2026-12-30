@@ -114,7 +114,7 @@ theorem _root_.Machine.Act.moves (a : Act i n m s h s' h') (hw : s'.writing ≠ 
     (∃ w rest after, s.writing = none ∧ s.queue = w :: rest ∧
       afterAll s.history w.items = .ok after ∧ s'.writing = some ⟨after, w.next⟩ ∧
       s'.history = s.history ∧ s'.phase = s.phase ∧ s'.resume = s.resume ∧
-      s'.log = s.log ++ [.effect (.write w.items)]) ∨
+      s'.log = s.log ++ [.effect (.write w.items)] ∧ s'.queue = rest) ∨
     s.Fresh i ∧ s'.writing = none ∧ s'.phase ≠ .new ∧
       (∃ es, s'.log = s.log ++ es ∧ ∀ e ∈ es, e.quiet) ∧ (s.resume = none → s'.resume = none) ∧
       ∃ w, s.writing = some w ∧
@@ -123,12 +123,21 @@ theorem _root_.Machine.Act.moves (a : Act i n m s h s' h') (hw : s'.writing ≠ 
   acts a
   all_goals first
     | exact absurd rfl hw
-    | exact .inl ⟨_, _, _, ‹_›, ‹_›, ‹_›, rfl, trivial, trivial, trivial, rfl⟩
+    | exact .inl ⟨_, _, _, ‹_›, ‹_›, ‹_›, rfl, trivial, trivial, trivial, rfl, rfl⟩
     | (refine .inr ⟨‹_›, trivial, by grind, ?_, by simp, _, ‹_›, by grind⟩
        first
         | exact ⟨[], (List.append_nil _).symm, by simp⟩
         | (refine ⟨_, by (try simp only [List.append_assoc]); rfl, ?_⟩
            grind [Event.quiet]))
+
+/-- Only what follows an input writes. -/
+theorem _root_.Machine.Act.unwriting (a : Act i n m s h s' h') (hi : i ≠ .deliver)
+    (hw : s.writing = none) : s'.writing = none := by
+  acts a
+  case write => exact absurd ‹_› hi
+  all_goals first
+    | exact hw
+    | rfl
 
 end State
 end Machine

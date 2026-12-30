@@ -7,11 +7,11 @@ import Machine.Trace
 Every function of the model is a sequence of the actions below, each with what the code has checked
 before it (`Machine.Walk` proves this). So a property of all runs needs proof for each action only.
 
-`Act i n m s held s' held'`: while the kernel handles input `i`,
-    `s` becomes `s'`. `held` is a ticket
-that is in no field of the state: one that `i` brought, or that an action took from where it waited
-and the next one will answer or put elsewhere. `n` and `m` bound what the action adds to the
-state and the log: see `Machine.Load`.
+`Act i n m s held s' held'`: while the kernel handles input `i`, `s` becomes `s'`. `held` is a
+ticket that is in no field of the state: one that `i` brought, or that an action took from where it
+waited and the next one will answer or put elsewhere. `n` and `m` bound what the action adds to the
+state and the log: see `Machine.Load`. What `settle` does is the same after every input, and stands
+under `.deliver`, which allows the least. Only there is something written.
 -/
 
 namespace Machine
@@ -214,7 +214,7 @@ found that it breaks a rule. -/
 inductive Lost (i : Input) (s : State) (next : Then) : State → Prop
   | journal {after : St} : i = .written .failed ∨ i = .written .refused → s.Fresh i →
     s.writing = some ⟨after, next⟩ → Lost i s next { s with writing := none }
-  | illegal {items : List Item} {rest : List Write} {r : Rule} : s.writing = none →
+  | illegal {items : List Item} {rest : List Write} {r : Rule} : i = .deliver → s.writing = none →
     s.queue = ⟨items, next⟩ :: rest → afterAll s.history items = .error r →
     Lost i s next { s with queue := rest }
 
@@ -271,7 +271,8 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
       (({ s with marks := before ++ after } : State).tell m.interrupt.op (.ok .ignored)) none
   | forgetInterrupts {s : State} : Act i 0 0 s none s.forgetInterrupts none
   -- Stops
-  | stop {s : State} {cause : Cause} : i = .stop cause → s.stop = none → s.phase ≠ .closing →
+  | stop {s : State} {cause : Cause} : i = .stop cause → s.Fresh i → s.stop = none →
+    s.phase ≠ .closing →
     s.phase ≠ .over →
     Act i 1 0 s none (({ s with stop := some cause } : State).say (.stopped cause)) none
   | abortOp {s : State} (cause : Cause) : Act i 0 0 s none (s.abortOp cause) none
@@ -415,7 +416,8 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
   | record {s : State} {h : Held} : s.phase = .running ∨ s.phase = .finishing → s.failed = false →
     Act i 0 0 s (some h) (s.enqueue [⟨.record, .given h.op⟩] (.recorded h.op)) none
   -- Writes
-  | write {s : State} {w : Write} {rest : List Write} {after : St} : s.writing = none →
+  | write {s : State} {w : Write} {rest : List Write} {after : St} : i = .deliver →
+    s.writing = none →
     s.queue = w :: rest → afterAll s.history w.items = .ok after →
     Act i 0 0 s none (({ s with writing := some ⟨after, w.next⟩, queue := rest } : State).say
       (.write w.items)) none
@@ -461,7 +463,7 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
   | lostQueued {s : State} {w : Write} {rest : List Write} : s.failed = true → s.writing = none →
     s.queue = w :: rest →
     Act i 0 0 s none (({ s with queue := rest } : State).unwritten w.next) none
-  | spawnLost {s t : State} {op : Nat} : Lost i s (.spawned op) t →
+  | spawnLost {s t : State} {op : Nat} : Lost i s (.spawned op) t → i ≠ .written .refused →
     Act i 0 0 s none (({ t with failed := true, phase := .closing } : State).tell op
       (.error .journal)) none
   | resumeLost {s t : State} {op : Nat} : Lost i s (.resumed op) t →

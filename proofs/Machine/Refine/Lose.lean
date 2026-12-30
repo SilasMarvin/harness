@@ -214,7 +214,7 @@ theorem lose_rest (hf : g.failed = true) (hw : g.writing = none)
 /-- `g` is the state without the write for `next`, which was lost in the state `s`. -/
 theorem lose {i : Input} {s : State} (next : kernel.Then)
     (l : Lost i s (View.next next) (View.state past g out)) (hw : g.writing = none)
-    (m : Small g out 2)
+    (hr : ∀ op, next = .Spawned op → i ≠ .written .refused) (m : Small g out 2)
     (f : ∀ u, Act i 0 0 s none u none → u.writing = none → Fit past u none 2) :
     Gives past (kernel.write.State.lose g next out)
       ((View.state past g out).lose (View.next next)) := by
@@ -245,7 +245,7 @@ theorem lose {i : Input} {s : State} (next : kernel.Then)
     exact ⟨g', o', by simp [kernel.write.State.lose, h1, h4], by rw [h5, h3]; rfl⟩
   | Spawned op =>
     obtain ⟨w, h1, h2, h3⟩ := tell (past := past) (out := out) op (.Err .Journal) (by omega)
-    have h4 := f _ (.spawnLost l) (by simp [State.tell, State.say, hw])
+    have h4 := f _ (.spawnLost l (hr _ rfl)) (by simp [State.tell, State.say, hw])
     have h5 : ({ View.state past g out with failed := true, phase := .closing } : State).tell op.val
         (.error .journal) = View.state past { g with failed := true, phase := .Closing } w := by
       rw [h3]; rfl
