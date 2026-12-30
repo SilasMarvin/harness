@@ -304,10 +304,16 @@ fn check_call(limits: &Limits, layer: Layer, call: &Call, spent: &mut u64) {
             same_end();
             passed_on(&<[_]>::to_vec);
             let left = limits.turns - (turn - 1);
-            let expected = (left <= limits.warn_within).then(|| format!("{WARNING}{left}"));
+            let expected = (left <= limits.warn_within).then_some(left);
             let since = call.messages.iter().rev().take_while(|m| m.role != Role::Assistant);
-            let warnings = since.map(|m| m.text()).filter(|text| text.starts_with(WARNING));
-            assert_eq!(warnings.collect::<Vec<_>>(), Vec::from_iter(expected), "{call:?}");
+            let warnings = since.filter_map(|m| m.text().strip_prefix(WARNING)?.parse().ok());
+            let mut warnings: Vec<u32> = warnings.collect();
+            // A summary keeps the warnings before the replies it replaced.
+            if call.messages.iter().any(|m| m.text().starts_with("[Summary of the earlier")) {
+                assert!(warnings.is_sorted_by(|newer, older| newer < older), "{call:?}");
+                warnings.truncate(1);
+            }
+            assert_eq!(warnings, Vec::from_iter(expected), "{call:?}");
         }
         Layer::LowerBlocks => {
             same_end();
