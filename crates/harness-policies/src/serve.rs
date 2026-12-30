@@ -41,7 +41,8 @@ impl CustomEvent for Serving {
 }
 
 /// Durable custom event a [`Service`](crate::Service) records when a serve ends, and a
-/// [`Collaborative`](crate::Collaborative) when it stops to wait or to finish.
+/// [`Collaborative`](crate::Collaborative) when it stops to wait or to finish. Both record one of
+/// its own for a delivery whose message the history cannot hold; the rest of a serve goes on.
 ///
 /// To follow a delivery, subscribe before sending it and compare the [`DeliveryId`] its `send`
 /// returned with [`deliveries`](Self::deliveries): the first event naming it says how it ended. If
@@ -86,7 +87,6 @@ pub enum ServeEnd {
         /// The stop reason, for an [`Error::UnexpectedStop`].
         stop: Option<StopReason>,
         /// The limit, for an [`Error::BudgetExceeded`].
-        #[serde(with = "limit_name")]
         limit: Option<Limit>,
     },
     /// An interrupt stopped it.
@@ -116,31 +116,6 @@ impl ServeEnd {
             _ => {}
         }
         Some(Self::Failed { error: error.to_string(), stop, limit })
-    }
-}
-
-/// A [`Limit`] as the name it displays as.
-mod limit_name {
-    use harness_core::Limit;
-    use serde::Deserialize;
-    use serde::Deserializer;
-    use serde::Serialize;
-    use serde::Serializer;
-
-    pub(super) fn serialize<S: Serializer>(
-        limit: &Option<Limit>,
-        ser: S,
-    ) -> Result<S::Ok, S::Error> {
-        limit.as_ref().map(Limit::to_string).serialize(ser)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Limit>, D::Error> {
-        let named =
-            [Limit::Depth, Limit::LiveAgents, Limit::Tokens, Limit::Turns, Limit::TurnsPerLoop];
-        Ok(Option::<String>::deserialize(de)?.map(|name| {
-            let limit = named.into_iter().find(|limit| limit.to_string() == name);
-            limit.unwrap_or(Limit::Other(name.into()))
-        }))
     }
 }
 
@@ -179,6 +154,8 @@ pub(crate) struct Left {
     pub(crate) open: Option<Vec<DeliveryId>>,
     /// Only requests brought the input the model has yet to answer.
     pub(crate) requests_only: bool,
+    /// The serve that made the newest reply ended in something other than an answer.
+    pub(crate) rejected: bool,
 }
 
 impl Left {
@@ -193,6 +170,8 @@ impl Left {
         let mut records = session.records();
         let mut left = Self::default();
         let mut serving = Mark::default();
+        // Whether a serve ended since the newest reply.
+        let mut judged = false;
         while let Some(record) = records.next().await {
             let record = record?;
             if let Some(begun) = record.custom::<Serving>() {
@@ -202,9 +181,19 @@ impl Left {
                 serving.to_append = if begun.at_start { 0 } else { begun.deliveries.len() };
                 left.open = Some(begun.deliveries);
             } else if let Some(served) = record.custom::<Served>() {
-                left.open = None;
-                left.requests_only |= served?.end == ServeEnd::Skipped;
-                serving = Mark::default();
+                let Served { deliveries, end } = served?;
+                left.requests_only |= end == ServeEnd::Skipped;
+                if !std::mem::replace(&mut judged, true) {
+                    left.rejected = !matches!(end, ServeEnd::Answered { .. });
+                }
+                let open = left.open.take().unwrap_or_default();
+                let rest: Vec<_> =
+                    open.iter().filter(|id| !deliveries.contains(id)).copied().collect();
+                // One that names some of the deliveries is of those that could not be appended.
+                match rest.is_empty() || rest.len() == open.len() {
+                    true => serving = Mark::default(),
+                    false => left.open = Some(rest),
+                }
             }
             match &*record.event {
                 Event::AgentSpawned(_) => serving.runs += 1,
@@ -218,7 +207,11 @@ impl Left {
                     serving.checkpointed = true;
                     serving.maybe_seeded |= serving.runs > 0;
                 }
-                Event::ModelCallCompleted(call) => serving.replied |= call.turn.is_some(),
+                Event::ModelCallCompleted(call) if call.turn.is_some() => {
+                    serving.replied = true;
+                    judged = false;
+                    left.rejected = false;
+                }
                 _ => {}
             }
         }
@@ -231,7 +224,7 @@ impl Left {
         if appended < serving.to_append {
             left.open.iter_mut().for_each(|open| open.truncate(appended));
             if appended == 0 {
-                left = Self { open: None, requests_only: serving.before };
+                left = Self { open: None, requests_only: serving.before, ..left };
             }
         }
         // This run is one of them, and what it was seeded with is not restored input.

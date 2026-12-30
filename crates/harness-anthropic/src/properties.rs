@@ -403,7 +403,7 @@ fn a_history_is_sent_whole_or_refused(tc: TestCase) {
                 }
                 continue;
             }
-            Role::Assistant if marks.is_empty() => continue,
+            _ if marks.is_empty() => continue,
             Role::Assistant => "assistant",
             Role::User | Role::Tool => "user",
         };

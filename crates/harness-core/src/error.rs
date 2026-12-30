@@ -175,7 +175,8 @@ pub enum Error {
 }
 
 /// Which resource limit an [`Error::BudgetExceeded`] reports.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Limit {
     /// Agent depth ([`Lineage::depth`](crate::Lineage::depth)): `spent` is the depth the spawned
     /// agent would have.

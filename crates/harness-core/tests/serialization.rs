@@ -7,6 +7,7 @@ use harness_core::Block;
 use harness_core::CancelCause;
 use harness_core::Event;
 use harness_core::Lifetime;
+use harness_core::Limit;
 use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::Record;
@@ -402,4 +403,20 @@ fn an_invoked_origin_serializes_its_parent_call_as_parent() {
     let value = serde_json::to_value(&origin).unwrap();
     assert_eq!(value, json!({"kind": "invoked", "parent": "c0"}));
     assert_eq!(serde_json::from_value::<ToolCallOrigin>(value).unwrap(), origin);
+}
+
+#[test]
+fn a_limit_reads_back_as_itself() {
+    let expected = [
+        (Limit::Depth, json!("depth")),
+        (Limit::LiveAgents, json!("live_agents")),
+        (Limit::Tokens, json!("tokens")),
+        (Limit::Turns, json!("turns")),
+        (Limit::TurnsPerLoop, json!("turns_per_loop")),
+        (Limit::Other("turns".into()), json!({ "other": "turns" })),
+    ];
+    for (limit, wire) in expected {
+        assert_eq!(serde_json::to_value(&limit).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Limit>(wire).unwrap(), limit);
+    }
 }

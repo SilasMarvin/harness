@@ -5,6 +5,9 @@ use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use acp::Client;
@@ -27,6 +30,8 @@ use harness_core::Message;
 use harness_core::ModelRequest;
 use harness_core::Policy;
 use harness_core::Provider;
+use harness_core::ProviderError;
+use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::Role;
 use harness_core::Session;
@@ -34,6 +39,7 @@ use harness_core::StopReason as ModelStop;
 use harness_core::Usage;
 use harness_core::text_content;
 use harness_journal_sqlite::SqliteJournal;
+use harness_middleware::Retry;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
 use harness_policies::ServeEnd;
@@ -343,6 +349,68 @@ async fn a_prompt_whose_agent_finishes_fails_unless_it_was_cancelled() {
     }
 }
 
+/// Fails as soon as it is given a prompt.
+struct Fails;
+
+#[async_trait]
+impl Policy for Fails {
+    fn name(&self) -> Cow<'static, str> {
+        "Fails".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
+        let delivery = session.recv().await?;
+        session.push(Message::new(Role::User, delivery.content().to_vec())).await?;
+        Err(Error::Failed("no space left on the device".into()))
+    }
+}
+
+#[tokio::test]
+async fn a_session_whose_agent_failed_can_be_loaded_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(&dir, []).await;
+    let failed = AtomicBool::new(false);
+    config.agent = Box::new(move |_: &Path| {
+        if !failed.swap(true, Ordering::SeqCst) {
+            return Ok(Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Fails)));
+        }
+        Ok(agent(Arc::new(ScriptedProvider::new([Step::text("Hello."), Step::text("Back.")]))))
+    });
+    let log = Log::default();
+    let loaded = client(config, User::Allows, &log, |cx| async {
+        let cx = cx;
+        let id = new_session(&cx).await?;
+        prompt(&cx, &id, "go").await.expect_err("the agent failed");
+        prompt(&cx, &id, "again").await.expect_err("the agent has finished");
+        Ok(load(&cx, &id).await)
+    })
+    .await;
+    assert!(loaded.is_ok(), "{loaded:?}");
+}
+
+#[tokio::test]
+async fn a_session_whose_journal_failed_ends_its_turn_and_can_be_loaded_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let mut config = config(&dir, [Step::text("Back.")]).await;
+    let (poll, busy) = (Duration::from_secs(1), Duration::from_millis(50));
+    config.journal = Arc::new(SqliteJournal::open(&path, poll, busy).await.unwrap());
+    let log = Log::default();
+    client(config, User::Allows, &log, |cx| async {
+        let cx = cx;
+        let id = new_session(&cx).await?;
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        prompt(&cx, &id, "go").await.expect_err("the journal cannot be written");
+        other.execute_batch("ROLLBACK").unwrap();
+        load(&cx, &id).await?;
+        assert_eq!(prompt(&cx, &id, "again").await?, StopReason::EndTurn);
+        Ok(())
+    })
+    .await;
+    assert_eq!(log.lines(), ["agent: Back."]);
+}
+
 #[tokio::test]
 async fn a_cancel_stops_the_turn_and_the_session_goes_on() {
     for (first, until) in
@@ -456,6 +524,80 @@ async fn a_follower_that_lags_loses_nothing() {
         let seen: usize = log.0.borrow().iter().map(|line| line.len() - "agent: ".len()).sum();
         assert_eq!(seen, sessions * TURNS * WORDS.concat().len(), "with room for {room} events");
     }
+}
+
+/// Streams part of a reply and fails, then replies. A moment passes before each event, as over a
+/// network.
+struct FailsOnce(AtomicUsize);
+
+impl Provider for FailsOnce {
+    fn model(&self) -> &str {
+        "fails once"
+    }
+
+    fn complete(&self, _: ModelRequest) -> BoxStream<'static, ProviderEvent> {
+        let text = |text: &str| ProviderEvent::Delta(Delta::Text(text.into()));
+        let events = match self.0.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                let error = ProviderError::new(ProviderErrorKind::Overloaded, "the stream broke");
+                vec![text("Par"), text("tial"), ProviderEvent::Error(error)]
+            }
+            _ => vec![
+                text("Hello, "),
+                text("world."),
+                ProviderEvent::Done {
+                    content: vec![Block::text("Hello, world.")],
+                    stop: ModelStop::EndTurn,
+                    usage: Usage::default(),
+                },
+            ],
+        };
+        futures::stream::iter(events)
+            .then(|event| async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                event
+            })
+            .boxed()
+    }
+}
+
+#[tokio::test]
+async fn a_reply_after_a_call_that_failed_midway_is_sent_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(&dir, []).await;
+    let provider = Arc::new(FailsOnce(AtomicUsize::new(0)));
+    config.agent = Box::new(move |_: &Path| Ok(agent(provider.clone())));
+    let log = Log::default();
+    client(config, User::Allows, &log, |cx| async {
+        let cx = cx;
+        let id = new_session(&cx).await?;
+        assert!(prompt(&cx, &id, "go").await.is_err());
+        log.push("failed");
+        assert_eq!(prompt(&cx, &id, "again").await?, StopReason::EndTurn);
+        Ok(())
+    })
+    .await;
+    assert_eq!(log.lines(), ["agent: Partial", "failed", "agent: Hello, world."]);
+}
+
+#[tokio::test]
+async fn a_reply_after_an_attempt_that_failed_midway_is_sent_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(&dir, []).await;
+    let provider = Arc::new(FailsOnce(AtomicUsize::new(0)));
+    config.agent = Box::new(move |_: &Path| {
+        let (attempts, wait) = (NonZeroU32::new(2).unwrap(), Duration::from_millis(1));
+        let retry = Retry::new(attempts, wait, wait);
+        Ok(agent(provider.clone()).layer_model(Arc::new(retry)))
+    });
+    let log = Log::default();
+    client(config, User::Allows, &log, |cx| async move {
+        let id = new_session(&cx).await?;
+        assert_eq!(prompt(&cx, &id, "go").await?, StopReason::EndTurn);
+        Ok(())
+    })
+    .await;
+    assert_eq!(log.lines(), ["agent: PartialHello, world."]);
 }
 
 #[tokio::test]
