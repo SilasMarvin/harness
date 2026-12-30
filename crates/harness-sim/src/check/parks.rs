@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use harness_core::AgentId;
 use harness_core::Error;
 use harness_core::Event;
+use harness_core::Lifetime;
 use harness_core::Role;
 use harness_core::render_text;
 
@@ -264,7 +265,8 @@ impl Checker<'_> {
     }
 
     /// Whether a stop of `life` before `at` may have come before the last of its calls ended, which
-    /// one does once what it wrote is durable: its parks and its result.
+    /// one does once what it wrote is durable, its parks and its result, and its sub-agents are
+    /// over.
     fn stopped_with_calls(&self, life: &Life, at: usize) -> bool {
         let ended = self.between(life.from, at).filter(
             |(_, what)| matches!(what, What::ToolEnded { agent, .. } if *agent == life.agent),
@@ -277,7 +279,13 @@ impl Checker<'_> {
         let writes = self.appends_of(life).filter(|(asked, append)| {
             *asked < at && append.events.iter().any(|event| of_a_call(event))
         });
-        let durable = writes.filter_map(|(_, append)| append.done.map(|(done, _)| done));
+        let sub_agents = self.lives.iter().filter(|sub| {
+            (sub.parent, sub.lifetime) == (Some(life.agent), Lifetime::Call)
+                && (life.from..at).contains(&sub.from)
+        });
+        let finishes = sub_agents.filter_map(|sub| self.appends.get(&sub.finish?));
+        let writes = writes.map(|(_, append)| append).chain(finishes);
+        let durable = writes.filter_map(|append| append.done.map(|(done, _)| done));
         let ended = ended.map(|(i, _)| i).chain(durable).map(|i| self.at(i)).max();
         self.stops(life, at).iter().any(|(begun, ..)| Some(self.at(*begun)) <= ended)
     }

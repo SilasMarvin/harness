@@ -41,7 +41,7 @@ const SCENARIOS: Plans = scenarios![
     "wait-outlives-a-dropped-step" "interrupt-as-a-step-is-dropped" "interrupts-beside-a-wait"
     "note-beside-checkpoints" "test-agent-as-the-harness-drops" "shutdown-as-calls-return"
     "interrupt-of-what-was-reserved-for" "interrupt-for-a-later-delivery"
-    "request-answered-unpolled"
+    "request-answered-unpolled" "shutdown-as-a-calls-sub-agent-ends"
 ];
 
 /// Programs that do too much to be run in every way: one with a history of thousands of messages,
