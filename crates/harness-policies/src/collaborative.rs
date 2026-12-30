@@ -49,7 +49,11 @@ use crate::start;
 /// Each time it stops to wait or to finish, it records a [`Served`](crate::Served) naming the
 /// deliveries it took in this run since the one before, and how that work ended.
 ///
-/// It answers no requests: a delivery sent with [`Cx::request`](harness_core::Cx::request) is
+/// A delivery whose message the history cannot hold ([`Session::push`]), such as one with a tool
+/// use, fails by itself: a [`Served`](crate::Served) naming only it says why, and a request is
+/// answered with that error. The policy goes on without it.
+///
+/// It answers no other requests: a delivery sent with [`Cx::request`](harness_core::Cx::request) is
 /// folded in as any other, and its requester waits until its timeout or until the agent finishes.
 #[derive(Debug)]
 pub struct Collaborative {
@@ -149,10 +153,11 @@ impl Collaborative {
             let closed = loop {
                 match session.try_recv() {
                     Ok(Some(d)) => {
-                        work.under_way = true;
-                        work.deliveries.push(d.id());
-                        session.push(self.delivery_content.message(&d)).await?;
-                        unseen = true;
+                        if self.delivery_content.append(session, &d).await? {
+                            work.under_way = true;
+                            work.deliveries.push(d.id());
+                            unseen = true;
+                        }
                     }
                     Ok(None) => break false,
                     Err(Error::Closed) => break true,

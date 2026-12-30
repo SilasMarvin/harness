@@ -305,7 +305,8 @@ static PROVIDER: LazyLock<OpenAI> =
 fn a_history_is_sent_whole_or_refused(tc: TestCase) {
     let (messages, marks) = draw_history(&tc);
     let request = ModelRequest { messages, tools: Vec::new(), params: ModelParams::new() };
-    let wire = match PROVIDER.build_wire(&request) {
+    let provider = OpenAI { tool_result_images: tc.draw(gs::booleans()), ..PROVIDER.clone() };
+    let wire = match provider.build_wire(&request) {
         Ok(wire) => serde_json::to_value(wire).unwrap(),
         Err(e) => return assert_eq!(e.kind, ProviderErrorKind::Unsupported),
     };
@@ -313,9 +314,9 @@ fn a_history_is_sent_whole_or_refused(tc: TestCase) {
     for (role, marks) in marks {
         // Each tool result is a message of its own, holding the marks of its id and two blocks.
         let (role, messages) = match role {
+            _ if marks.is_empty() => continue,
             Role::System => ("system", vec![marks]),
             Role::User => ("user", vec![marks]),
-            Role::Assistant if marks.is_empty() => continue,
             Role::Assistant => ("assistant", vec![marks]),
             Role::Tool => ("tool", marks.chunks(3).map(<[String]>::to_vec).collect()),
         };

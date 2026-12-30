@@ -102,11 +102,18 @@ impl Session {
         }
     }
 
-    /// The agent finished with `error`, so it answers no prompt.
-    pub fn finished(&self, error: Option<&str>) -> acp::Result<()> {
-        let error = error.unwrap_or("the session has ended");
+    /// Wait until the agent has finished, and return why it answers no more prompts.
+    pub async fn finished(&self) -> String {
+        match self.handle.join().await {
+            Ok(_) => "the session has ended".into(),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    /// Answer the prompt that is waiting, if one is, with `error`.
+    pub fn fail(&self, error: String) -> acp::Result<()> {
         match self.prompt.lock().take() {
-            Some(prompt) => prompt.answer(Err(error.into())),
+            Some(prompt) => prompt.answer(Err(error)),
             None => Ok(()),
         }
     }

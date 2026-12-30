@@ -22,7 +22,8 @@ type Lower = dyn Fn(&Block) -> Option<Content> + Send + Sync;
 /// content of each [`ToolResult`] the function keeps is rewritten the same way.
 ///
 /// Use it to send [custom blocks](harness_core::CustomBlock) to a provider that cannot represent
-/// them, for example a citation lowered to text. Only the request is rewritten; the history and
+/// them, for example a citation lowered to text, or an image in a tool result to a provider that
+/// takes only text there. Only the request is rewritten; the history and
 /// journal keep the original blocks, so the agent can be resumed and the blocks lowered differently
 /// later.
 pub struct LowerBlocks {

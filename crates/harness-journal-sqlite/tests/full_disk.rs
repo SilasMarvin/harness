@@ -9,6 +9,9 @@ use futures::TryStreamExt;
 use harness_core::AgentId;
 use harness_core::Event;
 use harness_core::Journal;
+use harness_core::Lineage;
+use harness_core::event::AgentFinished;
+use harness_core::event::AgentSpawned;
 use harness_core::event::Custom;
 use harness_journal_sqlite::SqliteJournal;
 
@@ -26,6 +29,23 @@ fn limit_file_size(bytes: Option<u64>) {
 fn note(agent: AgentId) -> Arc<Event> {
     let (kind, data) = ("note".to_string(), serde_json::json!("x".repeat(1000)));
     Arc::new(Event::from(Custom { agent, kind, data, durable: true }))
+}
+
+fn spawned(agent: AgentId) -> Arc<Event> {
+    Arc::new(Event::from(AgentSpawned {
+        agent,
+        lineage: Lineage::root(),
+        policy: "test".into(),
+        name: None,
+        resumed: true,
+        after: None,
+        tool_use: None,
+        lifetime: None,
+    }))
+}
+
+fn finished(agent: AgentId) -> Arc<Event> {
+    Arc::new(Event::from(AgentFinished { agent, message: None, error: None, cancel_cause: None }))
 }
 
 async fn open(path: &std::path::Path) -> SqliteJournal {
@@ -55,5 +75,20 @@ async fn an_append_stopped_partway_keeps_nothing_and_the_journal_goes_on() {
         journal.append(&[note(agent)]).await.unwrap();
         kept += 1;
         assert_eq!(load(&open(&path).await).await, kept, "room for {room} bytes");
+
+        // An agent whose finish fails as its commit is written is free all the same.
+        let agent = AgentId::new();
+        journal.append(&[spawned(agent)]).await.unwrap();
+        let written = std::fs::metadata(&log).unwrap().len();
+        limit_file_size(Some(written + room.min(4_120)));
+        let finish = journal.append(&[finished(agent)]).await;
+        let next = journal.append(&[note(agent)]).await;
+        limit_file_size(None);
+        for result in [finish, next] {
+            let Err(e) = result else { panic!("room for {room} bytes") };
+            assert!(e.to_string().contains("commit failed"), "{e}");
+        }
+        journal.append(&[spawned(agent)]).await.unwrap();
+        journal.append(&[finished(agent)]).await.unwrap();
     }
 }
