@@ -679,6 +679,11 @@ impl Checker<'_> {
             if life.finish.is_some() || !self.is_open(life.agent, life.phase) {
                 continue;
             }
+            // Had a resume's own append not been kept, another runtime could have resumed the
+            // agent, so nothing follows one that failed. The probes check that it can be resumed.
+            if life.resumed && life.failure == Some(life.from) {
+                continue;
+            }
             let how = life.started_by.map_or("never returned", |(_, how)| how);
             let what = if life.resumed { "resume" } else { "spawn" };
             let detail = format!(
