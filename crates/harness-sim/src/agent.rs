@@ -81,13 +81,26 @@ use crate::sched::quiet;
 use crate::world::What;
 use crate::world::World;
 
-/// The agent of entry `entry` of the plan, named `label`, with instructions of version
-/// `instructions`.
+/// The name that the start seen at `start` gives an agent labelled `label`, which the journal then
+/// has: two starts of one agent at once can append the same otherwise.
+fn started(label: &str, start: usize) -> String {
+    format!("{label}@{start}")
+}
+
+/// The label in a name an agent was given, and where the start that gave it was seen.
+pub fn start_of(name: &str) -> Option<(&str, usize)> {
+    let (label, start) = name.split_once('@')?;
+    Some((label, start.parse().ok()?))
+}
+
+/// The agent of entry `entry` of the plan, labelled `label`, for the start seen at `start`, with
+/// instructions of version `instructions`.
 pub fn agent(
     world: &Arc<World>,
     runtime: usize,
     entry: usize,
     label: &str,
+    start: usize,
     instructions: Option<u8>,
 ) -> Agent {
     let plan = &world.plan.agents[entry];
@@ -109,7 +122,7 @@ pub fn agent(
         SimTool { _dropped: Some(dropped), ..SimTool::new(world.clone(), runtime, name) }
     };
     let mut agent = Agent::new(provider, Arc::new(policy))
-        .name(label)
+        .name(started(label, start))
         .tool(Arc::new(tool("act")))
         .tool(Arc::new(tool("finish")))
         .layer_spawn(Arc::new(FailsAs(plan.spawn_fails)))

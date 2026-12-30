@@ -35,7 +35,7 @@ const SCENARIOS: Plans = scenarios![
     "reasoning-over-a-parked-call" "call-ends-before-its-sub-agent" "reservation-in-a-shutdown"
     "resume-as-another-finishes" "close-between-starts" "close-in-another-runtime"
     "interrupt-after-dropped-sample" "request-before-a-note" "wait-seen-in-the-next-run"
-    "refused-push-after-dropped-step"
+    "refused-push-after-dropped-step" "resumes-around-a-failed-start" "resumes-at-once"
 ];
 
 /// Programs that do too much to be run in every way: one with a history of thousands of messages,

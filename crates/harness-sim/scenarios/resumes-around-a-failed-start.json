@@ -1,0 +1,69 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          "Step",
+          {
+            "StepFor": 1000
+          }
+        ]
+      },
+      "replies": [
+        {
+          "wait": 20,
+          "deltas": 2
+        },
+        {
+          "wait": 20
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ],
+    [
+      {
+        "Join": {
+          "agent": 0,
+          "wait": 5000
+        }
+      },
+      {
+        "Resume": {
+          "agent": 0
+        }
+      }
+    ],
+    [
+      {
+        "OnFinish": {
+          "agent": 0,
+          "wait": 5000,
+          "acts": [
+            {
+              "Resume": {
+                "agent": 0,
+                "instructions": 0
+              }
+            }
+          ]
+        }
+      }
+    ]
+  ],
+  "faults": {
+    "Listed": {
+      "append a0 4": {
+        "Fail": "None"
+      }
+    }
+  }
+}

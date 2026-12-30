@@ -136,10 +136,7 @@ impl Checker<'_> {
                 {
                     wrong("resumed", format!("{spawned:?}, after {newest:?}"));
                 }
-                // Which of two resumes made the append is not sure if one was dropped.
-                let sure = !self.dropped_start(life.agent, life.from)
-                    && !self.shared.contains(&life.agent);
-                if !sure
+                if self.shared.contains(&life.agent)
                     || !life.kept
                     || append.kept.is_some_and(|(_, kept)| kept < append.events.len())
                 {

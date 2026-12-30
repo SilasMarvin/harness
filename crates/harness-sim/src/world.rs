@@ -1123,9 +1123,9 @@ impl State {
         let agent = events[0].agent().expect("a journaled event belongs to an agent");
         for event in events {
             if let Event::AgentSpawned(spawned) = &**event
-                && let Some(name) = &spawned.name
+                && let Some((name, _)) = spawned.name.as_deref().and_then(agent::start_of)
             {
-                self.names.insert(agent, name.clone());
+                self.names.insert(agent, name.into());
                 let entry = name.trim_start_matches('a').split('.').next().unwrap_or_default();
                 if let Ok(entry) = entry.parse::<usize>()
                     && !spawned.resumed

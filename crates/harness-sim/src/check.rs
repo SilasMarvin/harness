@@ -19,6 +19,7 @@ use harness_core::without_bound_thinking;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::agent::start_of;
 use crate::plan::Act;
 use crate::plan::AgentPlan;
 use crate::plan::Ending;
@@ -420,22 +421,6 @@ impl Checker<'_> {
         broken.filter(|(_, append)| *append < at).map(|(rule, _)| rule.clone())
     }
 
-    /// Whether a spawn, resume or abandon of `agent` was dropped.
-    fn dropped_start(&self, agent: AgentId, at: usize) -> bool {
-        let mut before = self.w.seen[..at.min(self.w.seen.len())].iter();
-        before.any(|seen| match &seen.what {
-            What::Spawned { spawn, result: Outcome::Dropped } => {
-                matches!(&self.w.seen[*spawn].what, What::Spawning { label, .. }
-                    if *label == self.w.name(agent))
-            }
-            What::Resumed { resume, result: Outcome::Dropped } => {
-                matches!(&self.w.seen[*resume].what, What::Resuming { agent: a, .. } if *a == agent)
-            }
-            What::Abandoned { agent: a, result: Outcome::Dropped, .. } => *a == agent,
-            _ => false,
-        })
-    }
-
     /// Whether `agent` is one that [`Cx::for_test`](harness_core::Cx::for_test) made, which has no
     /// life of its own.
     fn is_test_agent(&self, agent: AgentId) -> bool {
@@ -545,51 +530,9 @@ impl Checker<'_> {
         lives
     }
 
-    /// Where the spawn or resume that made `append` was seen.
+    /// Where the spawn or resume that made `append` was seen, if it starts an agent.
     fn asked(&self, append: &Append) -> Option<usize> {
-        let name = self.w.name(append.agent);
-        let in_phase = |(at, _): &(usize, &What)| self.w.seen[*at].phase == append.phase;
-        let call = self.between(0, append.seen).filter(in_phase).filter(|(_, what)| match what {
-            What::Spawning { label, .. } => *label == name,
-            What::Resuming { runtime, agent, .. } => {
-                *runtime == append.runtime && *agent == append.agent
-            }
-            _ => false,
-        });
-        let resumed = append.starts().is_some_and(|spawned| spawned.resumed);
-        let of_kind = call.filter(|(_, what)| matches!(what, What::Resuming { .. }) == resumed);
-        let calls: Vec<usize> = of_kind.map(|(call, _)| call).collect();
-        // One that a stop ended returns before its write, if it had read what it resumes.
-        let stopped = |call: usize, at: usize| {
-            matches!(
-                &self.w.seen[at].what,
-                What::Resumed { result: Outcome::Err(Error::ShutDown | Error::Cancelled), .. }
-            ) && self.loads(append.agent, call, at)
-        };
-        let is_open = |call: &&usize| match self.returned(**call) {
-            // One of an agent that is already being resumed appends nothing.
-            Some((at, _))
-                if matches!(
-                    &self.w.seen[at].what,
-                    What::Resumed { result: Outcome::Err(Error::DuplicateAgent(_)), .. }
-                ) =>
-            {
-                false
-            }
-            Some((at, how)) => at > append.seen || how == "dropped" || stopped(**call, at),
-            None => true,
-        };
-        // A resume reads the journal before it writes.
-        let reads = |call: &&usize| !resumed || self.loads(append.agent, **call, append.seen);
-        let writes = |call: &&usize| is_open(call) && reads(call);
-        calls.iter().rfind(writes).or(calls.iter().rfind(is_open)).or(calls.last()).copied()
-    }
-
-    /// Whether something read the records of `agent` between `from` and `to`.
-    fn loads(&self, agent: AgentId, from: usize, to: usize) -> bool {
-        let kind = format!("{} {} ", Io::Load.name(), self.w.name(agent));
-        self.between(from, to)
-            .any(|(_, what)| matches!(what, What::Io { key, .. } if key.starts_with(&kind)))
+        start_of(append.starts()?.name.as_deref()?).map(|(_, start)| start)
     }
 
     /// Where the inbox of `life` was there at the latest: once whoever starts it had asked, and an

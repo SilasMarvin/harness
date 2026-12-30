@@ -714,7 +714,6 @@ impl Actor {
         }
         let label = world.new_agent(entry)?;
         let plan = &world.plan.agents[entry];
-        let agent = agent::agent(world, self.runtime, entry, &label, plan.instructions);
         let parent = self.cx.as_ref().map(Cx::agent_id);
         let lifetime = if self.cx.is_some() { lifetime } else { Lifetime::Detached };
         let messages = agent::seed(world, plan.seed);
@@ -731,7 +730,7 @@ impl Actor {
         };
         let spawning = What::Spawning {
             runtime: self.runtime,
-            label,
+            label: label.clone(),
             parent,
             run: self.run,
             lifetime,
@@ -740,6 +739,7 @@ impl Actor {
             into: slot.as_ref().map(|inbox| inbox.id()),
         };
         let spawn = world.saw(spawning);
+        let agent = agent::agent(world, self.runtime, entry, &label, spawn, plan.instructions);
         let dropped = What::Spawned { spawn, result: Outcome::Dropped };
         let waiting = Waiting { world, dropped: Some(dropped) };
         let execute = async {
@@ -806,12 +806,12 @@ impl Actor {
         let world = &self.world;
         let (Some(harness), Some(entry)) = (world.harness(runtime), self.entry(id)) else { return };
         let label = world.name(id);
-        let instructions = instructions.or(world.plan.agents[entry].instructions);
-        let agent = agent::agent(world, runtime, entry, &label, instructions);
-        let instructions = instructions.map(|version| agent::instructions(version).text());
+        let version = instructions.or(world.plan.agents[entry].instructions);
+        let instructions = version.map(|version| agent::instructions(version).text());
         let prompt = prompt.then(|| format!("prompt {}", world.number()));
         let resuming = What::Resuming { runtime, agent: id, instructions, prompt: prompt.clone() };
         let resume = world.saw(resuming);
+        let agent = agent::agent(world, runtime, entry, &label, resume, version);
         let dropped = What::Resumed { resume, result: Outcome::Dropped };
         let waiting = Waiting { world, dropped: Some(dropped) };
         let mut builder = harness.resume(id, agent);
