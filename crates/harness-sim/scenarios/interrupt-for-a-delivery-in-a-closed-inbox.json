@@ -1,0 +1,60 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Do": {
+              "Background": [
+                {
+                  "AwaitDelivery": 5000
+                }
+              ]
+            }
+          },
+          {
+            "Receive": 0
+          }
+        ]
+      }
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "CloseInbox": {
+          "Agent": 0
+        }
+      }
+    ],
+    [
+      {
+        "Wait": 20
+      },
+      {
+        "Send": {
+          "Agent": 0
+        }
+      },
+      {
+        "InterruptDelivery": {
+          "to": {
+            "Agent": 0
+          },
+          "back": 0,
+          "note": "Text"
+        }
+      },
+      {
+        "Look": 0
+      }
+    ]
+  ],
+  "append_takes": 20
+}

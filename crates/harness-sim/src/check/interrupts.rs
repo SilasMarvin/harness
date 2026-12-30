@@ -68,8 +68,8 @@ impl Op<'_> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Serves {
     Now,
-    /// It will once the delivery is taken, seen here.
-    From(usize),
+    /// It will once the delivery is taken, at some moment between these.
+    From(usize, usize),
     /// It did, and is over.
     Over,
     Unsure,
@@ -150,14 +150,14 @@ impl Checker<'_> {
                     });
                 let serves = of.map_or(Serves::Now, |of| self.serves_then(life, ops, of, begun));
                 let (at, returned) = match serves {
-                    Serves::From(taken) => (taken, taken),
+                    Serves::From(from, to) => (from, to),
                     _ => (begun, returned),
                 };
                 interrupts.push(Interrupt {
                     begun: at,
                     sure: at > started
                         && returned < ended
-                        && matches!(serves, Serves::Now | Serves::From(_)),
+                        && matches!(serves, Serves::Now | Serves::From(..)),
                     late: serves == Serves::Over,
                     ended: returned,
                     note: note.as_ref().map(|note| message(note)),
@@ -225,7 +225,10 @@ impl Checker<'_> {
                 self.stopped_at(at).is_some_and(|returned| returned < took)
             });
             return match took {
-                Some((took, _)) if sure => Serves::From(took),
+                Some((ended, What::SessionEnded { since, .. })) if sure => {
+                    Serves::From(*since, ended)
+                }
+                Some((begun, _)) if sure => Serves::From(begun, taken),
                 _ => Serves::Unsure,
             };
         }
