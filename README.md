@@ -74,7 +74,7 @@ impl Tool for Adder {
     }
 
     async fn call(&self, input: Add, _cx: Cx) -> Result<i64, ToolError> {
-        Ok(input.a + input.b)
+        input.a.checked_add(input.b).ok_or_else(|| ToolError::message("the sum overflows"))
     }
 }
 
