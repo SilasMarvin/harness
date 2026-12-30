@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use serde::Deserialize;
+use serde::Serialize;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -27,11 +29,31 @@ use crate::id::AgentId;
 use crate::router::Route;
 use crate::router::Router;
 
-/// Names a delivery among those one inbox has accepted. Sending gives it to the sender, and
-/// [`Delivery::id`] to the recipient. [`Cx::interrupt_delivery`](crate::Cx::interrupt_delivery)
-/// takes it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DeliveryId(pub(crate) u64);
+/// Names a delivery that an inbox accepted. No two deliveries share one, also across restarts, so
+/// it can be journaled in a [`CustomEvent`](crate::event::CustomEvent). Sending gives it to the
+/// sender, and [`Delivery::id`] to the recipient.
+/// [`Cx::interrupt_delivery`](crate::Cx::interrupt_delivery) takes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DeliveryId {
+    /// The inbox, which lives as long as one run of its agent.
+    inbox: Uuid,
+    /// Its place among those the inbox accepted, from 1.
+    number: u64,
+}
+
+impl DeliveryId {
+    /// What a delivery that no inbox accepted has.
+    const NONE: Self = Self { inbox: Uuid::nil(), number: 0 };
+
+    pub(crate) fn new(inbox: Uuid, number: u64) -> Self {
+        Self { inbox, number }
+    }
+
+    /// Its number in `inbox`, or 0, which names none, if another accepted it.
+    pub(crate) fn number_in(self, inbox: Uuid) -> u64 {
+        if self.inbox == inbox { self.number } else { 0 }
+    }
+}
 
 /// Content sent to an agent's inbox, built by [`Cx::send`](crate::Cx::send),
 /// [`Cx::request`](crate::Cx::request), [`Cx::reply`](crate::Cx::reply), or the same methods on
@@ -49,7 +71,7 @@ pub struct Delivery {
 
 impl Delivery {
     pub(crate) fn new(from: AgentId, content: Content) -> Self {
-        Self { id: DeliveryId(0), from, content, correlation: None, ask: None }
+        Self { id: DeliveryId::NONE, from, content, correlation: None, ask: None }
     }
 
     /// The delivery that carries `ask`.
@@ -68,8 +90,8 @@ impl Delivery {
         self.id = id;
     }
 
-    /// Its place among the deliveries its recipient's inbox accepted, as sending it returned. A
-    /// reply never enters an inbox, so its id names no delivery.
+    /// What names it, as sending it returned. A reply never enters an inbox, so its id names no
+    /// delivery.
     pub fn id(&self) -> DeliveryId {
         self.id
     }
@@ -143,7 +165,7 @@ impl EndpointInbox {
                 return Err(Error::Closed);
             }
             state.accepted += 1;
-            let id = DeliveryId(state.accepted);
+            let id = DeliveryId::new(self.id.uuid(), state.accepted);
             delivery.queued_as(id);
             state.queue.push_back(delivery);
             id

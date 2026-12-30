@@ -204,8 +204,8 @@ impl AgentHandle {
     /// does nothing, so it never reaches work for a later delivery.
     ///
     /// Fails as `interrupt` does, and with [`Error::Failed`](crate::Error::Failed) when the
-    /// agent's inbox accepted no such delivery. `delivery` is what the send to this agent returned:
-    /// deliveries of other inboxes have the same ids.
+    /// agent's inbox accepted no such delivery in this run, as when `delivery` was sent to another
+    /// agent, or before the agent was resumed.
     pub fn interrupt_delivery(&self, delivery: DeliveryId, note: Option<Content>) -> Result<()> {
         self.driver.interrupt(Some(delivery), note)
     }

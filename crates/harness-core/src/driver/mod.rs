@@ -34,6 +34,7 @@ use harness_kernel::Written;
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 pub(crate) use self::batch::Body;
 use self::batch::Change;
@@ -83,6 +84,8 @@ use crate::tool::ToolSet;
 /// One agent, from the reservation of its inbox to its finish.
 pub(crate) struct Driver {
     pub(crate) id: AgentId,
+    /// Names its inbox in a [`DeliveryId`].
+    inbox: Uuid,
     pub(crate) rt: Arc<RuntimeShared>,
     /// Cancelled once the agent is stopped, or its policy has returned.
     pub(crate) stopped: CancellationToken,
@@ -211,6 +214,7 @@ struct Inner {
     closing: bool,
 
     arriving: Option<Delivery>,
+    inbox_id: Uuid,
     inbox: VecDeque<Delivery>,
 
     live: Live,
@@ -253,6 +257,7 @@ impl Driver {
     /// An agent that has not started. Its inbox takes deliveries.
     pub(crate) fn new(rt: Arc<RuntimeShared>, id: AgentId) -> Arc<Self> {
         let stopped = CancellationToken::new();
+        let inbox_id = Uuid::now_v7();
         Arc::new_cyclic(|me| {
             let inner = Inner {
                 me: me.clone(),
@@ -277,6 +282,7 @@ impl Driver {
                 dispatched: None,
                 closing: false,
                 arriving: None,
+                inbox_id,
                 inbox: VecDeque::new(),
                 live: Live::default(),
                 changes: Vec::new(),
@@ -301,6 +307,7 @@ impl Driver {
             };
             Self {
                 id,
+                inbox: inbox_id,
                 rt,
                 stopped,
                 over: CancellationToken::new(),
@@ -418,7 +425,10 @@ impl Driver {
         let answered = self.ask_now(Asked::Interrupt, bodies, |op, ids| {
             let note = note.map(|note| ids.shape(&note));
             match delivery {
-                Some(delivery) => Input::InterruptDelivery { op, delivery: delivery.0, note },
+                Some(delivery) => {
+                    let delivery = delivery.number_in(self.inbox);
+                    Input::InterruptDelivery { op, delivery, note }
+                }
                 None => Input::Interrupt { op, note },
             }
         });
@@ -725,7 +735,7 @@ impl Inner {
             Effect::Refused(_) => {}
             Effect::Queued(number) => {
                 if let Some(mut delivery) = self.arriving.take() {
-                    delivery.queued_as(DeliveryId(number));
+                    delivery.queued_as(DeliveryId::new(self.inbox_id, number));
                     self.inbox.push_back(delivery);
                 }
             }
