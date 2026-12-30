@@ -13,6 +13,7 @@ use common::FaultyJournal;
 use common::Gate;
 use common::ONE;
 use common::brief;
+use common::brief_history;
 use common::calls;
 use common::check_settled;
 use common::drop_after;
@@ -35,6 +36,7 @@ use harness_core::Result;
 use harness_core::Role;
 use harness_core::StopReason;
 use harness_core::Thinking;
+use harness_core::ToolSet;
 use harness_core::ToolValue;
 use harness_core::Usage;
 use harness_core::middleware::ContextUpdate;
@@ -387,6 +389,63 @@ async fn instructions_that_waited_for_a_parked_call_outlast_a_failed_request() {
         .boxed()
     });
     assert_eq!(reinstructed(&run, &gate, goes_on).await, 1);
+}
+
+/// The policy put the instructions there itself, so the first request that would apply them changes
+/// nothing. They are not applied again over what the policy puts there later.
+#[tokio::test]
+async fn a_policys_own_instructions_outlast_those_a_request_found_in_place() {
+    let (run, gate) = (parked(true).await, Gate::new());
+    gate.open();
+    let goes_on = policy(|session| {
+        async move {
+            session.dispatch(ONE).await?;
+            let instructed = |text: &str, history: &[Arc<Message>]| {
+                let system = Arc::new(Message::system(text));
+                std::iter::once(system).chain(history.iter().cloned()).collect::<Vec<_>>()
+            };
+            let bare = session.history().to_vec();
+            session.checkpoint_context(instructed("be brief", &bare)).await?;
+            session.build_request().await?;
+            session.checkpoint_context(instructed("the policy's own", &bare)).await?;
+            let request = session.build_request().await?;
+            assert_eq!(request.messages[0].text(), "the policy's own");
+            Ok(Arc::new(Message::assistant("done")))
+        }
+        .boxed()
+    });
+    assert_eq!(reinstructed(&run, &gate, goes_on).await, 2);
+}
+
+/// `Cx::parked` fails in a call made with `invoke_tool`, also by a call that may park itself.
+#[tokio::test]
+async fn a_call_that_a_tool_makes_cannot_park() {
+    let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
+    let outer = tool("outer", |_, cx| {
+        async move {
+            let parks = tool("parks", |_, cx| {
+                async move {
+                    let parked = cx.parked(async {}).await;
+                    assert!(matches!(parked, Err(Error::Failed(_))), "{parked:?}");
+                    Ok(ToolValue::text("refused"))
+                }
+                .boxed()
+            });
+            let tools = Arc::new(ToolSet::new(vec![parks]).unwrap());
+            let nested = cx.invoke_tool(tools, "parks", serde_json::json!({})).await?;
+            cx.parked(async {}).await?;
+            Ok(nested)
+        }
+        .boxed()
+    });
+    let agent = Agent::new(provider([calls("outer", &["a"]), Step::text("done")]), resuming())
+        .tool(outer)
+        .keep_parked_calls();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+    let history = brief_history(&handle.snapshot().history);
+    assert!(history.contains(&r#"tool a="refused""#.to_string()), "{history:?}");
+    harness.shutdown().await;
 }
 
 /// The policy drops its dispatch, and returns before the call has ended or after it.

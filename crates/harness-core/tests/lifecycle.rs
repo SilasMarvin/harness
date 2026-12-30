@@ -756,3 +756,45 @@ async fn instructions_given_on_resume_to_an_agent_without_a_history_are_its_firs
     assert_eq!(texts(&history), [(Role::System, "be brief".into())]);
     harness.shutdown().await;
 }
+
+/// Cancels an agent when it is woken.
+struct CancelsOther(AgentHandle);
+
+impl std::task::Wake for CancelsOther {
+    fn wake(self: Arc<Self>) {
+        self.0.cancel();
+    }
+}
+
+/// A token of one agent wakes someone who cancels another, whose token is cancelled then too.
+#[tokio::test]
+async fn a_cancel_made_by_a_waker_of_another_agents_token_cancels_the_tokens_of_its_agent() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let tokens = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keep = tokens.clone();
+    let waits = common::policy(move |session| {
+        keep.lock().unwrap().push(session.cx().cancel_token());
+        async move { session.recv().await.map(|_| Arc::new(Message::assistant("received"))) }
+            .boxed()
+    });
+    let agent = Agent::new(provider([]), waits);
+    let first = harness.spawn(agent.clone()).execute().await.unwrap();
+    while tokens.lock().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    let second = harness.spawn(agent).execute().await.unwrap();
+    while tokens.lock().unwrap().len() < 2 {
+        tokio::task::yield_now().await;
+    }
+    let tokens = std::mem::take(&mut *tokens.lock().unwrap());
+    let waker = std::task::Waker::from(Arc::new(CancelsOther(second.clone())));
+    let mut cancelled = pin!(tokens[0].cancelled());
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+    first.cancel();
+    assert!(tokens[0].is_cancelled() && tokens[1].is_cancelled());
+    for handle in [first, second] {
+        assert!(matches!(handle.join().await, Err(Error::Cancelled)));
+    }
+    harness.shutdown().await;
+}

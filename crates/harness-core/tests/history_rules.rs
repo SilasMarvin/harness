@@ -4,6 +4,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use common::Fault;
@@ -82,6 +83,7 @@ async fn a_reply_that_breaks_a_rule_fails_its_call_before_anything_is_journaled(
         let agent = looping([]).tool(ok_tool()).layer_model(Arc::new(Answers(reply)));
         let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         let error = handle.join().await.expect_err(what);
+        assert!(error.to_string().contains("invalid model reply"), "{what}: {error:?}");
         assert!(matches!(error, Error::Failed(_)), "{what}: {error:?}");
         let events = brief(&journal.events_of(handle.id()));
         assert_eq!(events, ["agent_spawned", r#"user "go""#, "finished"], "{what}");
@@ -93,6 +95,61 @@ async fn a_reply_that_breaks_a_rule_fails_its_call_before_anything_is_journaled(
         }
         check_settled(&harness, &journal).await;
     }
+}
+
+/// A subscriber that shows calls in progress learns that one is over when it is, not at the
+/// agent's next write.
+#[tokio::test]
+async fn a_call_whose_reply_is_refused_has_failed_for_subscribers_once_it_returns() {
+    let (harness, _) = harness();
+    let events = harness.subscribe(common::cap(64));
+    let events = Arc::new(Mutex::new(events));
+    let calls = policy(move |session| {
+        let events = events.clone();
+        async move {
+            let request = session.build_request().await?;
+            assert!(matches!(session.call(request).await, Err(Error::Failed(_))));
+            let mut events = events.lock().unwrap();
+            let seen = std::iter::from_fn(|| events.try_recv().unwrap());
+            let tags: Vec<String> = seen.map(|event| event.tag().to_string()).collect();
+            assert_eq!(tags.last().unwrap(), "model_call_failed", "{tags:?}");
+            Ok(Arc::new(Message::assistant("done")))
+        }
+        .boxed()
+    });
+    let reply = Message::new(Role::Assistant, vec![tool_use("a"), tool_use("a")]);
+    let agent = Agent::new(provider([]), calls).layer_model(Arc::new(Answers(reply)));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+}
+
+/// A call can have the id of one answered in an earlier turn, as with a provider that numbers the
+/// calls of each reply.
+#[tokio::test]
+async fn a_call_is_unanswered_though_an_earlier_one_with_its_id_was_answered() {
+    let (harness, _) = harness();
+    let calls = policy(|session| {
+        async move {
+            let unanswered = |session: &harness_core::Session| {
+                let calls = session.unanswered_tool_uses().into_iter();
+                calls.map(|call| call.id).collect::<Vec<_>>()
+            };
+            for _ in 0..2 {
+                let request = session.build_request().await?;
+                session.call(request).await?;
+                assert_eq!(unanswered(session), ["a"]);
+                session.dispatch(common::ONE).await?;
+                assert!(unanswered(session).is_empty());
+            }
+            Ok(Arc::new(Message::assistant("done")))
+        }
+        .boxed()
+    });
+    let steps = [common::calls("ok", &["a"]), common::calls("ok", &["a"])];
+    // Without a prompt, the first call is the first message.
+    let handle = harness.spawn(Agent::new(provider(steps), calls).tool(ok_tool()));
+    let handle = handle.execute().await.unwrap();
+    handle.join().await.unwrap();
 }
 
 #[tokio::test]
@@ -160,7 +217,8 @@ async fn a_note_that_holds_a_tool_use_is_refused_and_interrupts_nothing() {
             let cx = session.cx().clone();
             let note = Some(vec![tool_use("a")]);
             let interrupted = cx.interrupt(cx.agent_id(), note);
-            assert!(matches!(interrupted, Err(Error::Failed(_))), "{interrupted:?}");
+            let Err(Error::Failed(why)) = interrupted else { panic!("{interrupted:?}") };
+            assert!(why.contains("invalid interrupt note"), "{why}");
             let request = session.build_request().await?;
             Ok(session.call(request).await?.message)
         }

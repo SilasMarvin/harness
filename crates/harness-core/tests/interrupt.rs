@@ -1346,6 +1346,80 @@ async fn a_cut_off_reply_holds_only_the_latest_attempt() {
     harness.shutdown().await;
 }
 
+/// Streams `half`, then fails.
+struct FailsHalfway;
+
+impl Provider for FailsHalfway {
+    fn model(&self) -> &str {
+        "fails-halfway"
+    }
+
+    fn complete(&self, _: ModelRequest) -> BoxStream<'static, ProviderEvent> {
+        let half = ProviderEvent::Delta(Delta::Text("half".into()));
+        let failed = ProviderEvent::Error(ProviderError::stream("the connection was lost"));
+        futures::stream::iter([half, failed]).boxed()
+    }
+}
+
+/// Waits forever once an attempt has failed, as before a retry.
+struct BacksOff(Arc<Notify>);
+
+#[async_trait]
+impl Middleware<ModelCall> for BacksOff {
+    async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
+        assert!(next.run(req).await.is_err());
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn a_call_interrupted_before_a_retry_keeps_nothing_of_the_failed_attempt() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let failed = Arc::new(Notify::new());
+    let agent = Agent::new(Arc::new(FailsHalfway), Arc::new(StopOnInterrupt::default()))
+        .layer_model(Arc::new(BacksOff(failed.clone())));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    failed.notified().await;
+    handle.interrupt(None).unwrap();
+    assert!(matches!(handle.join().await, Err(Error::Interrupted)));
+    assert_eq!(handle.snapshot().history.len(), 1, "only the prompt");
+    harness.shutdown().await;
+}
+
+/// Makes a second attempt beside the first, and then gives the first up.
+struct Hedges;
+
+#[async_trait]
+impl Middleware<ModelCall> for Hedges {
+    async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
+        let mut first = next.clone().run(req.clone()).boxed();
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut second = next.run(req).boxed();
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(first);
+        second.await
+    }
+}
+
+#[tokio::test]
+async fn giving_up_an_earlier_attempt_takes_nothing_from_the_latest() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::text("abc").stall_after(2),
+        Step::text("xyz").stall_after(2),
+    ]));
+    let agent = Agent::new(provider, Arc::new(StopOnInterrupt::default()));
+    let agent = agent.layer_model(Arc::new(Hedges));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    text_deltas(&mut events, 4).await;
+    handle.interrupt(None).unwrap();
+    assert!(matches!(handle.join().await, Err(Error::Interrupted)));
+    assert_eq!(handle.snapshot().history.last().unwrap().text(), "xy");
+    harness.shutdown().await;
+}
+
 /// Samples the model and expects the sample to be interrupted, with the interrupt journaled. Then
 /// pushes `next` if given, and returns.
 struct SampleThen {

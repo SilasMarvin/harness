@@ -284,6 +284,29 @@ async fn a_recv_does_not_wait_for_what_a_dropped_push_appends() {
 }
 
 #[tokio::test]
+async fn a_sample_shows_what_a_dropped_push_appended() {
+    holding(
+        2..=2,
+        vec![Step::text("drawn")],
+        Box::new(|session, held| {
+            async move {
+                let request = request(session).await;
+                assert!(drop_after(3, session.push(Message::user("late"))).await.is_none());
+                let open = async {
+                    tokio::task::yield_now().await;
+                    held.gate.open();
+                };
+                futures::join!(session.sample(request), open).0?;
+                assert_eq!(shown(session), [r#"user "go""#, r#"user "late""#]);
+                Ok(())
+            }
+            .boxed()
+        }),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn an_interrupted_sample_shows_the_note() {
     holding(
         0..=0,

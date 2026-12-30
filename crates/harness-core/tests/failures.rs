@@ -218,6 +218,32 @@ async fn an_agent_whose_write_failed_receives_nothing_more() {
     harness.shutdown().await;
 }
 
+/// An agent whose journal failed says so, and also what else it failed with, but not twice that the
+/// journal did.
+#[tokio::test]
+async fn an_agent_that_failed_beside_its_journal_reports_both() {
+    let own = || Error::Failed("the disk is on fire".into());
+    // The failed write is a message's or the finish's.
+    for (faulty, journals, both) in [(2, false, true), (2, true, false), (3, false, true)] {
+        let (harness, _) = failing(faulty, false);
+        let fails = policy(move |session| {
+            async move {
+                match session.push(Message::user("more")).await {
+                    Err(error) if journals => Err(error),
+                    _ => Err(own()),
+                }
+            }
+            .boxed()
+        });
+        let handle = harness.spawn(Agent::new(provider([]), fails)).execute().await.unwrap();
+        let Err(Error::Journal(why)) = handle.join().await else { panic!("it is a journal error") };
+        assert!(why.contains("the append failed"), "{why}");
+        assert_eq!(why.contains("the disk is on fire"), both, "{why}");
+        assert_eq!(why.contains("the agent had failed"), both, "{why}");
+        harness.shutdown().await;
+    }
+}
+
 /// `Endpoint::request`
 #[tokio::test]
 async fn a_request_of_an_endpoint_to_nobody_fails_at_once() {
@@ -246,7 +272,8 @@ async fn a_replacement_that_breaks_a_rule_is_refused_with_the_rule_it_breaks() {
                 ("it has more replies than turns", vec![user(), reply.clone(), reply.clone()]),
             ] {
                 let replaced = session.checkpoint_context(replacement).await;
-                assert!(matches!(replaced, Err(Error::Failed(_))), "{what}: {replaced:?}");
+                let Err(Error::Failed(why)) = replaced else { panic!("{what}: {replaced:?}") };
+                assert!(why.contains("invalid context checkpoint"), "{why}");
                 assert_eq!(
                     brief_history(session.history()),
                     [r#"user "go""#, r#"assistant "reply""#],

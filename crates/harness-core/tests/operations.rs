@@ -334,22 +334,31 @@ impl CustomEvent for Deep {
 #[tokio::test]
 async fn a_value_nested_too_deep_fails_the_call_that_makes_it_alone() {
     let (harness, journal) = harness();
-    let deep = tool("deep", |_, cx| {
+    let deep = tool("deep", |input, cx| {
         async move {
             assert!(matches!(cx.record(&Deep).await, Err(Error::Serde(_))));
             assert!(matches!(cx.emit(&Deep), Err(Error::Serde(_))));
-            Ok(ToolValue::Json(far_too_deep()))
+            let value = ToolValue::Json(far_too_deep());
+            if input["fails"] == true { Err(ToolError::Failed(value)) } else { Ok(value) }
         }
         .boxed()
     });
-    let agent = looping([calls("deep", &["a"]), Step::text("done")]).tool(deep);
+    let call =
+        |id: &str, fails: bool| (id.to_string(), "deep".to_string(), json!({"fails": fails}));
+    let both = Step::tool_uses([call("a", false), call("b", true)]);
+    let agent = looping([both, Step::text("done")]).tool(deep);
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "done");
     let history = &handle.snapshot().history;
-    let result = history[2].content[0].as_tool_result().unwrap();
-    assert!(result.is_error);
-    let text = harness_core::render_text(&result.content);
-    assert!(text.contains("nests more than 127 levels deep"), "{text}");
+    let results: Vec<_> =
+        history.iter().flat_map(|m| &m.content).filter_map(Block::as_tool_result).collect();
+    assert_eq!(results.len(), 2);
+    for (result, what) in results.iter().zip(["result", "error"]) {
+        assert!(result.is_error);
+        let text = harness_core::render_text(&result.content);
+        let expected = format!("the tool's {what} nests more than 127 levels deep");
+        assert!(text.contains(&expected), "{text}");
+    }
     check_settled(&harness, &journal).await;
 }
 
@@ -680,6 +689,33 @@ async fn a_spawn_whose_middleware_hears_of_its_own_stop_first_fails_with_it() {
     });
     let parent = harness.spawn(Agent::new(provider([]), spawns)).execute().await.unwrap();
     assert!(matches!(parent.join().await, Err(Error::Cancelled)));
+    let heard = heard.lock().unwrap().take();
+    assert!(matches!(heard, Some(Error::Cancelled)), "{heard:?}");
+}
+
+/// An interrupt ends the tool call that the new agent runs under, and not the agent that spawns it.
+#[tokio::test]
+async fn a_spawn_whose_middleware_hears_of_the_end_of_its_call_fails_with_cancelled() {
+    let (harness, _) = harness();
+    let outside = harness.endpoint();
+    let interrupts = Arc::new(Stops(Box::new(move |req| {
+        outside.interrupt(req.lineage().parent().unwrap(), None).unwrap();
+        Error::Cancelled
+    })));
+    let heard = Arc::new(Mutex::new(None));
+    let hears = heard.clone();
+    let spawns = tool("ok", move |_, cx| {
+        let (child, hears) = (looping([]).layer_spawn(interrupts.clone()), hears.clone());
+        async move {
+            let spawned = cx.spawn(child, Lifetime::Call).execute().await;
+            *hears.lock().unwrap() = spawned.err();
+            Ok(ToolValue::text("spawned"))
+        }
+        .boxed()
+    });
+    let parent = harness.spawn(looping([calls("ok", &["a"])]).tool(spawns)).prompt("go");
+    let parent = parent.execute().await.unwrap();
+    assert!(matches!(parent.join().await, Err(Error::Interrupted)));
     let heard = heard.lock().unwrap().take();
     assert!(matches!(heard, Some(Error::Cancelled)), "{heard:?}");
 }

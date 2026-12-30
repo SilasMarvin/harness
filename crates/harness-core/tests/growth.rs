@@ -17,6 +17,7 @@ use common::ONE;
 use common::drop_after;
 use common::ok_tool;
 use common::policy;
+use common::tool;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -39,6 +40,7 @@ use harness_core::ProviderEvent;
 use harness_core::Record;
 use harness_core::Role;
 use harness_core::StopReason;
+use harness_core::ToolSet;
 use harness_core::ToolUse;
 use harness_core::Usage;
 use harness_core::event::CustomEvent;
@@ -157,6 +159,66 @@ fn tool_uses_a_checkpoint_removed_leave_nothing_behind() {
         Agent::new(common::provider([]), compacts).tool(ok_tool())
     });
     assert!(grown < 8.0, "each tool use leaves {grown} bytes");
+}
+
+/// Each refused message has several ids, so their number passes any given one.
+#[test]
+fn messages_refused_leave_nothing_behind() {
+    const ROUNDS: usize = 5_000;
+    let grown = growth(ROUNDS, |marks| {
+        let refused = policy(move |session| {
+            let marks = marks.clone();
+            async move {
+                for round in 0..=ROUNDS {
+                    let calls = (0..3).map(|call| {
+                        let (id, name) = (format!("toolu_{call}_{round:022}"), "ok".into());
+                        Block::from(ToolUse { id, name, input: serde_json::json!({}) })
+                    });
+                    let message = Message::new(Role::User, calls.collect());
+                    assert!(session.push(message).await.is_err());
+                    if round == 100 || round == ROUNDS {
+                        marks.lock().unwrap().push(LIVE.load(Relaxed));
+                    }
+                }
+                Ok(Arc::new(Message::assistant("done")))
+            }
+            .boxed()
+        });
+        Agent::new(common::provider([]), refused)
+    });
+    assert!(grown < 8.0, "each refused message leaves {grown} bytes");
+}
+
+/// Each call has a scope, inside that of the call it was made from.
+#[test]
+fn tool_calls_made_from_tool_calls_leave_nothing_behind() {
+    const ROUNDS: usize = 2_000;
+    let grown = growth(ROUNDS, |marks| {
+        let outer = tool("outer", |_, cx| {
+            async move {
+                let tools = Arc::new(ToolSet::new(vec![ok_tool()]).unwrap());
+                cx.invoke_tool(tools, "ok", serde_json::json!({})).await
+            }
+            .boxed()
+        });
+        let invokes = policy(move |session| {
+            let marks = marks.clone();
+            async move {
+                let tools = session.tools().clone();
+                for round in 0..=ROUNDS {
+                    let input = serde_json::json!({});
+                    session.cx().invoke_tool(tools.clone(), "outer", input).await.unwrap();
+                    if round == 0 || round == ROUNDS {
+                        marks.lock().unwrap().push(LIVE.load(Relaxed));
+                    }
+                }
+                Ok(Arc::new(Message::assistant("done")))
+            }
+            .boxed()
+        });
+        Agent::new(common::provider([]), invokes).tool(outer)
+    });
+    assert!(grown < 8.0, "each call leaves {grown} bytes");
 }
 
 #[test]

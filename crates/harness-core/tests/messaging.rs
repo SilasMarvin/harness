@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use futures::StreamExt;
 use harness_core::Agent;
 use harness_core::AgentHandle;
@@ -688,6 +689,45 @@ async fn an_error_reply_fails_the_request_with_its_error() {
     harness.shutdown().await;
 }
 
+/// Answers every delivery with an error, and returns what came of each.
+struct Refuses;
+
+#[async_trait]
+impl Policy for Refuses {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Refuses".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let mut replied = Vec::new();
+        while let Ok(delivery) = session.recv().await {
+            let reply = session.cx().reply_error(&delivery, Error::Failed("not mine".into()));
+            replied.push(match reply {
+                Ok(()) => "replied",
+                Err(Error::NotARequest) => "no request",
+                Err(_) => "failed",
+            });
+        }
+        Ok(Arc::new(Message::assistant(replied.join(", "))))
+    }
+}
+
+#[tokio::test]
+async fn an_agent_answers_a_request_with_an_error() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let main = harness.endpoint();
+    let refuses = harness.spawn(agent(Refuses)).execute().await.unwrap();
+    let asked = main.request(refuses.id(), text("q"), Duration::MAX).await;
+    assert!(
+        matches!(&asked, Err(Error::ErrorReply(e)) if matches!(&**e, Error::Failed(m) if m == "not mine")),
+        "got: {asked:?}"
+    );
+    main.send(refuses.id(), text("note")).unwrap();
+    refuses.close_inbox();
+    assert_eq!(refuses.join().await.unwrap().text(), "replied, no request");
+    harness.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_shows_its_recipient_when_the_requester_stops_waiting() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -701,6 +741,70 @@ async fn a_request_shows_its_recipient_when_the_requester_stops_waiting() {
     let note = answerer.recv().await.unwrap();
     assert!(!note.is_withdrawn(), "only requests can be withdrawn");
     harness.shutdown().await;
+}
+
+/// `Endpoint`: "Dropping it unregisters its id. Requests agents made to it then fail with
+/// `Error::NoReply`, and replies to its own requests are refused."
+#[tokio::test]
+async fn dropping_an_endpoint_unregisters_it_and_ends_the_requests_made_to_it() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let (endpoint, other) = (harness.endpoint(), harness.endpoint());
+    let (id, cx) = (endpoint.id(), Cx::for_test(&harness));
+    let mut taken = cx.request(id, text("taken"), Duration::MAX).boxed();
+    assert!(futures::poll!(&mut taken).is_pending());
+    let holds = endpoint.recv().await.unwrap();
+    let mut queued = cx.request(id, text("queued"), Duration::MAX).boxed();
+    assert!(futures::poll!(&mut queued).is_pending());
+    let mut own = endpoint.request(other.id(), text("own"), Duration::MAX).boxed();
+    assert!(futures::poll!(&mut own).is_pending());
+    drop(own);
+
+    drop(endpoint);
+    for asked in [taken, queued] {
+        let answer = asked.now_or_never().expect("nobody is left to answer");
+        assert!(matches!(answer, Err(Error::NoReply(at)) if at == id), "{answer:?}");
+    }
+    assert!(holds.is_withdrawn());
+    let sent = cx.send(id, text("late"));
+    assert!(matches!(sent, Err(Error::Unreachable(at)) if at == id), "{sent:?}");
+    let asked = other.recv().await.unwrap();
+    let replied = other.reply(&asked, text("late"));
+    assert!(matches!(replied, Err(Error::RequestWithdrawn)), "{replied:?}");
+    harness.shutdown().await;
+}
+
+/// Asks `to`, and discards the reply.
+struct DiscardsReply(AgentId);
+
+#[async_trait]
+impl Policy for DiscardsReply {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "DiscardsReply".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let reply = session.cx().request(self.0, text("q"), Duration::MAX).await?;
+        session.discard(reply);
+        Ok(Arc::new(Message::assistant("done")))
+    }
+}
+
+/// `DeliveryDropped::correlation`: "The id pairing the request with its reply".
+#[tokio::test]
+async fn a_discarded_reply_is_reported_as_one() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(64).unwrap());
+    let responder = harness.spawn(agent(Responder)).execute().await.unwrap();
+    let asks = harness.spawn(agent(DiscardsReply(responder.id()))).execute().await.unwrap();
+    asks.join().await.unwrap();
+    harness.shutdown().await;
+    let mut dropped = Vec::new();
+    while let Ok(event) = events.recv().await {
+        if let Event::DeliveryDropped(event) = &*event {
+            dropped.push((event.from, event.correlation.is_some(), event.reason));
+        }
+    }
+    assert_eq!(dropped, [(responder.id(), true, DropReason::Discarded)]);
 }
 
 /// Sends `done` to `to`, then waits until cancelled.
