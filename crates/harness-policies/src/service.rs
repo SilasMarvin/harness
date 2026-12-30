@@ -4,22 +4,24 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::StreamExt;
 use harness_core::Content;
 use harness_core::Delivery;
+use harness_core::DeliveryId;
 use harness_core::Error;
-use harness_core::Event;
 use harness_core::Message;
 use harness_core::Policy;
 use harness_core::Result;
-use harness_core::Role;
 use harness_core::Session;
-use harness_core::event::CustomEvent;
-use serde::Deserialize;
-use serde::Serialize;
+use harness_core::ToolResult;
+use harness_core::text_content;
 
 use crate::DeliveryContent;
+use crate::ServeEnd;
+use crate::Served;
+use crate::Serving;
 use crate::Start;
+use crate::serve::Left;
+use crate::serve::record_end;
 use crate::start;
 
 /// Serves deliveries one at a time, in the order they arrive, or all those queued together with
@@ -38,11 +40,19 @@ use crate::start;
 /// is skipped with [`Session::discard`].
 ///
 /// Input the model has yet to answer when the service starts ([`Start::Pending`]), such as a
-/// prompt, is served before any delivery, as a delivery is. A history with no input, ending in an
-/// answer or a failed reply, or whose latest work was interrupted ([`Start::Interrupted`]), is not
-/// served. Nor is restored input that only requests brought, as the [`Serving`] it recorded
-/// says: their requesters were in the stopped process, so an answer would reach nobody, and a
-/// requester that retries would be answered twice. Restored sends and prompts are served.
+/// prompt, is served before any delivery, as a delivery is; so is a serve that was cut off after a
+/// reply the inner may go on from. A history with no input, or whose latest serve ended in an
+/// answer, a reply that stopped short or an interrupt ([`Start::Interrupted`]), is not served. Nor
+/// is restored input that only requests brought: their requesters were in the stopped process, so
+/// an answer would reach nobody, and a requester that retries would be answered twice. Tool calls
+/// it left [parked](harness_core::Cx::parked) are then answered with a `cancelled` error. Restored
+/// sends and prompts are served. When the records leave open whether a prompt is among the input,
+/// all of it is served: that takes a run that stopped before it recorded anything, and a context
+/// checkpoint since.
+///
+/// It records a [`Serving`] when a serve begins and a [`Served`](crate::Served) when it ends, which
+/// says how it ended and is how a program follows what it sent. Both survive the removal of
+/// messages from a journal, and a resumed service decides by them what to serve.
 ///
 /// Input whose serving fails does not end the service, and neither does an interrupt
 /// ([`AgentHandle::interrupt`](harness_core::AgentHandle::interrupt)), whichever input it lands
@@ -60,19 +70,6 @@ pub struct Service {
     inner: Arc<dyn Policy>,
     delivery_content: DeliveryContent,
     batch_deliveries: bool,
-}
-
-/// Durable custom event a [`Service`] records before it appends the deliveries of one serve:
-/// whether every one of them was a request. A resumed service reads it to skip restored input
-/// whose requesters are gone.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Serving {
-    /// Every delivery of the serve was a request.
-    pub requests_only: bool,
-}
-
-impl CustomEvent for Serving {
-    const KIND: &'static str = "harness_policies.service.serving";
 }
 
 impl Service {
@@ -108,22 +105,18 @@ impl Policy for Service {
     }
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
-        let mut last_answer = match start(session) {
-            Start::NoInput => None,
-            Start::Answered(answer) => Some(answer),
-            // A reply that stopped short, or an interrupt, was reported when the inner
-            // policy failed. It is not an answer, and asking again would repeat it.
-            Start::Failed(_) | Start::Interrupted => None,
-            Start::Pending { new_input: false } if !restored_input_is_served(session).await? => {
-                None
-            }
-            Start::Pending { .. } => match self.inner.run(session).await {
-                Ok(answer) => Some(answer),
+        let mut last_answer = None;
+        // Whether the history holds input, not only from requests, that a serve failed to answer.
+        let mut owing = false;
+        if let Some(result) = self.serve_start(session).await? {
+            owing = is_pending(session);
+            match result {
+                Ok(answer) => last_answer = Some(answer),
                 Err(Error::Interrupted) if session.is_inbox_closed() => return Ok(answer(None)),
-                Err(e) if can_serve_past(&e) => None,
+                Err(e) if can_serve_past(&e) => {}
                 Err(e) => return Err(e),
-            },
-        };
+            }
+        }
         loop {
             let mut received = match session.recv().await {
                 Ok(delivery) => vec![delivery],
@@ -143,12 +136,16 @@ impl Policy for Service {
             if served.is_empty() {
                 continue;
             }
-            let requests_only = served.iter().all(|d| d.is_request());
-            session.cx().record(&Serving { requests_only }).await?;
+            let deliveries: Vec<DeliveryId> = served.iter().map(Delivery::id).collect();
+            let requests_only = !owing && served.iter().all(Delivery::is_request);
+            let serving = Serving { deliveries, requests_only, at_start: false };
+            session.cx().record(&serving).await?;
             for delivery in &served {
                 session.push(self.delivery_content.message(delivery)).await?;
             }
             let result = self.inner.run(session).await;
+            record_end(session, serving.deliveries, &result).await?;
+            owing = !requests_only && is_pending(session);
             match &result {
                 Ok(answer) => last_answer = Some(answer.clone()),
                 Err(e) if !can_serve_past(e) => return result,
@@ -170,31 +167,60 @@ impl Policy for Service {
     }
 }
 
-/// Whether to serve the restored input a resumed service starts with: unless the latest input
-/// came from a serve of requests only. Input after an `AgentSpawned` and before any [`Serving`] or
-/// assistant message is a seed.
-async fn restored_input_is_served(session: &Session) -> Result<bool> {
-    let mut records = session.records();
-    let mut requests_only = false;
-    let mut seeding = false;
-    while let Some(record) = records.next().await {
-        let record = record?;
-        match &*record.event {
-            Event::AgentSpawned(_) => seeding = true,
-            Event::MessageAppended(appended) => match appended.message.role {
-                Role::User if seeding => requests_only = false,
-                Role::Assistant => seeding = false,
-                _ => {}
-            },
-            _ => {
-                if let Some(serving) = record.custom::<Serving>() {
-                    requests_only = serving?.requests_only;
-                    seeding = false;
+impl Service {
+    /// Serve the input the service starts with, if there is any to serve, and end a serve that an
+    /// earlier run was stopped in. Returns how the latest serve ended, if it is known.
+    async fn serve_start(&self, session: &mut Session) -> Result<Option<Result<Arc<Message>>>> {
+        let left = match session.restored_len() {
+            0 => Left::default(),
+            _ => Left::read(session).await?,
+        };
+        let open = left.open.is_some();
+        let deliveries = left.open.unwrap_or_default();
+        let serve = match start(session) {
+            Start::NoInput => return Ok(None),
+            Start::Answered(answer) => {
+                let result = Ok(answer);
+                if open {
+                    record_end(session, deliveries, &result).await?;
                 }
+                return Ok(Some(result));
             }
+            Start::Interrupted => {
+                if open {
+                    record_end(session, deliveries, &Err(Error::Interrupted)).await?;
+                }
+                return Ok(None);
+            }
+            // The reply is no answer, and was reported when its serve ended.
+            Start::Failed(_) if !open => return Ok(None),
+            Start::Pending { new_input: true } => true,
+            Start::Failed(_) | Start::Pending { new_input: false } => !left.requests_only,
+        };
+        if !serve {
+            let open_calls = session.unanswered_tool_uses().into_iter().map(|call| ToolResult {
+                id: call.id,
+                content: text_content("cancelled"),
+                is_error: true,
+            });
+            let cancelled: Vec<ToolResult> = open_calls.collect();
+            if !cancelled.is_empty() {
+                session.push(Message::tool_results(cancelled)).await?;
+            }
+            session.cx().record(&Served { deliveries, end: ServeEnd::Skipped }).await?;
+            return Ok(None);
         }
+        let serving = Serving { deliveries, requests_only: false, at_start: true };
+        session.cx().record(&serving).await?;
+        let result = self.inner.run(session).await;
+        record_end(session, serving.deliveries, &result).await?;
+        Ok(Some(result))
     }
-    Ok(!requests_only)
+}
+
+/// Whether the model has yet to answer the history.
+fn is_pending(session: &Session) -> bool {
+    matches!(start(session), Start::Pending { .. })
 }
 
 /// The service's result: its last answer, or an empty one.

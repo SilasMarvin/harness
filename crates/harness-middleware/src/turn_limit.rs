@@ -18,7 +18,9 @@ use harness_core::middleware::Next;
 /// be shared: every agent gets its own `max`. A call attempting turn `max + 1` fails with
 /// [`Error::BudgetExceeded`] for [`Limit::Turns`] before it runs. Failed calls complete no turn, so
 /// they do not count. Assistant messages an agent is spawned with, in its seed, count as completed
-/// turns.
+/// turns. A [`Session::sample`](harness_core::Session::sample) attempts no turn, so it is neither
+/// counted, refused nor warned; bound samples with
+/// [`Budget::max_total_tokens`](crate::Budget::max_total_tokens).
 pub struct TurnLimit {
     max: u32,
     warning: Option<(u32, Box<Note>)>,
@@ -28,10 +30,6 @@ type Note = dyn Fn(u32) -> String + Send + Sync;
 
 impl TurnLimit {
     /// Allow each agent at most `max` completed turns.
-    /// [`Session::sample`](harness_core::Session::sample) calls complete no turn, so they use up
-    /// none of `max`; bound them with
-    /// [`Budget::max_total_tokens`](crate::Budget::max_total_tokens). Once an agent has completed
-    /// `max` turns, its samples fail as its other calls do.
     pub fn new(max: u32) -> Self {
         Self { max, warning: None }
     }
@@ -39,7 +37,7 @@ impl TurnLimit {
     /// Warn the model before it runs out: once `n` or fewer turns remain, counting the one being
     /// requested, add `note(left)` to the request as a system message. Only the request carries
     /// it; the history does not. A limit layered on the runtime warns every agent in it, sub-agents
-    /// such as [`Summarize`](crate::Summarize)'s summarizer included.
+    /// included.
     pub fn warn_within(
         mut self,
         n: u32,
@@ -62,7 +60,8 @@ impl std::fmt::Debug for TurnLimit {
 #[async_trait]
 impl Middleware<ModelCall> for TurnLimit {
     async fn handle(&self, mut req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
-        let spent = req.cx.turn();
+        let Some(turn) = req.turn else { return next.run(req).await };
+        let spent = turn - 1;
         if spent >= self.max {
             let (max, spent) = (u64::from(self.max), u64::from(spent));
             return Err(Error::BudgetExceeded { limit: Limit::Turns, max, spent });
