@@ -35,8 +35,6 @@ What the theorems do not say:
 - `replay` reads nothing before the newest checkpoint, so it accepts a journal whose earlier entries
   are illegal, or whose newest checkpoint does not carry on the turn count, the reply or the
   interrupt that they imply.
-- `restore` accepts an empty checkpoint that claims turns, which no agent writes
-  (`empty_checkpoint_with_turns`).
 - The rules do not look at an interrupt's `note`, nor at where `Spawned` and `Finished` come.
 - Which `Rule` a refused entry is reported with is not related to that rule's docs.
 

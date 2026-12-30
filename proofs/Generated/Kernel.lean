@@ -2370,18 +2370,38 @@ def rules.History.restore_loop.body
       if history.turns > i
       then ok (done (core.result.Result.Err rules.Rule.CheckpointTurns))
       else
-        if b
+        let b3 ← alloc.vec.Vec.is_empty v
+        if b3
         then
-          let s := alloc.vec.Vec.deref v
-          let b3 ← rules.ends_in_assistant s
-          if b3
+          if i != 0#u32
+          then ok (done (core.result.Result.Err rules.Rule.CheckpointTurns))
+          else
+            if b
+            then
+              let s := alloc.vec.Vec.deref v
+              let b4 ← rules.ends_in_assistant s
+              if b4
+              then
+                ok (done (core.result.Result.Ok
+                  { history with turns := i, reply := b, interrupted := b1 }))
+              else
+                ok (done (core.result.Result.Err rules.Rule.CheckpointReply))
+            else
+              ok (done (core.result.Result.Ok
+                { history with turns := i, reply := b, interrupted := b1 }))
+        else
+          if b
           then
+            let s := alloc.vec.Vec.deref v
+            let b4 ← rules.ends_in_assistant s
+            if b4
+            then
+              ok (done (core.result.Result.Ok
+                { history with turns := i, reply := b, interrupted := b1 }))
+            else ok (done (core.result.Result.Err rules.Rule.CheckpointReply))
+          else
             ok (done (core.result.Result.Ok
               { history with turns := i, reply := b, interrupted := b1 }))
-          else ok (done (core.result.Result.Err rules.Rule.CheckpointReply))
-        else
-          ok (done (core.result.Result.Ok
-            { history with turns := i, reply := b, interrupted := b1 }))
     else ok (done (core.result.Result.Err rules.Rule.CheckpointOpen))
   | some message =>
     let r ← rules.History.append history message false

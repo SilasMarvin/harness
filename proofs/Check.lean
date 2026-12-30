@@ -22,7 +22,7 @@ def exported : List Name := [
   -- 4. Replay and checkpoints.
   ``History.replay_legal, ``History.replay_legal_suffix, ``History.replay_ignores_before,
   ``History.replay_exact_without, ``History.replay_exact, ``History.replay_accepts_an_end,
-  ``History.empty_checkpoint_with_turns, ``History.replay_refuses_at, ``History.replay_refuses_from,
+  ``History.replay_refuses_at, ``History.replay_refuses_from,
   -- 5. Consequences.
   ``History.reached_valid, ``History.one_result, ``History.result_has_use,
   ``History.only_tools_between, ``History.reply_after_answers, ``History.Valid.one_result,

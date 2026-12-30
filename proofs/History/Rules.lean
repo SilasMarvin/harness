@@ -93,6 +93,8 @@ structure Standalone (c : Ckpt) : Prop where
   counted. -/
   turnsKept : assistants c.messages ≤ c.turns
   turnsBound : c.turns ≤ maxTurns
+  /-- An empty history has had none. -/
+  emptyTurns : c.messages = [] → c.turns = 0
   /-- If the history ends in a reply, its last message is an assistant message. -/
   replyKept : c.reply = true → ∃ m, c.messages.getLast? = some m ∧ m.role = .assistant
 

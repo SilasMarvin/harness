@@ -279,10 +279,13 @@ theorem restore (c : rules.Checkpoint) :
       have hm : (View.checkpoint c).messages = c.messages.val.map View.message := rfl
       have hrep : (View.checkpoint c).reply = c.reply := rfl
       simp only [← hlt, hm, hrep]
-      by_cases h1 : h.open.val = [] <;> by_cases h2 : h.turns > c.turns <;>
-        by_cases h3 : c.reply = true <;>
-        by_cases h4 : St.endsInAssistant (c.messages.val.map View.message) <;>
-        simp [h1, h2, h3, h4, View.history, View.checkpoint, View.result, View.rule])
+      have hz : c.turns = 0#u32 ↔ c.turns.val = 0 :=
+        ⟨fun e => by rw [e]; rfl, fun e => UScalar.eq_of_val_eq e⟩
+      by_cases h4 : St.endsInAssistant (c.messages.val.map View.message) <;> simp only [h4] <;>
+        by_cases h1 : h.open.val = [] <;> by_cases h2 : h.turns > c.turns <;>
+        by_cases h3 : c.reply = true <;> by_cases h5 : c.messages.val = [] <;>
+        by_cases h6 : c.turns.val = 0 <;>
+        simp [h1, h2, h3, h5, h6, hz, View.history, View.checkpoint, View.result, View.rule])
     (cons := by
       intro it h m ms hn hi
       obtain ⟨it', hn, hr'⟩ := next_cons hn

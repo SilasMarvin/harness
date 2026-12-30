@@ -420,10 +420,14 @@ theorem restore_agrees (c : Ckpt) (hc : c.turns ≤ maxTurns) :
       rename_i c2
       split at hs
       · simp at hs
+      rename_i c4
+      split at hs
+      · simp at hs
       rename_i c3
       simp only [Except.ok.injEq] at hs
       subst hs
       refine ⟨⟨hv, by rw [← hopen, c1], by omega, hc,
+        fun he => Classical.byContradiction fun hn => c4 ⟨he, hn⟩,
         fun hr => Classical.byContradiction fun hn => c3 ⟨hr, hn⟩⟩, ?_⟩
       have hp : s0.parked = [] := by
         apply List.eq_nil_iff_forall_not_mem.mpr
@@ -457,6 +461,8 @@ theorem restore_agrees (c : Ckpt) (hc : c.turns ≤ maxTurns) :
       · rename_i c1; exact c1 (by rw [hopen, hst.answered])
       split at hs
       · rename_i c2; have := hst.turnsKept; omega
+      split at hs
+      · rename_i c4; exact c4.2 (hst.emptyTurns c4.1)
       split at hs
       · rename_i c3; exact c3.2 (hst.replyKept c3.1)
       · simp at hs

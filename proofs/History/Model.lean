@@ -78,6 +78,7 @@ instance (ms : List Msg) : Decidable (endsInAssistant ms) :=
 def finish (c : Ckpt) (s : St) : Except Rule St :=
   if s.opened ≠ [] then .error .checkpointOpen
   else if s.turns > c.turns then .error .checkpointTurns
+  else if c.messages = [] ∧ c.turns ≠ 0 then .error .checkpointTurns
   else if c.reply = true ∧ ¬ endsInAssistant c.messages then .error .checkpointReply
   else .ok { s with turns := c.turns, reply := c.reply, interrupted := c.interrupted }
 

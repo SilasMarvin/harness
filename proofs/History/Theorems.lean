@@ -422,42 +422,21 @@ theorem replay_exact {all : Slice rules.Entry} {before after : List rules.Entry}
       exact ⟨fun h => absurd h (no e rfl), fun h => absurd (h.2 b x a heq) hn⟩
 
 /-- So a journal `replay` accepts reads, from its newest checkpoint on, as the end of some legal
-journal, unless that checkpoint is empty and claims turns. -/
+journal. -/
 theorem replay_accepts_an_end {all : Slice rules.Entry} {before after : List rules.Entry}
     {c : rules.Checkpoint} (split : all.val = before ++ .Checkpoint c :: after)
-    (newest : ∀ e ∈ after, Refine.isCheckpoint e = false)
-    (turned : c.messages.val = [] → c.turns.val = 0) :
+    (newest : ∀ e ∈ after, Refine.isCheckpoint e = false) :
     (∃ h, rules.replay all = ok (.Ok h)) ↔
       ∃ past, Legal (past ++ .checkpoint (View.checkpoint c) :: after.map View.entry) := by
   rw [replay_exact split newest]
   constructor
   · rintro ⟨hs, hl⟩
-    obtain ⟨past, hp⟩ := hs.has_past (by simpa [View.checkpoint] using turned)
+    obtain ⟨past, hp⟩ := hs.has_past
     exact ⟨past, (legal_after_checkpoint hp).mpr hl⟩
   · rintro ⟨past, hl⟩
     have hp : Legal (past ++ [.checkpoint (View.checkpoint c)]) :=
       LegalFrom.prefix (b := after.map View.entry) (by simpa [Legal] using hl)
     exact ⟨(legal_snoc.mp hp).2.2.1, (legal_after_checkpoint hp).mp hl⟩
-
-/-- The exception: `restore` accepts an empty checkpoint that claims turns, which is in no legal
-journal of an agent. -/
-theorem empty_checkpoint_with_turns {c : rules.Checkpoint} (empty : c.messages.val = [])
-    (turned : c.turns.val ≠ 0) (reply : c.reply = false) :
-    (∃ h, rules.History.restore c = ok (.Ok h)) ∧
-      ¬ ∃ past after, Legal (past ++ .checkpoint (View.checkpoint c) :: after) := by
-  have hm : (View.checkpoint c).messages = [] := by simp [View.checkpoint, empty]
-  constructor
-  · rw [restore_exact]
-    exact {
-      valid := hm ▸ valid_nil
-      answered := by rw [hm]; rfl
-      turnsKept := by rw [hm]; exact Nat.zero_le _
-      turnsBound := Refine.counted (.Checkpoint c)
-      replyKept := by simp [View.checkpoint, reply] }
-  · rintro ⟨past, after, hl⟩
-    have ha := hl.at
-    have ht := no_turns_of_empty hl.prefix (ha.2.2.1 hm)
-    exact turned (ha.2.2.2.1.trans ht)
 
 /-- When `replay` refuses a journal without a checkpoint, `at` is the first entry that may not come
 after those before it. -/

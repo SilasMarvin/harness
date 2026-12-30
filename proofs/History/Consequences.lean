@@ -304,10 +304,9 @@ theorem some_turns (n : Nat) (hn : n ≤ maxTurns) :
       fun _ => by omega
     exact ⟨_, g1, g2, by simp [turns_snoc, h3, Entry.isTurn, plain]⟩
 
-/-- Some legal journal ends with any checkpoint that can stand alone, but for an empty one that
-claims turns. -/
-theorem Standalone.has_past {c : Ckpt} (h : Standalone c)
-    (he : c.messages = [] → c.turns = 0) : ∃ past, Legal (past ++ [.checkpoint c]) := by
+/-- Some legal journal ends with any checkpoint that can stand alone. -/
+theorem Standalone.has_past {c : Ckpt} (h : Standalone c) :
+    ∃ past, Legal (past ++ [.checkpoint c]) := by
   suffices H : ∃ past, Legal past ∧ openCalls .empty past = [] ∧ turns .empty past = c.turns ∧
       (c.messages = [] → messages .empty past = []) ∧ (EndsInReply .empty past ↔ c.reply = true) ∧
       ¬ IsInterrupted .empty past by
@@ -331,7 +330,7 @@ theorem Standalone.has_past {c : Ckpt} (h : Standalone c)
     have := h.turnsKept
     omega
   by_cases hm : c.messages = []
-  · have ht := he hm
+  · have ht := h.emptyTurns hm
     refine ⟨[], legal_nil, rfl, ht.symm, fun _ => rfl, ?_, ?_⟩
     · have : ¬ c.reply = true := fun hr => by have := hlast hr; omega
       simp [EndsInReply, not_since_nil, Ckpt.empty, this]
