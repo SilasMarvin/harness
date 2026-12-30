@@ -31,6 +31,22 @@ jobs:
       - name: Gates
         run: mise run ci
 
+  proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          version: 2026.10.9
+      # The proof tools and the Lean libraries, all of them pinned by these files.
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/harness-prove
+          key: prove-${{ runner.os }}-${{ hashFiles('mise/tasks/prove', 'proofs/lake-manifest.json') }}
+      - name: Prove
+        run: mise run prove
+
   guest:
     runs-on: ubuntu-latest
     timeout-minutes: 30
