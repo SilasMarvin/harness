@@ -129,6 +129,11 @@ impl Block {
         Block::Text(Text { text: text.into() })
     }
 
+    /// The block as the JSON it serializes to.
+    pub(crate) fn to_json(&self) -> Value {
+        serde_json::to_value(self).expect("a block holds only strings and JSON")
+    }
+
     /// `block` as a [`Custom`] block, which [`Custom::parse`] turns back into it. Fails as
     /// [`Custom::new`] does.
     pub fn custom<B: CustomBlock>(block: &B) -> serde_json::Result<Self> {
@@ -329,6 +334,10 @@ impl Custom {
     /// The block's fields, excluding its tag.
     pub fn data(&self) -> &Map<String, Value> {
         &self.data
+    }
+
+    pub(crate) fn into_data(self) -> Map<String, Value> {
+        self.data
     }
 
     /// The block as `B`; `None` when it has another tag.

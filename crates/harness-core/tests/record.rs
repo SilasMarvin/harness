@@ -280,7 +280,8 @@ async fn a_resumed_policy_reads_back_the_records_of_its_earlier_runs() {
     let agent = |label| {
         Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(RecallsLabels(label)))
     };
-    let first = harness.spawn(agent("first")).execute().await.unwrap();
+    let original = agent("first").instructions("original");
+    let first = harness.spawn(original).execute().await.unwrap();
     assert_eq!(first.join().await.unwrap().text(), "first");
     // Changed instructions journal a checkpoint, which precedes this run's reads.
     let changed = agent("second").instructions("changed");

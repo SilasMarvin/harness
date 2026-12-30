@@ -586,7 +586,7 @@ async fn a_requester_tells_budget_interrupt_and_cancel_apart() {
 
     let interrupt = async {
         started.notified().await;
-        service.interrupt(None);
+        service.interrupt(None).unwrap();
     };
     let (interrupted, ()) =
         tokio::join!(main.request(to, text("two"), Duration::from_secs(3)), interrupt);

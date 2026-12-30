@@ -14,6 +14,7 @@ use super::Life;
 use crate::plan::Fault;
 use crate::plan::Io;
 use crate::plan::Micros;
+use crate::policy::WAIT;
 use crate::sched::End;
 use crate::world::Outcome;
 use crate::world::Stopping;
@@ -368,7 +369,7 @@ impl Checker<'_> {
                 }),
                 What::SessionEnded {
                     agent,
-                    call: "recv" | "watch",
+                    call: "recv" | WAIT,
                     error: Some(Error::Closed),
                 } => {
                     let Some(life) = self.life_of(*agent, i).filter(|life| self.is_sound(life))
@@ -481,11 +482,11 @@ impl Checker<'_> {
                     }
                 }
                 match what {
-                    What::Session { agent, call: "recv" | "watch" } if *agent == life.agent => {
+                    What::Session { agent, call: "recv" | WAIT } if *agent == life.agent => {
                         waiting += 1;
                     }
-                    What::SessionEnded { agent, call: "recv" | "watch", .. }
-                    | What::SessionDropped { agent, call: "recv" | "watch" }
+                    What::SessionEnded { agent, call: "recv" | WAIT, .. }
+                    | What::SessionDropped { agent, call: "recv" | WAIT }
                         if *agent == life.agent =>
                     {
                         waiting -= 1;

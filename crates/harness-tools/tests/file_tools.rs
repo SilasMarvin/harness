@@ -22,7 +22,7 @@ use serde_json::Value;
 use serde_json::json;
 
 fn structured(value: &harness_core::ToolValue) -> Value {
-    value.to_json().unwrap()
+    value.to_json()
 }
 
 #[tokio::test]

@@ -373,6 +373,7 @@ async fn cancel_mid_dispatch_leaves_valid_history_for_resume() {
 async fn cancel_before_a_call_starts_still_answers_it() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(64).unwrap());
     let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_uses(vec![
         ("stuck", "slow", json!({})),
         ("queued", "echo", json!({"text": "never"})),
@@ -382,7 +383,7 @@ async fn cancel_before_a_call_starts_still_answers_it() {
         .tool(Arc::new(SlowTool { delay: Duration::from_secs(30) }));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let id = handle.id();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    while !matches!(&*events.recv().await.unwrap(), Event::ToolCallStarted(_)) {}
     handle.cancel();
     let result = tokio::time::timeout(Duration::from_secs(3), handle.join()).await.unwrap();
     assert!(matches!(result, Err(Error::Cancelled)), "got: {:?}", result.map(|m| m.text()));

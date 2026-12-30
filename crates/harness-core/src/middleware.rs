@@ -44,10 +44,9 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::agent::Agent;
 use crate::agent::AgentHandle;
-use crate::cancel::CancelScope;
 use crate::content::Message;
-use crate::content::ToolUse;
 use crate::cx::Cx;
+use crate::driver::Held;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
@@ -61,6 +60,7 @@ use crate::provider::UsageMeter;
 use crate::session::LastReply;
 use crate::session::Outcome;
 use crate::spawn::Lifetime;
+use crate::spawn::Resume;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
 
@@ -148,15 +148,8 @@ pub struct SpawnReq {
     /// Messages that start the agent's history after its instructions, journaled with its
     /// `AgentSpawned`. For a resumed agent they follow the resumed history.
     pub(crate) seed: Vec<Arc<Message>>,
-    pub(crate) resumed: Option<Vec<Arc<Message>>>,
-    /// For a resumed agent, the tool uses its history left unanswered.
-    pub(crate) unanswered: Vec<ToolUse>,
-    pub(crate) resumed_turn: Option<u32>,
-    /// For a resumed agent, the sequence of the newest record its history was read from.
-    pub(crate) resumed_after: Option<u64>,
-    /// For a resumed agent, whether its journal ends in an interrupt with nothing appended after.
-    pub(crate) resumed_interrupted: bool,
-    pub(crate) last_reply: Option<LastReply>,
+    /// For a resumed agent, what its journal holds.
+    pub(crate) resume: Option<Resume>,
     pub(crate) lineage: Lineage,
     pub(crate) lifetime: Lifetime,
     pub(crate) tool_use: Option<String>,
@@ -164,12 +157,11 @@ pub struct SpawnReq {
     pub(crate) parent_usage: Option<Arc<UsageMeter>>,
     pub(crate) live_agent_count: usize,
     pub(crate) inbox: Option<InboxReservation>,
-    pub(crate) parent_scope: CancelScope,
-    /// Held until the agent finishes, so the spawn scopes it joined wait for it.
-    pub(crate) scopes: Vec<TaskTrackerToken>,
+    /// Its place in the scope that ends it, `None` under the runtime.
+    pub(crate) held: Option<Held>,
     pub(crate) runtime: Arc<RuntimeShared>,
-    pub(crate) reservation: LiveReservation,
-    pub(crate) _running: TaskTrackerToken,
+    pub(crate) live: LiveReservation,
+    pub(crate) running: TaskTrackerToken,
 }
 
 impl SpawnReq {
@@ -219,6 +211,9 @@ pub struct ModelCallReq {
     pub request: ModelRequest,
     /// Where to send it.
     pub provider: Arc<dyn Provider>,
+    /// The turn it attempts, one more than [`Cx::turn`]; `None` for a
+    /// [`Session::sample`](crate::Session::sample), which counts none.
+    pub turn: Option<u32>,
     /// The calling agent's [`Cx`].
     pub cx: Cx,
 }

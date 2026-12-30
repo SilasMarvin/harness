@@ -17,8 +17,6 @@ use crate::MAX_NAME_BYTES;
 use crate::bounded::BoundedBuffer;
 use crate::bounded::ByteCounter;
 use crate::bounded::truncated;
-use crate::depth::MAX_DEPTH;
-use crate::depth::tool_value_fits;
 use crate::output::ImageError;
 use crate::output::Refused;
 use crate::output::validated_image;
@@ -251,28 +249,11 @@ fn host_error(caller: &Caller<'_, HostState>, error: anyhow::Error) -> wasmtime:
 fn deliver(state: &mut HostState, completion: Completion) -> Result<Vec<u8>> {
     let Completion { id, argument_bytes, result } = completion;
     state.argument_bytes -= argument_bytes;
-    let result = bounded_depth(result);
     let (cap, diagnostics) = (state.config.max_bridge_bytes, state.config.max_diagnostic_bytes);
     encode(id, result, cap, diagnostics).or_else(|error| {
         let message = truncated(format_args!("{error:#}"), diagnostics);
         encode(id, Err(ToolError::message(message)), cap, diagnostics)
     })
-}
-
-/// `result`, or an error if its value nests too deep to be serialized. That value is leaked:
-/// dropping it recurses too.
-fn bounded_depth(result: Result<ToolValue, ToolError>) -> Result<ToolValue, ToolError> {
-    let (value, what) = match &result {
-        Ok(value) => (value, "result"),
-        Err(ToolError::Failed(value)) => (value, "failure value"),
-        Err(ToolError::Cancelled(_)) => return result,
-    };
-    if tool_value_fits(value, MAX_DEPTH) {
-        return result;
-    }
-    let error = format!("the tool's {what} nests more than {MAX_DEPTH} levels deep");
-    std::mem::forget(result);
-    Err(ToolError::message(error))
 }
 
 fn encode(
@@ -297,8 +278,7 @@ fn encode(
     let mut encoded = BoundedBuffer { bytes: Vec::new(), cap };
     match result {
         Ok(value) => {
-            let value =
-                value.to_json().map_err(|e| anyhow!("the tool's result is not JSON: {e}"))?;
+            let value = value.to_json();
             // The envelope around the value takes at most 64 bytes.
             let mut counter = ByteCounter { remaining: cap.saturating_sub(64), written: 0 };
             serde_json::to_writer(&mut counter, &value).map_err(|_| {
@@ -311,7 +291,7 @@ fn encode(
             let message = truncated(format_args!("{error}"), cap.min(diagnostics));
             // A failure's value goes with its message when the bridge has room for both.
             let value = match &error {
-                ToolError::Failed(value) => value.to_json().unwrap_or(Value::Null),
+                ToolError::Failed(value) => value.to_json(),
                 ToolError::Cancelled(_) => Value::Null,
             };
             let room = cap.saturating_sub(message.len() * 6 + 64);

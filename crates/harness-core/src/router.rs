@@ -2,109 +2,115 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use harness_kernel::Cause;
 use parking_lot::RwLock;
+use tokio_util::sync::CancellationToken;
 
-use crate::cancel::CancelScope;
+use crate::ask::Wait;
+use crate::ask::Waits;
 use crate::content::Content;
-use crate::cx::AgentInfo;
+use crate::driver::Driver;
 use crate::error::Error;
 use crate::error::Result;
 use crate::executor::Executor;
 use crate::harness::LiveAgent;
 use crate::id::AgentId;
-use crate::interrupt::Interrupts;
 use crate::mailbox::Delivery;
-use crate::mailbox::Route;
-use crate::mailbox::closed_as_unreachable;
+use crate::mailbox::DeliveryId;
+use crate::mailbox::EndpointInbox;
 
 tokio::task_local! {
     /// The agent whose policy, or one of whose tool calls, runs on this task: its requests made
-    /// here block it, so the router counts their waits.
+    /// here block it, so their waits count toward a cycle.
     pub(crate) static AGENT_TASK: AgentId;
 }
 
-/// The runtime's map from id to inbox, and to the controls of the agent behind it. An inbox is
-/// registered when its id is reserved and unregistered when its owner stops.
+/// The runtime's map from id to what receives deliveries there. An agent is registered from when
+/// its id is reserved until it is over.
 pub(crate) struct Router {
-    routes: RwLock<HashMap<AgentId, Registered>>,
-    /// For each agent with requests pending, the agents they wait on, once per request.
-    waits: Mutex<HashMap<AgentId, Vec<AgentId>>>,
-    /// Runs the runtime's tasks and times its requests.
+    routes: RwLock<HashMap<AgentId, Route>>,
+    waits: Arc<Waits>,
+    /// Runs the runtime's tasks and times its waits.
     pub(crate) executor: Arc<dyn Executor>,
 }
 
-struct Registered {
-    route: Route,
-    owner: Owner,
+/// What is registered at an id.
+#[derive(Clone)]
+pub(crate) enum Route {
+    /// An agent, or an inbox reserved for one.
+    Agent(Arc<Driver>),
+    /// An [`Endpoint`](crate::Endpoint)'s inbox.
+    Endpoint(Arc<EndpointInbox>),
 }
 
-/// What an id is registered for.
-#[derive(Clone)]
-pub(crate) enum Owner {
-    /// An inbox reserved for an agent not yet spawned.
-    Reserved,
-    /// An [`Endpoint`](crate::Endpoint).
-    Endpoint,
-    /// A running agent.
-    Agent(Control),
-}
+impl Route {
+    /// Queue `delivery`. Fails with [`Error::Unreachable`] once the inbox is closed: a sender sees
+    /// a closed inbox the same as a missing one.
+    pub(crate) fn deliver(&self, delivery: Delivery) -> Result<DeliveryId> {
+        let (id, queued) = match self {
+            Route::Agent(driver) => (driver.id, driver.deliver(delivery)),
+            Route::Endpoint(inbox) => (inbox.id, inbox.deliver(delivery)),
+        };
+        queued.map_err(|_| Error::Unreachable(id))
+    }
 
-/// What other code can do to a running agent besides messaging it.
-#[derive(Clone)]
-pub(crate) struct Control {
-    pub(crate) scope: CancelScope,
-    pub(crate) interrupts: Arc<Interrupts>,
-    pub(crate) info: Arc<AgentInfo>,
+    /// Cancelled once nothing is behind the route to answer a request.
+    pub(crate) fn over(&self) -> &CancellationToken {
+        match self {
+            Route::Agent(driver) => &driver.over,
+            Route::Endpoint(inbox) => &inbox.over,
+        }
+    }
+
+    fn close(&self) {
+        match self {
+            Route::Agent(driver) => driver.close_inbox(),
+            Route::Endpoint(inbox) => inbox.close(),
+        }
+    }
 }
 
 impl Router {
     pub(crate) fn new(executor: Arc<dyn Executor>) -> Self {
-        Self { routes: RwLock::default(), waits: Mutex::default(), executor }
+        Self { routes: RwLock::default(), waits: Arc::default(), executor }
     }
 
-    /// Route deliveries for `id` to `route`, as a reserved inbox. Fails with
-    /// [`Error::DuplicateAgent`] when `id` is already registered.
+    /// Route deliveries for `id` to `route`. Fails with [`Error::DuplicateAgent`] when `id` is
+    /// already registered.
     pub(crate) fn register(&self, id: AgentId, route: Route) -> Result<()> {
         match self.routes.write().entry(id) {
             Entry::Occupied(_) => Err(Error::DuplicateAgent(id)),
             Entry::Vacant(slot) => {
-                slot.insert(Registered { route, owner: Owner::Reserved });
+                slot.insert(route);
                 Ok(())
             }
         }
     }
 
-    /// Record what `id`, registered, is registered for.
-    pub(crate) fn set_owner(&self, id: AgentId, owner: Owner) {
-        if let Some(registered) = self.routes.write().get_mut(&id) {
-            registered.owner = owner;
-        }
-    }
-
     /// Remove the route for `id`, if any.
     pub(crate) fn unregister(&self, id: AgentId) {
-        self.routes.write().remove(&id);
+        let removed = self.routes.write().remove(&id);
+        // Dropped only now that the lock is free.
+        drop(removed);
     }
 
     /// The route for `id`. Fails with [`Error::Unreachable`] when there is none.
     pub(crate) fn route(&self, id: AgentId) -> Result<Route> {
-        self.routes.read().get(&id).map(|r| r.route.clone()).ok_or(Error::Unreachable(id))
+        self.routes.read().get(&id).cloned().ok_or(Error::Unreachable(id))
     }
 
-    /// The controls of agent `id`. Fails with [`Error::Unreachable`] when no agent is running
-    /// at `id`.
-    fn control(&self, id: AgentId) -> Result<Control> {
-        match self.routes.read().get(&id).map(|r| &r.owner) {
-            Some(Owner::Agent(control)) => Ok(control.clone()),
+    /// The agent running at `id`. Fails with [`Error::Unreachable`] when there is none.
+    fn agent(&self, id: AgentId) -> Result<Arc<Driver>> {
+        match self.route(id)? {
+            Route::Agent(driver) if driver.is_started() => Ok(driver),
             _ => Err(Error::Unreachable(id)),
         }
     }
 
-    /// Fails with [`Error::Unreachable`] when `to` has no route or its inbox no longer accepts
-    /// deliveries, and with [`Error::RequestWithdrawn`] for a reply nobody waits for.
-    pub(crate) fn deliver(&self, to: AgentId, delivery: Delivery) -> Result<()> {
-        self.route(to)?.push(delivery).map_err(|e| closed_as_unreachable(e, to))
+    /// Queue `delivery` at `to`. Fails with [`Error::Unreachable`] when nothing there accepts
+    /// deliveries.
+    pub(crate) fn deliver(&self, to: AgentId, delivery: Delivery) -> Result<DeliveryId> {
+        self.route(to)?.deliver(delivery)
     }
 
     /// Close the inbox of `to`. Fails with [`Error::Unreachable`] when `to` has no route.
@@ -113,38 +119,46 @@ impl Router {
         Ok(())
     }
 
-    /// Record that `from` waits on a request to `to` until the returned guard drops. Fails with
-    /// [`Error::RequestCycle`] when `to` already waits on `from`, directly or through other
-    /// agents.
-    pub(crate) fn wait(&self, from: AgentId, to: AgentId) -> Result<Wait<'_>> {
-        let mut waits = self.waits.lock();
-        if let Some(path) = path(&waits, to, from) {
-            return Err(Error::RequestCycle(std::iter::once(from).chain(path).collect()));
-        }
-        waits.entry(from).or_default().push(to);
-        Ok(Wait { router: self, from, to })
+    /// Record that `from` waits on a request to `to`; see [`Waits::wait`].
+    pub(crate) fn wait(&self, from: AgentId, to: AgentId) -> Result<Wait> {
+        self.waits.wait(from, to)
+    }
+
+    /// Everything registered. What is done with it runs without the lock.
+    fn all(&self) -> Vec<Route> {
+        self.routes.read().values().cloned().collect()
     }
 
     /// Close the inbox of every endpoint.
     pub(crate) fn close_endpoints(&self) {
-        for registered in self.routes.read().values() {
-            if let Owner::Endpoint = registered.owner {
-                registered.route.close();
+        for route in self.all() {
+            if let Route::Endpoint(inbox) = route {
+                inbox.close();
+            }
+        }
+    }
+
+    /// Stop every agent for a shutdown, and end every inbox that no agent has taken.
+    pub(crate) fn shut_down(&self) {
+        for route in self.all() {
+            if let Route::Agent(driver) = route {
+                driver.stop(Cause::ShutDown);
+                // A stopped agent cannot start any more.
+                if !driver.is_started() {
+                    driver.end();
+                }
             }
         }
     }
 
     /// Every running agent, sorted by id.
     pub(crate) fn live_agents(&self) -> Vec<LiveAgent> {
-        let mut live: Vec<LiveAgent> = self
-            .routes
-            .read()
-            .values()
-            .filter_map(|registered| match &registered.owner {
-                Owner::Agent(control) => Some(control.info.live(control.interrupts.waiting())),
-                _ => None,
-            })
-            .collect();
+        let mut live: Vec<LiveAgent> = Vec::new();
+        for route in self.all() {
+            if let Route::Agent(driver) = route {
+                live.extend(driver.listed());
+            }
+        }
         live.sort_by_key(|agent| agent.id);
         live
     }
@@ -152,88 +166,18 @@ impl Router {
     /// Cancel agent `to` and its descendants. Fails with [`Error::Unreachable`] when no agent is
     /// running at `to`.
     pub(crate) fn cancel(&self, to: AgentId) -> Result<()> {
-        self.control(to)?.scope.cancel();
+        self.agent(to)?.stop(Cause::Cancelled);
         Ok(())
     }
 
-    /// Interrupt the work agent `to` has in progress, with `note`. Fails with
-    /// [`Error::Unreachable`] when no agent is running at `to`.
-    pub(crate) fn interrupt(&self, to: AgentId, note: Option<Content>) -> Result<()> {
-        self.control(to)?.interrupts.interrupt(note);
-        Ok(())
-    }
-}
-
-/// A request's wait, recorded in the router until dropped.
-pub(crate) struct Wait<'a> {
-    router: &'a Router,
-    from: AgentId,
-    to: AgentId,
-}
-
-impl Drop for Wait<'_> {
-    fn drop(&mut self) {
-        let mut waits = self.router.waits.lock();
-        if let Some(targets) = waits.get_mut(&self.from) {
-            if let Some(at) = targets.iter().position(|t| *t == self.to) {
-                targets.swap_remove(at);
-            }
-            if targets.is_empty() {
-                waits.remove(&self.from);
-            }
-        }
-    }
-}
-
-/// The agents from `start` to `end`, `end` excluded, along the waits, if `start` waits on `end`
-/// directly or through other agents.
-fn path(
-    waits: &HashMap<AgentId, Vec<AgentId>>,
-    start: AgentId,
-    end: AgentId,
-) -> Option<Vec<AgentId>> {
-    let mut came_from = HashMap::from([(start, start)]);
-    let mut queue = std::collections::VecDeque::from([start]);
-    while let Some(agent) = queue.pop_front() {
-        for &next in waits.get(&agent).into_iter().flatten() {
-            if next == end {
-                let mut path = vec![agent];
-                let mut at = agent;
-                while at != start {
-                    at = came_from[&at];
-                    path.push(at);
-                }
-                path.reverse();
-                return Some(path);
-            }
-            if let Entry::Vacant(slot) = came_from.entry(next) {
-                slot.insert(agent);
-                queue.push_back(next);
-            }
-        }
-    }
-    None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_wait_that_closes_a_cycle_fails_and_names_it() {
-        let router = Router::new(Arc::new(crate::TokioExecutor));
-        let [a, b, c] = [AgentId::new(), AgentId::new(), AgentId::new()];
-        let ab = router.wait(a, b).unwrap();
-        let _bc = router.wait(b, c).unwrap();
-        let err = router.wait(c, a).err().unwrap();
-        assert!(matches!(&err, Error::RequestCycle(cycle) if *cycle == [c, a, b]), "{err:?}");
-        let ac = router.wait(a, c).unwrap();
-
-        drop(ab);
-        let err = router.wait(c, a).err().unwrap();
-        assert!(matches!(&err, Error::RequestCycle(cycle) if *cycle == [c, a]), "{err:?}");
-        drop(ac);
-        let _ca = router.wait(c, a).unwrap();
-        assert!(!router.waits.lock().contains_key(&a), "a dropped wait is forgotten");
+    /// Interrupt the work agent `to` has in progress, or its work that serves `delivery`, with
+    /// `note`. Fails with [`Error::Unreachable`] when no agent is running at `to`.
+    pub(crate) fn interrupt(
+        &self,
+        to: AgentId,
+        delivery: Option<DeliveryId>,
+        note: Option<Content>,
+    ) -> Result<()> {
+        self.agent(to)?.interrupt(delivery, note)
     }
 }

@@ -17,7 +17,7 @@ serde_json    = { workspace = true }
 parking_lot   = { workspace = true }
 jsonschema    = { workspace = true }
 percent-encoding = "2.3"
-tokio         = { workspace = true, features = ["macros", "time"] }
+tokio         = { workspace = true, features = ["macros"] }
 
 [dev-dependencies]
 futures       = { workspace = true }

@@ -9,6 +9,7 @@ use harness_core::StopReason;
 
 use super::Checker;
 use super::Life;
+use crate::policy::WAIT;
 use crate::world::Stopping;
 use crate::world::What;
 use crate::world::message;
@@ -36,7 +37,7 @@ struct Op<'a> {
 
 impl Op<'_> {
     fn is_wait(&self) -> bool {
-        matches!(self.call, "recv" | "watch")
+        matches!(self.call, "recv" | WAIT)
     }
 
     fn is_interrupted(&self) -> bool {
@@ -174,7 +175,7 @@ impl Checker<'_> {
                     })
                 };
                 let must_report = match op.call {
-                    "recv" | "watch" => {
+                    "recv" | WAIT => {
                         let closed = self.closes(life.agent, life.phase, op.begun);
                         let closed =
                             closed.filter_map(|(_, done)| done).any(|done| done < op.begun);
@@ -318,7 +319,7 @@ impl Checker<'_> {
     /// to a later call.
     fn journaled_by_return(&self, life: &Life, ops: &[Op<'_>], found: &mut Found) {
         // What a wait beside another call takes from it is not journaled by either.
-        if ops.iter().any(|op| op.call == "watch") {
+        if ops.iter().any(|op| op.call == WAIT) {
             return;
         }
         let mut reported = 0;

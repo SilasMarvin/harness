@@ -18,6 +18,7 @@ use super::replay;
 use super::texts;
 use crate::plan::Fault;
 use crate::plan::Io;
+use crate::policy::WAIT;
 use crate::sched::End;
 use crate::world::SMALL;
 use crate::world::Stopping;
@@ -196,7 +197,7 @@ impl Checker<'_> {
         for (i, what) in self.between(life.from, end) {
             let goes_on = match what {
                 // It runs beside another session call.
-                What::SessionEnded { call: "watch", .. } => false,
+                What::SessionEnded { call: WAIT, .. } => false,
                 What::ContextUpdate { agent }
                 | What::ModelCall { agent, .. }
                 | What::SessionEnded { agent, error: None, .. } => *agent == life.agent,

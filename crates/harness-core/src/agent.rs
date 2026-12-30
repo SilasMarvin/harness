@@ -1,48 +1,24 @@
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
-use futures::FutureExt;
-use tokio::sync::watch;
+use harness_kernel::Cause;
 
-use crate::cancel::CancelScope;
 use crate::content::Content;
 use crate::content::Message;
-use crate::content::Role;
-use crate::cx::AgentInfo;
-use crate::cx::Cx;
-use crate::error::CancelCause;
-use crate::error::Error;
+use crate::driver::Driver;
+use crate::driver::Facts;
 use crate::error::Result;
-use crate::event::AgentSpawned;
-use crate::event::ContextCheckpoint;
-use crate::event::MessageAppended;
-use crate::harness::panic_message;
 use crate::id::AgentId;
-use crate::interrupt::Interrupts;
-use crate::mailbox::InboxShared;
+use crate::mailbox::DeliveryId;
 use crate::middleware::ContextUpdate;
 use crate::middleware::Middleware;
 use crate::middleware::ModelCall;
 use crate::middleware::Spawn;
-use crate::middleware::SpawnReq;
 use crate::middleware::ToolCall;
-use crate::middleware::compose;
 use crate::policy::Policy;
 use crate::provider::AgentUsage;
 use crate::provider::ModelParams;
 use crate::provider::Provider;
-use crate::provider::UsageMeter;
-use crate::router::AGENT_TASK;
-use crate::router::Owner;
-use crate::router::Router;
 use crate::session::HistorySnapshot;
-use crate::session::Session;
-use crate::spawn::recovered_results;
-use crate::spawn::with_instructions;
-use crate::subscription::Event;
-use crate::subscription::EventBus;
-use crate::terminal::ContextUpdateTerminal;
-use crate::tool::ToolSet;
 
 /// What to spawn: a provider, a policy, instructions, tools, per-agent middleware, and model
 /// params.
@@ -54,10 +30,11 @@ pub struct Agent {
     pub(crate) tools: Vec<Arc<dyn crate::tool::DynTool>>,
     pub(crate) spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
     pub(crate) model_mw: Vec<Arc<dyn Middleware<ModelCall>>>,
-    context_mw: Vec<Arc<dyn Middleware<ContextUpdate>>>,
+    pub(crate) context_mw: Vec<Arc<dyn Middleware<ContextUpdate>>>,
     pub(crate) tool_mw: Vec<Arc<dyn Middleware<ToolCall>>>,
     pub(crate) policy: Arc<dyn Policy>,
     pub(crate) params: ModelParams,
+    pub(crate) keep_parked_calls: bool,
 }
 
 impl Agent {
@@ -74,12 +51,14 @@ impl Agent {
             tool_mw: Vec::new(),
             policy,
             params: ModelParams::default(),
+            keep_parked_calls: false,
         }
     }
 
-    /// Give the agent a name, journaled on its [`AgentSpawned`] and read with
-    /// [`Cx::agent_name`]. Names need not be unique; agents are addressed by id. A resumed agent
-    /// takes the name of the `Agent` it is resumed with.
+    /// Give the agent a name, journaled on its
+    /// [`AgentSpawned`](crate::event::AgentSpawned) and read with
+    /// [`Cx::agent_name`](crate::Cx::agent_name). Names need not be unique; agents are addressed by
+    /// id. A resumed agent takes the name of the `Agent` it is resumed with.
     pub fn name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
         self
@@ -89,8 +68,10 @@ impl Agent {
     /// history, as a [`Message::system`] journaled with the rest of the seed. A resume whose
     /// restored history does not start with this message replaces its leading system message
     /// with it, or inserts it when there is none, and journals the result as a
-    /// [`ContextCheckpoint`](crate::event::ContextCheckpoint) before the seed. An agent resumed
-    /// without instructions keeps the history's own.
+    /// [`ContextCheckpoint`](crate::event::ContextCheckpoint) before the seed; while calls it left
+    /// [parked](crate::Cx::parked) are open, that waits for the first
+    /// [`Session::build_request`](crate::Session::build_request) after they are answered. An agent
+    /// resumed without instructions keeps the history's own.
     pub fn instructions(mut self, text: impl Into<String>) -> Self {
         self.instructions = Some(text.into());
         self
@@ -132,6 +113,21 @@ impl Agent {
         self.params = params;
         self
     }
+
+    /// Let the agent's tool calls park while they wait for something outside it
+    /// ([`Cx::parked`](crate::Cx::parked)), and keep the calls that are parked open when its run
+    /// ends other than by a cancel. A resume with an agent that keeps them leaves them open too,
+    /// for its policy to [`dispatch`](crate::Session::dispatch) again; one with an agent that does
+    /// not answers them like any other call left unanswered.
+    ///
+    /// The policy must start by dispatching the tool uses it finds unanswered
+    /// ([`Session::unanswered_tool_uses`](crate::Session::unanswered_tool_uses)), as
+    /// `harness_policies::Chat` does. A seed cannot be appended while they are open, so a resume
+    /// that brings one fails with [`Error::InvalidSpawn`](crate::Error::InvalidSpawn).
+    pub fn keep_parked_calls(mut self) -> Self {
+        self.keep_parked_calls = true;
+        self
+    }
 }
 
 /// A spawned agent. Cheap to clone; clones control the same agent. Dropping every handle leaves
@@ -139,71 +135,84 @@ impl Agent {
 /// [`cancel`](Self::cancel).
 #[derive(Clone)]
 pub struct AgentHandle {
-    info: Arc<AgentInfo>,
-    scope: CancelScope,
-    interrupts: Arc<Interrupts>,
-    inbox: Arc<InboxShared>,
-    snapshot_rx: watch::Receiver<HistorySnapshot>,
-    usage: Arc<UsageMeter>,
-    /// The policy's result, once the agent has finished.
-    finished: watch::Receiver<Option<Result<Arc<Message>>>>,
+    driver: Arc<Driver>,
+    facts: Arc<Facts>,
 }
 
 impl AgentHandle {
+    pub(crate) fn new(driver: Arc<Driver>, facts: Arc<Facts>) -> Self {
+        Self { driver, facts }
+    }
+
     /// The agent's id.
     pub fn id(&self) -> AgentId {
-        self.info.id
+        self.driver.id
     }
 
     /// The agent's [`name`](Agent::name), if it has one.
     pub fn name(&self) -> Option<&str> {
-        self.info.name.as_deref()
+        self.facts.name.as_deref()
     }
 
     /// Cancel the agent and its descendants.
     pub fn cancel(&self) {
-        self.scope.cancel();
+        self.driver.stop(Cause::Cancelled);
     }
 
     /// Interrupt the agent's work in progress without ending the agent, with `note`, a message
     /// for the agent's history. What the agent does then is up to its policy.
     ///
     /// The work it interrupts is the agent's work since it last waited for input
-    /// ([`Session::recv`], or [`Cx::wait_for_delivery`] through its own `Cx`) or since a session
-    /// call last failed with [`Error::Interrupted`], which may span several model replies
-    /// ([`Cx::turn`] counts those). Interrupting cancels the model call,
-    /// context update, and tool calls the session is running for the work, as a cancel would:
-    /// tool uses without a result are answered with `cancelled` results, and a model call keeps
-    /// the text it had streamed as a reply stopped [`StopReason::Interrupted`](crate::StopReason),
-    /// appending nothing if it had streamed no text other than whitespace. The session call that
-    /// was running then fails with [`Error::Interrupted`]; if none was, the next
-    /// [`Session::call`], [`sample`](Session::sample), [`dispatch`](Session::dispatch), or
-    /// [`build_request`](Session::build_request) does, after answering any tool uses left
+    /// ([`Session::recv`](crate::Session::recv), or
+    /// [`Cx::wait_for_delivery`](crate::Cx::wait_for_delivery) through its own `Cx`) or since a
+    /// session call last failed with [`Error::Interrupted`](crate::Error::Interrupted), which may
+    /// span several model replies ([`Cx::turn`](crate::Cx::turn) counts those). Interrupting
+    /// cancels the model call, context update, and tool calls the session is running for the work,
+    /// as a cancel would: tool uses without a result are answered with `cancelled` results, and a
+    /// model call keeps the text it had streamed as a reply stopped
+    /// [`StopReason::Interrupted`](crate::StopReason::Interrupted), appending nothing if it had
+    /// streamed no text other than whitespace. The session call that was running then fails with
+    /// `Error::Interrupted`; if none was, the next [`Session::call`](crate::Session::call),
+    /// [`append_reply`](crate::Session::append_reply), [`sample`](crate::Session::sample),
+    /// [`dispatch`](crate::Session::dispatch) of open tool uses, or
+    /// [`build_request`](crate::Session::build_request) does, after answering any tool uses left
     /// unanswered. A wait for input that comes first drops the interrupt while the agent's inbox
-    /// is open, and fails with [`Error::Interrupted`] while it is closed. Journal writes already
+    /// is open, and fails with `Error::Interrupted` while it is closed. Journal writes already
     /// started complete.
     ///
-    /// The session call that fails with [`Error::Interrupted`] journals the interrupt as an
-    /// [`AgentInterrupted`](crate::event::AgentInterrupted) event, after what the interrupt left
-    /// and `note`, a user message, if it has one and is not empty. A
-    /// [`sample`](Session::sample) cannot append, and a wait for input journals nothing, so the
-    /// interrupt they report is journaled by the agent's next session call that appends, or
-    /// when the agent finishes, either way only once every tool use in its history is answered:
-    /// an agent that finishes with tool uses unanswered never journals it. A resumed agent
-    /// reads it with [`Session::is_interrupted`]. Once the work is interrupted, a further
-    /// interrupt does nothing, so the first note stays.
+    /// Before anything fails with `Error::Interrupted`, the interrupt is journaled as an
+    /// [`AgentInterrupted`](crate::event::AgentInterrupted) event, in one write after what the
+    /// interrupt left and `note`, a user message, if it has one and is not empty. A resumed agent
+    /// reads it with [`Session::is_interrupted`](crate::Session::is_interrupted). Once the work is
+    /// interrupted, a further interrupt does nothing, so the first note stays.
     ///
     /// Sub-agents that belong to an interrupted call are cancelled when it ends, and the call
     /// waits for them; ones that belong to the agent or are detached keep running. Does nothing
-    /// while the agent waits for input with its inbox open, or once it has finished, and its note
-    /// is dropped then, as it is for an interrupt no session call reports.
-    pub fn interrupt(&self, note: Option<Content>) {
-        self.interrupts.interrupt(note);
+    /// while the agent waits for input with its inbox open, or once it is cancelled or has
+    /// finished, and its note is dropped then, as it is for an interrupt no session call reports.
+    ///
+    /// Fails with [`Error::Failed`](crate::Error::Failed), interrupting nothing, for a note that
+    /// holds a tool use or a tool result, or nests more than 127 levels deep.
+    pub fn interrupt(&self, note: Option<Content>) -> Result<()> {
+        self.driver.interrupt(None, note)
+    }
+
+    /// Interrupt the work that serves `delivery`, as [`interrupt`](Self::interrupt) does with
+    /// `note`. Work serves the deliveries the policy received since it last waited for input. If
+    /// the agent has yet to receive the delivery, it is interrupted as soon as it does, before it
+    /// does anything for it. If the work that served it has ended, or was interrupted already, this
+    /// does nothing, so it never reaches work for a later delivery.
+    ///
+    /// Fails as `interrupt` does, and with [`Error::Failed`](crate::Error::Failed) when the
+    /// agent's inbox accepted no such delivery. `delivery` is what the send to this agent returned:
+    /// deliveries of other inboxes have the same ids.
+    pub fn interrupt_delivery(&self, delivery: DeliveryId, note: Option<Content>) -> Result<()> {
+        self.driver.interrupt(Some(delivery), note)
     }
 
     /// The agent's latest history.
     pub fn snapshot(&self) -> Arc<HistorySnapshot> {
-        Arc::new(self.snapshot_rx.borrow().clone())
+        Arc::new(self.driver.snapshot())
     }
 
     /// What the agent's model calls have used since it was spawned or resumed: every call through
@@ -211,7 +220,7 @@ impl AgentHandle {
     /// [`usage_with_descendants`](Self::usage_with_descendants) adds. Once [`join`](Self::join)
     /// has returned, the total.
     pub fn usage(&self) -> AgentUsage {
-        self.usage.own()
+        self.facts.usage.own()
     }
 
     /// What the model calls of this agent and of every sub-agent spawned below it in this run
@@ -221,24 +230,26 @@ impl AgentHandle {
     /// runtime. A detached descendant still running after [`join`](Self::join) returns keeps
     /// adding to it.
     pub fn usage_with_descendants(&self) -> AgentUsage {
-        self.usage.with_descendants()
+        self.facts.usage.with_descendants()
     }
 
     /// Close the agent's inbox, so it takes no more input: the agent still receives the
-    /// deliveries already queued, then [`Session::recv`] fails with [`Error::Closed`]; what the
-    /// agent does then is up to its policy. Further sends fail with [`Error::Unreachable`];
-    /// replies to the agent's in-flight [`Cx::request`]s still arrive. Closing it again does
-    /// nothing. It returns at once: [`join`](Self::join) waits for the agent to finish, and
-    /// [`Harness::shutdown`](crate::Harness::shutdown) before then cancels it.
+    /// deliveries already queued, then [`Session::recv`](crate::Session::recv) fails with
+    /// [`Error::Closed`](crate::Error::Closed); what the
+    /// agent does then is up to its policy. Further sends fail with
+    /// [`Error::Unreachable`](crate::Error::Unreachable);
+    /// replies to the agent's in-flight [`Cx::request`](crate::Cx::request)s still arrive. Closing
+    /// it again does nothing. It returns at once: [`join`](Self::join) waits for the agent to
+    /// finish, and [`Harness::shutdown`](crate::Harness::shutdown) before then cancels it.
     /// [`cancel`](Self::cancel) stops the agent at once.
     pub fn close_inbox(&self) {
-        self.inbox.close();
+        self.driver.close_inbox();
     }
 
     /// Wait for the agent to finish and return its policy's result. Every call, on this handle
     /// or a clone, returns the same result once the agent has finished. Fails with
-    /// [`Error::AgentTaskFailed`] if the agent's task ended without a result, as when the Tokio
-    /// runtime running it shut down.
+    /// [`Error::AgentTaskFailed`](crate::Error::AgentTaskFailed) if the agent's task ended without
+    /// a result, as when the Tokio runtime running it shut down.
     ///
     /// Cancel-safe: if this future is dropped, as when a timeout around it expires, the handle
     /// still works, so the caller can [`cancel`](Self::cancel) the agent or join again. Another
@@ -263,243 +274,6 @@ impl AgentHandle {
     /// # }
     /// ```
     pub async fn join(&self) -> Result<Arc<Message>> {
-        let mut finished = self.finished.clone();
-        let result = finished.wait_for(Option::is_some).await.map(|result| result.clone());
-        result.ok().flatten().unwrap_or_else(|| {
-            Err(Error::AgentTaskFailed("the agent's task ended without a result".into()))
-        })
-    }
-}
-
-/// Takes a running agent out of the router when dropped: removes its route, then closes its
-/// inbox, so a send after the agent finishes consistently fails with [`Error::Unreachable`].
-struct Running {
-    id: AgentId,
-    inbox: Arc<InboxShared>,
-    router: Arc<Router>,
-    /// Reports deliveries still queued, as when the spawn failed after taking its reserved inbox.
-    events: Arc<EventBus>,
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        self.router.unregister(self.id);
-        for dropped in self.inbox.discard_queued(self.id) {
-            self.events.emit(Arc::new(dropped.into()));
-        }
-        self.inbox.finish();
-    }
-}
-
-impl AgentHandle {
-    /// Starts the agent `req` describes: journals its spawn, then runs its policy on a task.
-    pub(crate) async fn start(req: SpawnReq) -> Result<AgentHandle> {
-        let Agent {
-            provider,
-            name,
-            instructions,
-            tools,
-            spawn_mw: _,
-            model_mw,
-            context_mw,
-            tool_mw,
-            policy,
-            params,
-        } = req.agent;
-
-        let shared = req.runtime;
-        if shared.tasks.is_closed() {
-            return Err(Error::ShutDown);
-        }
-        let tools = Arc::new(ToolSet::new(tools)?);
-        // Answers the tool uses a resumed agent's history left unanswered.
-        let repair = match &req.inbox {
-            Some(reservation) if !req.unanswered.is_empty() => {
-                recovered_results(&shared, reservation.id(), &tools, req.unanswered).await
-            }
-            _ => None,
-        };
-
-        let is_resumed = req.resumed.is_some();
-        let instructions = instructions.map(|i| Arc::new(Message::system(i)));
-        // A resumed agent's journaled history, with the repair, and that history with changed
-        // instructions applied, which a context checkpoint journals.
-        let (restored, reinstructed) = match req.resumed {
-            None => (Vec::new(), None),
-            Some(mut history) => {
-                history.extend(repair.clone());
-                let reinstructed = match &instructions {
-                    Some(instructions) => with_instructions(&history, instructions)?,
-                    None => None,
-                };
-                (history, reinstructed)
-            }
-        };
-        let mut last_reply = req.last_reply;
-        let interrupted = req.resumed_interrupted && req.seed.is_empty();
-        if let Some(history) = &reinstructed {
-            last_reply
-                .take_if(|r| !history.last().is_some_and(|m| Arc::ptr_eq(m, &r.outcome.message)));
-        }
-        let appended: Vec<Arc<Message>> =
-            instructions.filter(|_| !is_resumed).into_iter().chain(req.seed).collect();
-        let restored_turn = req.resumed_turn.unwrap_or(0);
-        let added_turns =
-            u32::try_from(appended.iter().filter(|m| m.role == Role::Assistant).count())
-                .map_err(|_| Error::InvalidSpawn("turn counter exhausted".into()))?;
-        let turn = restored_turn
-            .checked_add(added_turns)
-            .ok_or_else(|| Error::InvalidSpawn("turn counter exhausted".into()))?;
-
-        // Spawn middleware and validation run before the reserved inbox is taken, so a spawn they
-        // reject leaves the reservation for a retry. Journaling the spawn comes after, and
-        // a failure there consumes it.
-        let reservation = match req.inbox {
-            Some(reservation) => reservation,
-            None => shared.reserve_inbox(),
-        };
-        let (child_id, inbox, router) = reservation.take()?;
-        let scope = req.parent_scope.child();
-        let events = shared.events.clone();
-        let running = Running { id: child_id, inbox: inbox.shared().clone(), router, events };
-        let live = req.reservation;
-        let scopes = req.scopes;
-        let usage = Arc::new(UsageMeter::new(req.parent_usage));
-        let info =
-            Arc::new(AgentInfo::new(child_id, name.clone(), req.lineage.clone(), req.lifetime));
-        let (snap_tx, snap_rx) = watch::channel(HistorySnapshot { history: Vec::new(), turn: 0 });
-
-        let child_cx = Cx::for_agent(
-            info.clone(),
-            usage.clone(),
-            turn,
-            scope.clone(),
-            shared.clone(),
-            inbox.shared().clone(),
-            compose(&shared.tool_mw, &tool_mw, shared.tool_terminal.clone()),
-        );
-        let writer = child_cx.inner.writer.clone();
-        let interrupts = child_cx.inner.interrupts.clone();
-        let closer = inbox.shared().clone();
-        let agent_cx = child_cx.clone();
-
-        let appended_event = |message: &Arc<Message>| {
-            let message = message.clone();
-            Arc::new(Event::from(MessageAppended {
-                agent: child_id,
-                message,
-                usage: None,
-                stop: None,
-            }))
-        };
-        let checkpoint = reinstructed.as_ref().map(|messages| {
-            let reply = last_reply.as_ref().map(|r| &r.outcome);
-            Arc::new(Event::from(ContextCheckpoint {
-                agent: child_id,
-                version: 1,
-                lineage: req.lineage.clone(),
-                messages: messages.clone(),
-                turn: restored_turn,
-                last_stop: reply.map(|o| o.stop.clone()),
-                last_usage: reply.map(|o| o.usage),
-                interrupted,
-            }))
-        });
-        let appended_events = repair
-            .iter()
-            .map(appended_event)
-            .chain(checkpoint)
-            .chain(appended.iter().map(appended_event));
-        let spawned = Arc::new(Event::from(AgentSpawned {
-            agent: child_id,
-            lineage: req.lineage,
-            policy: policy.name().into_owned(),
-            name,
-            resumed: is_resumed,
-            after: req.resumed_after,
-            tool_use: req.tool_use,
-            lifetime: Some(req.lifetime),
-        }));
-        let events = std::iter::once(spawned).chain(appended_events).collect();
-        writer.record(&shared, events).await?;
-
-        shared.router.set_owner(child_id, Owner::Agent(child_cx.control()));
-
-        let mut history = reinstructed.unwrap_or(restored);
-        let restored = history.len();
-        history.extend(appended);
-        let _ = snap_tx.send(HistorySnapshot { history: history.clone(), turn });
-
-        let mut session = Session {
-            cx: child_cx,
-            provider,
-            params,
-            tools,
-            context_chain: compose(
-                &shared.context_mw,
-                &context_mw,
-                Arc::new(ContextUpdateTerminal),
-            ),
-            model_chain: compose(&shared.model_mw, &model_mw, shared.model_terminal.clone()),
-            history,
-            restored,
-            inbox,
-            snapshot_tx: snap_tx,
-            last_reply,
-            appending: false,
-            interrupted,
-        };
-
-        let (finished_tx, finished) = watch::channel(None);
-        let run = {
-            let shared = shared.clone();
-            async move {
-                let result = AssertUnwindSafe(AGENT_TASK.scope(child_id, policy.run(&mut session)))
-                    .catch_unwind()
-                    .await
-                    .unwrap_or_else(|panic| {
-                        Err(Error::AgentTaskFailed(format!(
-                            "policy panicked: {}",
-                            panic_message(&panic)
-                        )))
-                    });
-                // Journals what is reported and not journaled, unless tool uses are unanswered. A
-                // failed write fails the agent's finish.
-                let _ = session.record_interrupts(Vec::new()).await;
-                drop(session);
-                running.inbox.close();
-                // Reported now so the events precede the agent's `AgentFinished`.
-                for dropped in running.inbox.discard_queued(child_id) {
-                    agent_cx.telemetry(dropped);
-                }
-                let cause = agent_cx.cancel_cause();
-                // Sub-agents never outlive their parent.
-                agent_cx.inner.children.close_for(CancelCause::ParentFinished).await;
-                let result = match result {
-                    Err(Error::Cancelled) if cause == Some(CancelCause::ShutDown) => {
-                        Err(Error::ShutDown)
-                    }
-                    other => other,
-                };
-                let result = writer.finish(&shared, child_id, cause, result).await;
-                // Only now may the id be resumed: its `AgentFinished` precedes a resume's
-                // `AgentSpawned`.
-                drop(running);
-                drop(live);
-                drop(scopes);
-                finished_tx.send_replace(Some(result));
-            }
-        };
-        shared.executor().spawn(Box::pin(shared.tasks.track_future(run)));
-
-        Ok(AgentHandle {
-            info,
-            scope,
-            interrupts,
-            inbox: closer,
-            snapshot_rx: snap_rx,
-            usage,
-            finished,
-        })
+        self.driver.finished().await
     }
 }
