@@ -1444,29 +1444,126 @@ fn from_env_rejects_two_credentials_and_leaves_missing_ones_to_build() {
 }
 
 #[test]
-fn empty_text_is_omitted() {
-    let empty = || Block::text("");
-    let req = request(vec![
-        Arc::new(Message::system("")),
-        Arc::new(Message::user("q")),
-        assistant(vec![empty()]),
-        assistant(vec![empty(), call("a")]),
-        tool_result("a", vec![empty()]),
-    ]);
-    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
-    assert!(v.get("system").is_none(), "{v}");
-    assert_eq!(
-        v["messages"],
-        json!([
-            {"role": "user", "content": [{"type": "text", "text": "q"}]},
-            {"role": "assistant", "content": [
-                {"type": "tool_use", "id": "a", "name": "now", "input": {}},
-            ]},
-            {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "a", "is_error": false, "content": []},
-            ]},
-        ])
+fn blank_text_is_omitted() {
+    for blank in ["", " ", "\n\n\t", "\u{a0}"] {
+        let empty = || Block::text(blank);
+        let req = request(vec![
+            Arc::new(Message::system(blank)),
+            Arc::new(Message::user(blank)),
+            Arc::new(Message::user("q")),
+            assistant(vec![empty()]),
+            assistant(vec![empty(), call("a")]),
+            tool_result("a", vec![empty()]),
+        ]);
+        let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+        assert!(v.get("system").is_none(), "{v}");
+        assert_eq!(
+            v["messages"],
+            json!([
+                {"role": "user", "content": [{"type": "text", "text": "q"}]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "a", "name": "now", "input": {}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "a", "is_error": false, "content": []},
+                ]},
+            ])
+        );
+    }
+}
+
+fn messages_sent(messages: Vec<Arc<Message>>) -> Vec<serde_json::Value> {
+    let v = serde_json::to_value(provider().build_wire(&request(messages)).unwrap()).unwrap();
+    v["messages"].as_array().unwrap().clone()
+}
+
+/// The API answers a blank text block in a request with a 400: "text content blocks must contain
+/// non-whitespace text".
+#[tokio::test]
+async fn a_blank_text_block_the_model_wrote_is_not_sent_back() {
+    let events = reply_events(
+        &[
+            (
+                json!({"type": "text", "text": ""}),
+                &[json!({"type": "text_delta", "text": "\n\n"})],
+                true,
+            ),
+            (json!({"type": "tool_use", "id": "t1", "name": "echo", "input": {}}), &[], true),
+        ],
+        "tool_use",
     );
+    let (content, _, _) = done(assemble(events)).await;
+    let messages = messages_sent(vec![
+        Arc::new(Message::user("q")),
+        assistant(content),
+        tool_result("t1", ok()),
+    ]);
+    let blank = messages
+        .iter()
+        .flat_map(|m| m["content"].as_array().unwrap())
+        .filter(|b| b["type"] == "text" && b["text"].as_str().unwrap().trim().is_empty())
+        .count();
+    assert_eq!(blank, 0, "{messages:#?}");
+}
+
+fn failed_result(content: harness_core::Content) -> Arc<Message> {
+    let failed = ToolResult { id: "a".into(), content, is_error: true };
+    Arc::new(Message::tool_results(vec![failed]))
+}
+
+/// The API answers `is_error: true` with no content with a 400: "content cannot be empty if
+/// `is_error` is true".
+#[test]
+fn a_failed_tool_result_without_text_is_sent_with_content() {
+    for content in [vec![], vec![Block::text("")], vec![Block::text(" \n")]] {
+        let history =
+            vec![Arc::new(Message::user("q")), assistant(vec![call("a")]), failed_result(content)];
+        let messages = messages_sent(history);
+        let result = &messages[2]["content"][0];
+        assert_eq!(result["is_error"], true);
+        let text = "The tool failed without a message.";
+        assert_eq!(result["content"], json!([{"type": "text", "text": text}]), "{result}");
+    }
+}
+
+/// The API answers one with a 400: "all content must be type `text` if `is_error` is true".
+#[test]
+fn a_failed_tool_result_with_an_image_is_unsupported() {
+    let image = Block::Image(Image { media_type: "image/png".into(), data: "AAAA".into() });
+    let content = vec![Block::text("boom"), image];
+    assert_unsupported(request(vec![failed_result(content.clone())]), "LowerBlocks");
+    assert_eq!(messages_sent(vec![tool_result("a", content)]).len(), 1);
+}
+
+/// The API answers an empty user message with a 400: "user messages must have non-empty content".
+#[test]
+fn an_empty_user_message_is_not_sent_without_content() {
+    let user = |text: &str| Arc::new(Message::user(text));
+    let messages = messages_sent(vec![user(""), user("hello")]);
+    assert!(messages.iter().all(|m| !m["content"].as_array().unwrap().is_empty()), "{messages:?}");
+    assert_eq!(messages.len(), 1);
+}
+
+#[test]
+fn a_request_that_ends_without_its_blank_user_message_is_unsupported() {
+    let user = |text: &str| Arc::new(Message::user(text));
+    let answer = || assistant(vec![Block::text("answer")]);
+    let blank_reply = || assistant(vec![Block::text("\n")]);
+    for messages in [
+        vec![user("")],
+        vec![user(" "), blank_reply()],
+        vec![user("q"), answer(), user("\n")],
+        vec![user("q"), answer(), user("\n"), blank_reply()],
+    ] {
+        assert_unsupported(request(messages), "user message");
+    }
+    for (messages, kept) in [
+        (vec![user("q"), user("")], 1),
+        (vec![user(""), user("q"), answer()], 2),
+        (vec![user("q"), answer(), blank_reply()], 2),
+    ] {
+        assert_eq!(messages_sent(messages).len(), kept);
+    }
 }
 
 #[test]
