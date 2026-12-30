@@ -936,8 +936,8 @@ pub async fn await_delivery(
     waited
 }
 
-/// Notes that `agent` received `delivery`.
-pub fn took(world: &World, agent: AgentId, delivery: &Delivery) {
+/// Notes that `agent` received `delivery`, which was still queued at `since`.
+pub fn took(world: &World, agent: AgentId, delivery: &Delivery, since: Option<usize>) {
     world.saw(What::Took {
         agent,
         token: delivery.text(),
@@ -945,6 +945,7 @@ pub fn took(world: &World, agent: AgentId, delivery: &Delivery) {
         request: delivery.is_request(),
         withdrawn: delivery.is_withdrawn(),
         id: delivery.id(),
+        since,
     });
 }
 
@@ -1002,7 +1003,7 @@ pub async fn answer_requests(world: Arc<World>, runtime: usize, endpoint: Arc<En
             }
         };
         let token = delivery.text();
-        took(&world, endpoint.id(), &delivery);
+        took(&world, endpoint.id(), &delivery, None);
         let mut delivery = Taken::new(world.clone(), delivery);
         if !delivery.get().is_request() {
             continue;

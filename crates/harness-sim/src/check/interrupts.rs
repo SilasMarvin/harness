@@ -208,31 +208,19 @@ impl Checker<'_> {
     fn serves_then(&self, life: &Life, ops: &[Op<'_>], of: DeliveryId, at: usize) -> Serves {
         let end = life.ended.unwrap_or(life.to).max(life.from);
         let taken = self.between(life.from, end).find_map(|(i, what)| match what {
-            What::Took { agent, id, .. } => (*agent == life.agent && *id == of).then_some(i),
+            What::Took { agent, id, since, .. } if *agent == life.agent && *id == of => {
+                Some((i, *since))
+            }
             _ => None,
         });
-        let Some(taken) = taken.filter(|_| self.is_moves(life.agent)) else {
-            return Serves::Unsure;
-        };
+        let Some((taken, Some(since))) = taken else { return Serves::Unsure };
         if taken > at {
-            // It may have been taken just before the interrupt, which is seen a little later.
-            let taking = |what: &What| {
-                matches!(what, What::SessionEnded { agent, call: "recv", .. }
-                    | What::Session { agent, call: TRY, .. } if *agent == life.agent)
-            };
-            let took = self.between(life.from, taken).filter(|(_, what)| taking(what)).last();
-            let sure = took.is_some_and(|(took, _)| {
-                self.stopped_at(at).is_some_and(|returned| returned < took)
-            });
-            return match took {
-                Some((ended, What::SessionEnded { since, .. })) if sure => {
-                    Serves::From(*since, ended)
-                }
-                Some((begun, _)) if sure => Serves::From(begun, taken),
-                _ => Serves::Unsure,
+            return match self.stopped_at(at).is_some_and(|returned| returned < since) {
+                true => Serves::From(since, taken),
+                false => Serves::Unsure,
             };
         }
-        let since = || ops.iter().filter(|op| op.ended.is_none_or(|ended| ended > taken));
+        let later = || ops.iter().filter(|op| op.ended.is_none_or(|ended| ended > taken));
         // Beside an operation a wait ends no work.
         let beside = |wait: &Op<'_>| {
             let runs = |op: &Op<'_>| {
@@ -247,11 +235,11 @@ impl Checker<'_> {
         // One may have been reported to nobody.
         let interrupted = self.journaled_interrupts(life);
         let interrupted = interrupted.into_iter().any(|journaled| (taken..at).contains(&journaled));
-        if !interrupted && !since().any(|op| ends(op) && op.begun < at) {
+        if !interrupted && !later().any(|op| ends(op) && op.begun < at) {
             return Serves::Now;
         }
         // Beside an operation a wait ends no work.
-        let over = since().any(|op| {
+        let over = later().any(|op| {
             let alone = |at| !ops.iter().any(|op| !op.is_wait() && op.overlaps(at, at + 1));
             let waited = op.is_wait() && op.begun > taken && alone(op.begun);
             (waited || op.is_interrupted()) && op.ended.is_some_and(|ended| ended < at)

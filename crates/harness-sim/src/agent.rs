@@ -158,7 +158,7 @@ fn policy(world: &Arc<World>, runtime: usize, plan: &AgentPlan, label: &str) -> 
         move |delivery: &Delivery| {
             quiet(|| {
                 if let Some(agent) = world.id(&label) {
-                    took(&world, agent, delivery);
+                    took(&world, agent, delivery, None);
                 }
                 delivery.content().clone()
             })

@@ -1007,18 +1007,6 @@ impl Checker<'_> {
             && self.entry(life.agent).is_some_and(waits)
     }
 
-    /// Where the operation that ended at `ended` began, if it is one of `calls`.
-    fn begun(&self, ended: usize, calls: &[&str]) -> Option<usize> {
-        let What::SessionEnded { agent, call, op, .. } = &self.w.seen[ended].what else {
-            return None;
-        };
-        if !calls.contains(call) {
-            return None;
-        }
-        let begins = |(_, what): &(usize, &What)| matches!(what, What::Session { agent: a, op: o, .. } if (a, o) == (agent, op));
-        self.between(0, ended).find(begins).map(|(at, _)| at)
-    }
-
     /// The earliest moment that what a session shows once it was seen at `shown` to return, or its
     /// policy to start, may be of.
     fn shows_from(&self, shown: usize) -> usize {

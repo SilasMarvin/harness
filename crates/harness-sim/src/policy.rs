@@ -155,6 +155,17 @@ impl Moves {
         call: &'static str,
         run: impl Future<Output = Result<T>>,
     ) -> Result<T> {
+        self.call_since(agent, call, run).await.0
+    }
+
+    /// What the session call `run` returned, and how much had been seen when the poll that returned
+    /// it began.
+    async fn call_since<T>(
+        &self,
+        agent: AgentId,
+        call: &'static str,
+        run: impl Future<Output = Result<T>>,
+    ) -> (Result<T>, usize) {
         let op = self.world.number();
         self.world.saw(What::Session { agent, call, op });
         let gone = Gone::new(&self.world);
@@ -168,7 +179,7 @@ impl Moves {
         calling.ended = true;
         let error = result.as_ref().err().cloned();
         self.world.saw(What::SessionEnded { agent, call, op, error, since });
-        result
+        (result, since)
     }
 
     /// A step, once the calls that an earlier one left open are dispatched.
@@ -205,12 +216,12 @@ impl Moves {
     /// The next delivery, if one comes in time.
     async fn delivery(&self, session: &mut Session, patience: Micros) -> Result<Option<Taken>> {
         let agent = session.cx().agent_id();
-        let received = self.call(agent, "recv", session.recv());
-        let delivery = race(received, self.world.sim().wait(patience)).await.transpose()?;
-        Ok(delivery.map(|delivery| {
-            took(&self.world, agent, &delivery);
-            Taken::new(self.world.clone(), delivery)
-        }))
+        let received = self.call_since(agent, "recv", session.recv());
+        let received = race(received, self.world.sim().wait(patience)).await;
+        let Some((delivery, since)) = received else { return Ok(None) };
+        let delivery = delivery?;
+        took(&self.world, agent, &delivery, Some(since));
+        Ok(Some(Taken::new(self.world.clone(), delivery)))
     }
 
     async fn receive(&self, session: &mut Session, patience: Micros) -> Result<()> {
@@ -389,7 +400,7 @@ impl Moves {
                     world.saw(What::Tried { agent, took: matches!(tried, Ok(Some(_))) });
                     world.saw(What::SessionEnded { agent, call: TRY, op, error, since });
                     let Some(delivery) = tried? else { break };
-                    took(world, agent, &delivery);
+                    took(world, agent, &delivery, Some(since));
                     let delivery = Taken::new(world.clone(), delivery);
                     self.push(session, user(delivery.get().text())).await?;
                 }

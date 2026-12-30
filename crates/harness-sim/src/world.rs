@@ -424,6 +424,8 @@ pub enum What {
         request: bool,
         withdrawn: bool,
         id: DeliveryId,
+        /// How much had been seen when it was surely still queued, if that is known.
+        since: Option<usize>,
     },
     /// Whoever received this request drops it, and nobody answered it.
     LetGo {

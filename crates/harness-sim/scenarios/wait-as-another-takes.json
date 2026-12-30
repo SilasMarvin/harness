@@ -1,0 +1,47 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Do": {
+              "Wait": 50
+            }
+          },
+          {
+            "Do": {
+              "Background": [
+                {
+                  "AwaitDelivery": 0
+                }
+              ]
+            }
+          },
+          {
+            "TryReceive": 1
+          }
+        ]
+      }
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Send": {
+          "Agent": 0
+        }
+      },
+      {
+        "CloseInbox": {
+          "Agent": 0
+        }
+      }
+    ]
+  ]
+}

@@ -22,6 +22,7 @@ use crate::plan::Micros;
 use crate::policy::TRY;
 use crate::sched::End;
 use crate::world::Outcome;
+use crate::world::Seen;
 use crate::world::Stopping;
 use crate::world::What;
 
@@ -37,10 +38,10 @@ struct Message<'a> {
     /// Whether the recipient's inbox took it, if the sender could tell.
     queued: Option<bool>,
     request: Option<Request<'a>>,
-    /// Where it was known to be taken: a service journals that before it appends the message.
-    taken: Option<usize>,
     /// Where whoever took it was seen to have it.
-    appended: Option<usize>,
+    taken: Option<usize>,
+    /// Where it may have been taken at the earliest.
+    since: Option<usize>,
     /// What the send returned.
     id: Option<DeliveryId>,
 }
@@ -61,7 +62,7 @@ impl Message<'_> {
             Some(_) => self.is_open(at) && self.queued != Some(false),
             None => self.queued == Some(true) && self.ended.is_some_and(|ended| ended < at),
         };
-        sent && self.taken.is_none_or(|taken| taken >= at)
+        sent && self.since.is_none_or(|since| since >= at)
     }
 
     /// Whether it is a request that had been made and was not over just before what was seen at
@@ -141,7 +142,7 @@ impl Checker<'_> {
                         queued: None,
                         request,
                         taken: None,
-                        appended: None,
+                        since: None,
                         id: None,
                     };
                     messages.insert(token, message);
@@ -166,10 +167,17 @@ impl Checker<'_> {
                         request.result = Some(result);
                     }
                 }
-                What::Took { token, id, .. } => {
-                    if let Some(message) = messages.get_mut(token.as_str()) {
-                        message.taken.get_or_insert(served.get(id).map_or(i, |at| i.min(*at)));
-                        message.appended.get_or_insert(i);
+                What::Took { token, id, since, .. } => {
+                    if let Some(message) = messages.get_mut(token.as_str())
+                        && message.taken.is_none()
+                    {
+                        // A service journals that it has it before it appends its message.
+                        let by = served.get(id).map_or(i, |served| i.min(*served));
+                        let earlier = |seen: &Seen| seen.at != self.at(by);
+                        let moment =
+                            || self.w.seen[..by].iter().rposition(earlier).map_or(0, |at| at + 1);
+                        message.taken = Some(i);
+                        message.since = Some(since.unwrap_or_else(moment));
                     }
                 }
                 _ => {}
@@ -183,7 +191,7 @@ impl Checker<'_> {
     fn takes(&self, messages: &Messages<'_>, found: &mut Vec<(String, String)>) {
         let mut taken = BTreeSet::new();
         for (i, seen) in self.w.seen.iter().enumerate() {
-            let What::Took { agent, token, from, request, withdrawn, id } = &seen.what else {
+            let What::Took { agent, token, from, request, withdrawn, id, .. } = &seen.what else {
                 continue;
             };
             let name = self.name(*agent);
@@ -224,7 +232,7 @@ impl Checker<'_> {
     /// What one sender sends one recipient is received in the order it was sent.
     fn order(&self, messages: &Messages<'_>, found: &mut Vec<(String, String)>) {
         let mut taken: Vec<_> = messages.iter().filter(|(_, m)| m.taken.is_some()).collect();
-        taken.sort_by_key(|(_, message)| message.appended);
+        taken.sort_by_key(|(_, message)| message.taken);
         for (n, (first, a)) in taken.iter().enumerate() {
             let before = |b: &Message<'_>| {
                 (b.from, b.to, b.runtime) == (a.from, a.to, a.runtime)
@@ -440,29 +448,9 @@ impl Checker<'_> {
                     {
                         continue;
                     }
-                    // What a `recv` took is seen to be taken a little later.
-                    let taking = |message: &Message<'_>| {
-                        message.taken.is_some_and(|taken| {
-                            if !self.is_moves(*agent) {
-                                return self.at(taken) == self.at(i);
-                            }
-                            let ends = |what: &What| {
-                                matches!(what, What::SessionEnded { agent: a, call: "recv", .. }
-                                    if a == agent)
-                            };
-                            let returned =
-                                self.between(life.from, taken).filter(|(_, what)| ends(what));
-                            returned.last().is_some_and(|(returned, _)| {
-                                self.at(returned) == self.at(taken)
-                                    && self.at(returned) <= self.at(i)
-                                    && self.begun(returned, &["recv"]).is_some_and(|from| from < i)
-                            })
-                        })
-                    };
                     left(&|message| {
                         (message.to, message.runtime) == (*agent, life.runtime)
                             && message.begun > self.has_inbox_from(life)
-                            && !taking(message)
                     })
                 }
                 _ => continue,
