@@ -22,6 +22,7 @@ use harness_core::Agent;
 use harness_core::Block;
 use harness_core::Error;
 use harness_core::Event;
+use harness_core::Events;
 use harness_core::Harness;
 use harness_core::Message;
 use harness_core::Outcome;
@@ -31,6 +32,7 @@ use harness_core::StopReason;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
 use harness_core::Usage;
+use harness_core::event::CustomEvent;
 use harness_core::event::MessageAppended;
 use harness_core::middleware::Middleware;
 use harness_core::middleware::ModelCall;
@@ -97,22 +99,39 @@ async fn a_reply_that_breaks_a_rule_fails_its_call_before_anything_is_journaled(
     }
 }
 
+/// Fails every model call.
+struct Fails;
+
+#[async_trait]
+impl Middleware<ModelCall> for Fails {
+    async fn handle(&self, _: ModelCallReq, _: Next<ModelCall>) -> Result<Outcome> {
+        Err(Error::Failed("no model".into()))
+    }
+}
+
+/// The errors of the failed model calls among the events queued in `events`.
+fn failed_calls(events: &Mutex<Events>) -> Vec<String> {
+    let mut events = events.lock().unwrap();
+    let seen = std::iter::from_fn(|| events.try_recv().unwrap());
+    seen.filter_map(|event| match &*event {
+        Event::ModelCallFailed(failed) => Some(failed.error.clone()),
+        _ => None,
+    })
+    .collect()
+}
+
 /// A subscriber that shows calls in progress learns that one is over when it is, not at the
 /// agent's next write.
 #[tokio::test]
 async fn a_call_whose_reply_is_refused_has_failed_for_subscribers_once_it_returns() {
     let (harness, _) = harness();
-    let events = harness.subscribe(common::cap(64));
-    let events = Arc::new(Mutex::new(events));
+    let events = Arc::new(Mutex::new(harness.subscribe(common::cap(64))));
     let calls = policy(move |session| {
         let events = events.clone();
         async move {
             let request = session.build_request().await?;
-            assert!(matches!(session.call(request).await, Err(Error::Failed(_))));
-            let mut events = events.lock().unwrap();
-            let seen = std::iter::from_fn(|| events.try_recv().unwrap());
-            let tags: Vec<String> = seen.map(|event| event.tag().to_string()).collect();
-            assert_eq!(tags.last().unwrap(), "model_call_failed", "{tags:?}");
+            let error = session.call(request).await.err().unwrap();
+            assert_eq!(failed_calls(&events), [error.to_string()]);
             Ok(Arc::new(Message::assistant("done")))
         }
         .boxed()
@@ -121,6 +140,55 @@ async fn a_call_whose_reply_is_refused_has_failed_for_subscribers_once_it_return
     let agent = Agent::new(provider([]), calls).layer_model(Arc::new(Answers(reply)));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
+}
+
+/// The sample fails while the write of a record is in progress.
+#[tokio::test]
+async fn a_sample_that_fails_during_a_write_is_reported_with_its_error() {
+    let twice = Message::new(Role::Assistant, vec![tool_use("a"), tool_use("a")]);
+    let layers: [(Arc<dyn Middleware<ModelCall>>, bool); 2] =
+        [(Arc::new(Fails), true), (Arc::new(Answers(twice)), false)];
+    for (layer, at_once) in layers {
+        let gate = Gate::new();
+        let hold = gate.clone();
+        let journal = FaultyJournal::new(&Arc::new(MemoryJournal::new()), move |_, events| {
+            let marks = events.iter().any(|event| matches!(&**event, Event::Custom(_)));
+            marks.then(|| Fault::Hold(hold.clone()))
+        });
+        let harness = Harness::builder(journal).build();
+        let events = Arc::new(Mutex::new(harness.subscribe(common::cap(64))));
+        let samples = policy(move |session| {
+            let (events, gate) = (events.clone(), gate.clone());
+            async move {
+                let request = session.build_request().await?;
+                let cx = session.cx().clone();
+                let mut recorded = async move { cx.record(&Mark).await }.boxed();
+                assert!(futures::poll!(&mut recorded).is_pending());
+                gate.reached().await;
+                let error = session.sample(request).await.err().unwrap();
+                let mut failed = failed_calls(&events);
+                gate.open();
+                recorded.await?;
+                if at_once {
+                    assert_eq!(failed.len(), 1);
+                }
+                failed.extend(failed_calls(&events));
+                assert_eq!(failed, [error.to_string()]);
+                Ok(Arc::new(Message::assistant("done")))
+            }
+            .boxed()
+        });
+        let agent = Agent::new(provider([]), samples).layer_model(layer);
+        let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        handle.join().await.unwrap();
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Mark;
+
+impl CustomEvent for Mark {
+    const KIND: &'static str = "history_rules.mark";
 }
 
 /// A call can have the id of one answered in an earlier turn, as with a provider that numbers the
