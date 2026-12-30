@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use harness_core::AgentId;
+use harness_core::Error;
 use harness_core::Event;
 use harness_core::event::DropReason;
 use harness_core::event::ToolCallOrigin;
@@ -82,7 +83,7 @@ impl Checker<'_> {
 
     /// Nothing of an agent is published after its finish, until it is resumed.
     fn after_finish(&self, found: &mut Found) {
-        let mut finished = BTreeMap::new();
+        let mut finished: BTreeMap<_, usize> = BTreeMap::new();
         for (i, seen) in self.w.seen.iter().enumerate() {
             let (What::Received { runtime, event } | What::Telemetry { runtime, event }) =
                 &seen.what
@@ -94,18 +95,32 @@ impl Checker<'_> {
             match &**event {
                 Event::AgentFinished(_) => _ = finished.insert(of, i),
                 Event::AgentSpawned(_) => _ = finished.remove(&of),
-                // Whoever has its `Cx` may emit for longer.
-                Event::Custom(_) => {}
-                // It was still queued when the agent stopped.
-                Event::DeliveryDropped(dropped) if dropped.reason == DropReason::Finished => {}
                 event => {
                     if let Some(finish) = finished.get(&of) {
+                        // What was sent to a resume or an abandon of it is dropped as that ends:
+                        // before the finish that an abandon journals, or else of no run.
+                        let asked = |what: &What| {
+                            matches!(what, What::Resuming { agent: a, .. }
+                                | What::Abandoning { agent: a, .. } if *a == agent)
+                        };
+                        let dropped = matches!(event, Event::DeliveryDropped(_));
+                        let ends = self.between(0, i).filter(|(_, what)| dropped && asked(what));
+                        let ends = ends.map(|(at, what)| {
+                            let returned = matches!(self.returned(at), Some((_, "returned")));
+                            (matches!(what, What::Abandoning { .. }), returned)
+                        });
+                        let ends: Vec<_> = ends.collect();
+                        if ends.contains(&(true, true)) {
+                            continue;
+                        }
+                        let failed = ends.iter().any(|(_, returned)| !returned);
+                        let tag = if failed { "unspawned" } else { "after-finish" };
                         let detail = format!(
                             "{}: `{}` was yielded at #{i}, and its finish at #{finish}",
                             self.name(agent),
                             event.tag()
                         );
-                        found.push(("emitted", "after-finish".into(), detail));
+                        found.push(("emitted", tag.into(), detail));
                     }
                 }
             }
@@ -133,7 +148,14 @@ impl Checker<'_> {
                 || life.phase != phase
                 || self.is_sound(life) && life.finish.is_some()
         };
-        if !written && self.done(phase) && !returned() && !failed() && self.lives.iter().all(sound)
+        // One a test agent was asked for once the harness was shut down.
+        let late = self.is_test_agent(agent) && self.is_going_down(0, phase, i);
+        if !written
+            && !late
+            && self.done(phase)
+            && !returned()
+            && !failed()
+            && self.lives.iter().all(sound)
         {
             let detail = format!(
                 "{}: mark {number}, asked to be recorded at #{i}, is not in the journal",
@@ -198,7 +220,29 @@ impl Checker<'_> {
                         found.push(("record", String::new(), detail));
                     }
                 }
-                What::Emitted { agent, number } => {
+                What::Emitted { agent, number, error: Some(error) } => {
+                    // One whose journal failed may have ended with no finish.
+                    let over = |life: &Life| {
+                        (life.agent, life.phase) == (*agent, seen.phase)
+                            && life.finish.or(life.failure).is_some_and(|over| over < i)
+                    };
+                    // A shutdown ends a test agent.
+                    let test =
+                        || self.is_test_agent(*agent) && self.is_going_down(0, seen.phase, i);
+                    let over = matches!(error, Error::Closed)
+                        && (self.lives.iter().any(over) || test() || self.shared.contains(agent));
+                    if !over || telemetry.contains(number) || journaled.contains_key(number) {
+                        let detail = format!(
+                            "{}: emitting mark {number} at #{i} failed with `{error}`; it was \
+                             received: {}, journaled: {}",
+                            self.name(*agent),
+                            telemetry.contains(number),
+                            journaled.contains_key(number)
+                        );
+                        found.push(("emit", "refused".into(), detail));
+                    }
+                }
+                What::Emitted { agent, number, error: None } => {
                     // Which of its runtimes the agent ran in is not known.
                     let test = self.is_test_agent(*agent);
                     let shut_down = test && self.is_going_down(0, seen.phase, i);

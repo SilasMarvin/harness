@@ -361,12 +361,21 @@ impl Checker<'_> {
                     What::Spawning { label, .. } => Some(label),
                     _ => None,
                 };
-                let ends = self.appends.range(from..).any(|(_, append)| {
+                let ends = self.appends.values().any(|append| {
                     label.is_some_and(|label| *label == self.name(append.agent))
+                        && append.done.is_none_or(|(done, _)| done > from)
                 });
+                // What stops it is told before the start is cleared away.
+                let over = |at: usize| match &self.w.seen[at].what {
+                    What::Spawned {
+                        result: Outcome::Err(Error::Cancelled | Error::ShutDown),
+                        ..
+                    } => self.at(at) < self.at(from),
+                    _ => at < from,
+                };
                 let failed = life.is_none()
                     && !ends
-                    && matches!(self.returned(**asked), Some((at, "failed")) if at < from);
+                    && matches!(self.returned(**asked), Some((at, "failed")) if over(at));
                 let noticed = life.and_then(|life| self.noticed(life));
                 !failed && noticed.is_none_or(|noticed| noticed > from)
             };
@@ -871,7 +880,10 @@ impl Checker<'_> {
                 found.push(("shutdown", "early", detail));
             }
             // It waits for the writes that were asked for, and none follow it.
-            let mut appends = self.appends.iter();
+            // A test agent may be asked for one once the harness is shut down.
+            let asked =
+                |(at, append): &(&usize, &Append)| !self.is_test_agent(append.agent) || **at < i;
+            let mut appends = self.appends.iter().filter(asked);
             let later = appends.find(|(at, append)| {
                 (append.phase, append.runtime) == (phase, *runtime)
                     && (**at > returned || append.done.is_none_or(|(done, _)| done > returned))
@@ -881,9 +893,7 @@ impl Checker<'_> {
                     "append #{at} of {} ends after the shutdown that returned at #{returned}",
                     self.name(append.agent)
                 );
-                // A client's test agent, which no life is of.
-                let test = self.lives.iter().all(|life| life.agent != append.agent);
-                found.push(("shutdown", if test { "test-append" } else { "append" }, detail));
+                found.push(("shutdown", "append", detail));
             }
         }
     }

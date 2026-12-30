@@ -195,10 +195,16 @@ pub enum What {
         number: u64,
         ok: bool,
     },
+    /// `call`, which is not of a session, failed.
+    Refused {
+        call: &'static str,
+        error: Error,
+    },
     /// `Cx::emit` of the mark `number` returned.
     Emitted {
         agent: AgentId,
         number: u64,
+        error: Option<Error>,
     },
     /// A wait for a delivery through a `Cx`, by the agent's policy with its own, or else by a call.
     Awaiting {
@@ -837,8 +843,7 @@ impl World {
 
     pub fn cancel(self: &Arc<Self>, runtime: usize, agent: AgentId) {
         let endpoint = self.endpoint(runtime);
-        let (stop, ok) =
-            self.stop(runtime, Stopping::Cancel(agent), || endpoint.cancel(agent).is_ok());
+        let (stop, ok) = self.stop(runtime, Stopping::Cancel(agent), || endpoint.cancel(agent));
         if !ok {
             return;
         }
@@ -882,8 +887,8 @@ impl World {
         let stop = Stopping::Interrupt(agent, message, delivery);
         let before = self.waits(runtime, agent);
         let interrupt = || match delivery {
-            None => endpoint.interrupt(agent, note).is_ok(),
-            Some(delivery) => endpoint.interrupt_delivery(agent, delivery, note).is_ok(),
+            None => endpoint.interrupt(agent, note),
+            Some(delivery) => endpoint.interrupt_delivery(agent, delivery, note),
         };
         let (stop, _) = self.stop(runtime, stop, interrupt);
         let after = self.waits(runtime, agent);
@@ -894,11 +899,24 @@ impl World {
 
     /// Runs `f`, which does `stop`, noting when it starts and ends, and returns where it was seen
     /// and what `f` did.
-    pub fn stop(&self, runtime: usize, stop: Stopping, f: impl FnOnce() -> bool) -> (usize, bool) {
+    pub fn stop(
+        &self,
+        runtime: usize,
+        stop: Stopping,
+        f: impl FnOnce() -> Result<(), Error>,
+    ) -> (usize, bool) {
         let stop = self.saw(What::Stopping { runtime, stop });
-        let ok = self.sim().hot(f);
-        self.saw(What::Stopped { stop, ok });
-        (stop, ok)
+        let stopped = self.sim().hot(f);
+        self.saw(What::Stopped { stop, ok: stopped.is_ok() });
+        self.refused("stop", &stopped);
+        (stop, stopped.is_ok())
+    }
+
+    /// Notes the error of `result`, that of `call`.
+    pub fn refused<T>(&self, call: &'static str, result: &Result<T, Error>) {
+        if let Err(error) = result {
+            self.saw(What::Refused { call, error: error.clone() });
+        }
     }
 
     pub async fn shutdown(self: &Arc<Self>, runtime: usize) {
@@ -1194,7 +1212,11 @@ impl What {
             What::Invoked { agent, result, .. } => {
                 format!("invoke  by {}: {result:?}", name(agent))
             }
-            What::Emitted { agent, .. } => format!("emit    by {}", name(agent)),
+            What::Refused { call, error } => format!("refused {call}: {error}"),
+            What::Emitted { agent, error, .. } => match error {
+                Some(error) => format!("emit    by {} failed: {error}", name(agent)),
+                None => format!("emit    by {}", name(agent)),
+            },
             What::Interrupted { stop, waiting, .. } => {
                 format!("interrupt #{stop} found the agent waiting: {waiting:?}")
             }

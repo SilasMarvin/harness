@@ -45,29 +45,15 @@ pub const KNOWN: &[Known] = known! {
      up, does not fail when the harness shuts down, but once that end is journaled."
     ["start/claim-outlasts-stop"]
 
-    "dropped-call-keeps-no-text"
-    "An interrupted call that is dropped while the report waits behind another write is journaled \
-     without the text it had streamed."
-    ["interrupt/empty-reply" "interrupt/streamed"]
+    "failed-start-drops-in-silence"
+    "What was sent to an agent whose spawn could not be journaled is dropped with no \
+     `DeliveryDropped`, when its finish is."
+    ["message/lost-by-failed-start"]
 
-    "step-beside-a-wait"
-    "A step does not end with an interrupt that comes between its model call and its dispatch while \
-     the policy also waits for input, or with one of the delivery it serves."
-    ["interrupt/goes-on" "interrupt/later-note"]
-
-    "usage-after-append-reply"
-    "`usage` of an agent's records leaves out a sample that follows an appended reply."
-    ["usage/of-records"]
-
-    "failed-after-finish"
-    "The failure of a dropped sample is published after its agent has finished, when the write \
-     before the sample's fails."
-    ["emitted/after-finish"]
-
-    "test-agent-record-lost"
-    "A record that a test agent asked for is not written, or not waited for by a shutdown, when the \
-     last of its `Cx`s is dropped."
-    ["record/lost" "shutdown/test-append"]
+    "failed-resume-after-finish"
+    "A resume or abandon that fails publishes `DeliveryDropped` for what was sent to it, after the \
+     `AgentFinished` of the run before and with no `AgentSpawned` between them."
+    ["emitted/unspawned"]
 };
 
 impl Known {

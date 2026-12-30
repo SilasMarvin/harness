@@ -592,6 +592,23 @@ impl Checker<'_> {
         life.started.is_some_and(|started| started < at) && done.is_none_or(|(done, _)| done > at)
     }
 
+    /// How many samples of `agent` run together at `at`.
+    fn samples_at(&self, agent: AgentId, at: usize) -> usize {
+        let mut open = BTreeSet::new();
+        for (_, what) in self.between(0, at) {
+            match what {
+                What::Session { agent: a, call: "sample", op } if *a == agent => {
+                    open.insert(op);
+                }
+                What::SessionEnded { op, .. } | What::SessionDropped { op, .. } => {
+                    open.remove(op);
+                }
+                _ => {}
+            }
+        }
+        open.len()
+    }
+
     /// The history a context update or a model call leads to is journaled once the sub-agents its
     /// middleware spawned have finished.
     fn layers_wait(&self, found: &mut Found) {
@@ -615,6 +632,7 @@ impl Checker<'_> {
             });
             if let Some((next, what)) = next
                 && !matches!(what, What::SessionDropped { .. })
+                && self.samples_at(parent, next) < 2
                 && self.is_unfinished(life, next)
                 && !self.drops_before(parent, ended)
             {

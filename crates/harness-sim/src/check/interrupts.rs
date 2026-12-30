@@ -74,6 +74,9 @@ enum Serves {
 
 type Found = Vec<(&'static str, String)>;
 
+/// The operations an interrupt ends.
+const ENDED: [&str; 6] = ["build_request", "call", "step", "sample", "append_reply", "dispatch"];
+
 /// Where an operation first ended that may have had the report of the interrupt journaled at
 /// `journaled`.
 fn reported(ops: &[Op<'_>], journaled: usize) -> Option<usize> {
@@ -210,7 +213,10 @@ impl Checker<'_> {
             let sure = took.is_some_and(|(took, _)| {
                 self.stopped_at(at).is_some_and(|returned| returned < took)
             });
-            return if sure { Serves::From(taken) } else { Serves::Unsure };
+            return match took {
+                Some((took, _)) if sure => Serves::From(took),
+                _ => Serves::Unsure,
+            };
         }
         let since = || ops.iter().filter(|op| op.ended.is_none_or(|ended| ended > taken));
         // Beside an operation a wait ends no work.
@@ -224,7 +230,10 @@ impl Checker<'_> {
             ops.iter().any(runs)
         };
         let ends = |op: &Op<'_>| op.is_wait() && !beside(op) || op.is_interrupted();
-        if !since().any(|op| ends(op) && op.begun < at) {
+        // One may have been reported to nobody.
+        let interrupted = self.journaled_interrupts(life);
+        let interrupted = interrupted.into_iter().any(|journaled| (taken..at).contains(&journaled));
+        if !interrupted && !since().any(|op| ends(op) && op.begun < at) {
             return Serves::Now;
         }
         // Beside an operation a wait ends no work.
@@ -511,8 +520,6 @@ impl Checker<'_> {
 
     /// Whether `op`, one an interrupt ends, was surely in progress at `at`.
     fn runs_at(&self, life: &Life, op: &Op<'_>, at: usize) -> bool {
-        const ENDED: [&str; 6] =
-            ["build_request", "call", "step", "sample", "append_reply", "dispatch"];
         ENDED.contains(&op.call)
             && op.begun < at
             && op.ended.is_none_or(|ended| ended > at)
@@ -538,9 +545,23 @@ impl Checker<'_> {
         ops: &[Op<'_>],
         found: &mut Found,
     ) {
+        let mut before = life.from;
         for pair in self.journaled_interrupts(life).windows(2) {
             let (first, second) = (pair[0], pair[1]);
-            let reported = reported(ops, first).filter(|reported| *reported < second);
+            // What it reports came since the one before.
+            let came = interrupts.iter().map(|it| it.begun).filter(|begun| *begun > before);
+            let came = came.min().unwrap_or(before);
+            before = first;
+            // Everyone to be told may have been dropped by then. One begun since may not be told.
+            let tells = |op: &&Op<'_>| op.is_wait() || ENDED.contains(&op.call);
+            let dropped = ops.iter().filter(tells).filter(|op| op.dropped);
+            let dropped = dropped.filter_map(|op| op.ended);
+            let dropped = dropped.filter(|ended| came < *ended && *ended < first).max();
+            let told = ops.iter().filter(tells).any(|op| {
+                op.overlaps(first, first + 1) && dropped.is_none_or(|dropped| op.begun < dropped)
+            });
+            let reported = if told { reported(ops, first) } else { dropped.or(Some(first)) };
+            let reported = reported.filter(|reported| *reported < second);
             let Some(reported) = reported else { continue };
             // That it was told of is seen a little later.
             let told = self.appends[&first].done.map_or(reported, |(done, _)| done);

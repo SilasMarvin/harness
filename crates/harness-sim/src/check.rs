@@ -43,6 +43,7 @@ use crate::world::event;
 use crate::world::message;
 
 mod calls;
+mod errors;
 mod interrupts;
 mod messages;
 mod parks;
@@ -302,6 +303,7 @@ pub fn all(
     checker.model_calls();
     checker.causes();
     checker.errors();
+    checker.refusals();
     checker.interrupts();
     checker.reported_interrupts();
     checker.requests();
@@ -960,8 +962,9 @@ impl Checker<'_> {
 
     /// Whether the last thing that `life` journaled before `at` is an interrupt that a wait through
     /// the policy's `Cx` can have reported, which only an operation of the session then shows. A
-    /// wait reports one if the inbox is closed. The moves of the simulator's own policy are seen,
-    /// so it needs no such guess.
+    /// wait reports one if the inbox is closed. The waits of the simulator's own policy are seen:
+    /// one that reports it, or is dropped, may do so before an operation beside it is seen to
+    /// return.
     fn waited_through_cx(&self, life: &Life, at: usize) -> bool {
         let last = self.appends.range(life.from..at).rfind(|(_, a)| a.agent == life.agent);
         let Some((&append, last)) = last else { return false };
@@ -971,11 +974,20 @@ impl Checker<'_> {
             matches!(&seen.what,
                 What::Stopping { stop: Stopping::CloseInbox(a), .. } if *a == life.agent)
         });
+        let waited = || {
+            self.between(life.from, at).any(|(i, what)| {
+                matches!(what, What::Awaited {
+                    agent, result: Outcome::Dropped | Outcome::Err(Error::Interrupted), ..
+                } if *agent == life.agent && self.at(i) == self.at(append))
+            })
+        };
         interrupts
             && closed
-            && self
-                .entry(life.agent)
-                .is_some_and(|plan| matches!(plan.policy, PolicyPlan::Collaborative { .. }))
+            && self.entry(life.agent).is_some_and(|plan| match plan.policy {
+                PolicyPlan::Collaborative { .. } => true,
+                PolicyPlan::Moves(_) => waited(),
+                _ => false,
+            })
     }
 
     /// Where the `recv` that ended at `ended` began, if one did.
@@ -1347,6 +1359,9 @@ impl Checker<'_> {
     fn errors(&mut self) {
         let mut found = Vec::new();
         for (i, seen) in self.w.seen.iter().enumerate() {
+            if let Some(lost) = lost(&seen.what) {
+                found.push(("error", "core-lost".into(), format!("#{i} says `{lost}`")));
+            }
             let (mut waits, mut of_run, mut near) = (false, None, i);
             let (agent, error) = match &seen.what {
                 What::PolicyEnded { agent, result: Err(error), panicked: false, .. } => {
@@ -1506,11 +1521,6 @@ impl Checker<'_> {
                 if self.ignores_errors(agent)
                     && open.len()
                         == rules::check(&replay(self.records_at(agent, at)).history).1 =>
-            {
-                None
-            }
-            Error::UnansweredToolUses(open)
-                if self.kept_parked(agent, at).iter().eq(open.iter().collect::<BTreeSet<_>>()) =>
             {
                 None
             }
@@ -1979,4 +1989,21 @@ fn differs(live: &Live, records: &[&Stored], latest: &[&Stored], excused: bool) 
         whole.last,
         whole.interrupted
     ))
+}
+
+/// The error in `what` that says core lost what it was to write.
+fn lost(what: &What) -> Option<String> {
+    let error = match what {
+        What::SessionEnded { error: Some(error), .. }
+        | What::PolicyEnded { result: Err(error), .. }
+        | What::Joined { result: Err(error), .. }
+        | What::Awaited { result: Outcome::Err(error), .. }
+        | What::Answered { result: Outcome::Err(error), .. } => error.to_string(),
+        What::Received { event, .. } => match &**event {
+            Event::AgentFinished(finished) => finished.error.clone()?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    error.contains("core lost").then_some(error)
 }

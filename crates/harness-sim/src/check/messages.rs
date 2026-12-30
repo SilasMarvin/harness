@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ops::Range;
+use std::sync::Arc;
 
 use harness_core::AgentId;
 use harness_core::DeliveryId;
@@ -10,6 +11,7 @@ use harness_core::Error;
 use harness_core::Event;
 use harness_core::Lifetime;
 
+use super::Append;
 use super::Checker;
 use super::Life;
 use crate::plan::Fault;
@@ -305,7 +307,23 @@ impl Checker<'_> {
                     "{name} neither received {sure:?} from {sender} nor reported each as dropped: \
                      {dropped} were"
                 );
-                found.push(("lost".into(), detail));
+                // They were sent to a start that failed, whose finish is journaled.
+                let failed = |spawned: &Append, finish: &Append| {
+                    let spawns = |e: &Arc<Event>| matches!(**e, Event::AgentSpawned(_));
+                    let by = finish.done.map_or(0, |(done, _)| self.at(done));
+                    (spawned.agent, spawned.phase) == (to, phase)
+                        && (finish.agent, finish.phase) == (to, phase)
+                        && spawned.failed()
+                        && spawned.events.iter().any(spawns)
+                        && finish.finishes()
+                        && sure.iter().any(|token| self.at(messages[token].begun) <= by)
+                };
+                let mut appends = self.appends.values();
+                let tag = match appends.any(|a| self.appends.values().any(|b| failed(a, b))) {
+                    true => "lost-by-failed-start",
+                    false => "lost",
+                };
+                found.push((tag.into(), detail));
             }
             if dropped > most {
                 let detail = format!(

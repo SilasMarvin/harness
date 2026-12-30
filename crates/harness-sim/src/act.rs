@@ -267,18 +267,20 @@ impl Actor {
                     let (agent, number) = (cx.agent_id(), self.world.number());
                     let mark = Mark { number };
                     if matches!(act, Act::Emit) {
-                        let _ = cx.emit(&mark);
-                        self.world.saw(What::Emitted { agent, number });
+                        let error = cx.emit(&mark).err();
+                        self.world.saw(What::Emitted { agent, number, error });
                         return Ok(());
                     }
                     let mut recording = std::pin::pin!(cx.record(&mark));
-                    let ok = match futures::poll!(&mut recording) {
-                        Poll::Ready(recorded) => recorded.is_ok(),
+                    let recorded = match futures::poll!(&mut recording) {
+                        Poll::Ready(recorded) => recorded,
                         Poll::Pending => {
                             self.world.saw(What::Recording { agent, number });
-                            recording.await.is_ok()
+                            recording.await
                         }
                     };
+                    self.world.refused("record", &recorded);
+                    let ok = recorded.is_ok();
                     self.world.saw(What::Recorded { agent, number, ok });
                 }
                 Act::RecordTooDeep => {
@@ -347,7 +349,7 @@ impl Actor {
                 Act::CloseInbox(to) => {
                     if let Some(id) = self.agent(*to) {
                         let endpoint = self.endpoint();
-                        let close = || endpoint.close_inbox(id).is_ok();
+                        let close = || endpoint.close_inbox(id);
                         self.world.stop(self.runtime, Stopping::CloseInbox(id), close);
                     }
                 }
@@ -608,6 +610,7 @@ impl Actor {
             Some(cx) => cx.send(to, content),
             None => self.world.sim().hot(|| endpoint.send(to, content)),
         };
+        self.world.refused("send", &sent);
         let id = sent.ok();
         if let Some(id) = id {
             self.world.with(|w| w.accepted.entry(to).or_default().push((id, token.clone())));
@@ -923,7 +926,9 @@ impl Taken {
     /// Whether `reply` answers it.
     pub fn answer(&mut self, reply: impl FnOnce(&Delivery) -> Result<()>) -> bool {
         self.answered = true;
-        reply(self.get()).is_ok()
+        let replied = reply(self.get());
+        self.world.refused("reply", &replied);
+        replied.is_ok()
     }
 
     pub fn give(mut self) -> Delivery {
