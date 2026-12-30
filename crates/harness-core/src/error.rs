@@ -64,9 +64,9 @@ pub enum Error {
     ShutDown,
 
     /// The history that [`Session::checkpoint_context`](crate::Session::checkpoint_context) was to
-    /// replace has changed since the session showed it, as an operation dropped earlier can still
-    /// append to it. Nothing was journaled, and
-    /// [`Session::history`](crate::Session::history) shows the change.
+    /// replace has changed since the session showed it: an operation dropped earlier can still
+    /// append to it, and so can an interrupt that a wait through a [`Cx`](crate::Cx) reports.
+    /// Nothing was journaled, and [`Session::history`](crate::Session::history) shows the change.
     #[error("the history has changed since the replacement was made from it; make it again")]
     StaleCheckpoint,
 

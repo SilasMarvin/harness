@@ -27,6 +27,7 @@ use harness_kernel::Item;
 use harness_kernel::Outcome as Done;
 use harness_kernel::Phase;
 use harness_kernel::Receive;
+use harness_kernel::Request;
 use harness_kernel::State;
 use harness_kernel::Ticket;
 use harness_kernel::Written;
@@ -343,6 +344,41 @@ impl Driver {
             let op = inner.ask(asked, bodies, input, after);
             inner.waiting.remove(&op).and_then(|waiter| waiter.reply)
         })
+    }
+
+    /// Replace the history `seen` with `replacement`. Fails with [`Error::StaleCheckpoint`] if the
+    /// agent's is another once what changes it now has ended.
+    pub(crate) async fn checkpoint(
+        self: &Arc<Self>,
+        seen: &Arc<Vec<Arc<Message>>>,
+        replacement: Vec<Arc<Message>>,
+    ) -> Result<()> {
+        let empty = |op, _: &mut Ids| Input::Begin { op, request: Request::Push(Vec::new()) };
+        loop {
+            let (settled, op) = self.with(|inner, after| {
+                // The kernel answers this at once if nothing is changing the history. The
+                // checkpoint that follows it under the lock then changes the history next.
+                let op = inner.ask(Asked::Push, Vec::new(), empty, after);
+                let waiter = inner.waiting.get_mut(&op).expect("it was just asked");
+                let Some(reply) = waiter.reply.take() else { return Ok((false, op)) };
+                inner.waiting.remove(&op);
+                reply?;
+                if !Arc::ptr_eq(seen, &inner.live.history) {
+                    return Err(Error::StaleCheckpoint);
+                }
+                let shapes = replacement.clone();
+                let bodies = vec![Body::Context(replacement.clone())];
+                let checkpoint = |op, ids: &mut Ids| {
+                    let request = Request::Checkpoint(ids.shapes(&shapes));
+                    Input::Begin { op, request }
+                };
+                Ok((true, inner.ask(Asked::Checkpoint, bodies, checkpoint, after)))
+            })?;
+            Waiting::new(self.clone(), op).await?;
+            if settled {
+                return Ok(());
+            }
+        }
     }
 
     /// Run as an agent that [`Cx::for_test`](crate::Cx::for_test) made.

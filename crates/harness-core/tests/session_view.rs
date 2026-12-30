@@ -4,6 +4,8 @@
 mod common;
 
 use std::num::NonZeroUsize;
+use std::ops::RangeInclusive;
+use std::pin::pin;
 use std::sync::Arc;
 
 use common::FaultyJournal;
@@ -16,6 +18,7 @@ use common::policy;
 use common::provider;
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use futures::poll;
 use harness_core::Agent;
 use harness_core::AgentHandle;
 use harness_core::Error;
@@ -49,15 +52,15 @@ impl Held {
 
 type Run = dyn for<'a> Fn(&'a mut Session, Held) -> BoxFuture<'a, Result<()>> + Send + Sync;
 
-/// Run a policy that does what `run` does over `steps`, its agent's append number `held` waiting
-/// for the gate before it stores anything. Returns what the agent journaled.
-async fn holding(held: usize, steps: Vec<Step>, run: Box<Run>) -> Vec<String> {
+/// Run a policy that does what `run` does over `steps`, its agent's appends number `held` each
+/// waiting for the gate before they store anything. Returns what the agent journaled.
+async fn holding(held: RangeInclusive<usize>, steps: Vec<Step>, run: Box<Run>) -> Vec<String> {
     let journal = Arc::new(MemoryJournal::default());
     let gate = Gate::new();
     let hold = gate.clone();
     let (tell, told) = watch::channel(None);
     let faulty = FaultyJournal::new(&journal, move |append, _| {
-        (append == held).then(|| common::Fault::Hold(hold.clone()))
+        held.contains(&append).then(|| common::Fault::Hold(hold.clone()))
     });
     let harness = Harness::builder(faulty).build();
     let run = Arc::new(run);
@@ -93,7 +96,7 @@ async fn request(session: &mut Session) -> ModelRequest {
 #[tokio::test]
 async fn a_checkpoint_made_without_seeing_a_dropped_push_is_refused() {
     let journaled = holding(
-        2,
+        2..=2,
         Vec::new(),
         Box::new(|session, held| {
             async move {
@@ -120,7 +123,7 @@ async fn a_checkpoint_made_without_seeing_a_dropped_push_is_refused() {
 #[tokio::test]
 async fn a_checkpoint_is_judged_once_a_dropped_call_has_settled() {
     let journaled = holding(
-        2,
+        2..=2,
         vec![Step::text("late")],
         Box::new(|session, held| {
             async move {
@@ -148,7 +151,7 @@ async fn a_checkpoint_is_judged_once_a_dropped_call_has_settled() {
 #[tokio::test]
 async fn a_checkpoint_after_a_dropped_push_that_appended_nothing_is_made() {
     let journaled = holding(
-        0,
+        0..=0,
         Vec::new(),
         Box::new(|session, _| {
             async move {
@@ -165,7 +168,7 @@ async fn a_checkpoint_after_a_dropped_push_that_appended_nothing_is_made() {
 #[tokio::test]
 async fn the_results_of_a_reply_stay_while_a_dropped_checkpoint_takes_effect() {
     holding(
-        4,
+        4..=4,
         vec![common::calls("ok", &["a"])],
         Box::new(|session, held| {
             async move {
@@ -197,7 +200,7 @@ async fn the_results_of_a_reply_stay_while_a_dropped_checkpoint_takes_effect() {
 #[tokio::test]
 async fn a_dropped_step_shows_its_reply_once_an_operation_returns() {
     holding(
-        2,
+        2..=2,
         vec![common::calls("ok", &["a"])],
         Box::new(|session, held| {
             async move {
@@ -223,7 +226,7 @@ async fn a_dropped_step_shows_its_reply_once_an_operation_returns() {
 #[tokio::test]
 async fn an_interrupted_sample_shows_the_note() {
     holding(
-        0,
+        0..=0,
         vec![Step::text("never").stall_after(0)],
         Box::new(|session, held| {
             async move {
@@ -244,4 +247,41 @@ async fn an_interrupted_sample_shows_the_note() {
         }),
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_checkpoint_does_not_lose_a_note_that_a_wait_elsewhere_reports() {
+    let journaled = holding(
+        2..=4,
+        Vec::new(),
+        Box::new(|session, held| {
+            async move {
+                let cx = session.cx().clone();
+                held.agent.close_inbox();
+                // The checkpoint waits for the report of an interrupt that leaves the history as
+                // it is, and is not polled between that and the report of one that has a note.
+                held.agent.interrupt(None)?;
+                let mut first = pin!(cx.wait_for_delivery());
+                assert!(poll!(first.as_mut()).is_pending());
+                let mut made = session.checkpoint_context(summary()).boxed();
+                assert!(poll!(&mut made).is_pending());
+                held.gate.open();
+                assert!(matches!(first.await, Err(Error::Interrupted)));
+                held.agent.interrupt(Some(text_content("note")))?;
+                let mut second = pin!(cx.wait_for_delivery());
+                assert!(poll!(second.as_mut()).is_pending());
+                assert!(poll!(&mut made).is_pending());
+                held.gate.open();
+                assert!(matches!(second.await, Err(Error::Interrupted)));
+                held.gate.open();
+                let made = made.await;
+                assert!(matches!(made, Err(Error::StaleCheckpoint)), "{made:?}");
+                assert_eq!(shown(session), [r#"user "go""#, r#"user "note""#]);
+                Ok(())
+            }
+            .boxed()
+        }),
+    )
+    .await;
+    assert!(!journaled.contains(&"context_checkpoint".to_string()), "{journaled:?}");
 }

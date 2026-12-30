@@ -205,9 +205,9 @@ impl Session {
     /// place if its write had been asked for, as for [`push`](Self::push).
     ///
     /// It replaces the history that [`history`](Self::history) shows when it is called. Fails with
-    /// [`Error::StaleCheckpoint`], journaling nothing, if an operation dropped before it has
-    /// appended to the agent's history since: `history` then shows that, to make the replacement
-    /// again.
+    /// [`Error::StaleCheckpoint`], journaling nothing, if the agent's has changed since, by an
+    /// operation dropped before it or an interrupt that a wait through a [`Cx`] reported: `history`
+    /// then shows the change, to make the replacement again.
     ///
     /// A policy can rewind with it: drop a failed attempt and continue from an earlier point.
     /// Since a history ending in a model reply must still end in an assistant message, append the
@@ -234,20 +234,8 @@ impl Session {
 
     async fn replace(&self, replacement: Vec<Arc<Message>>) -> Result<()> {
         let replacement = checked_messages(replacement, "the replacement")?;
-        // It appends nothing, and ends once every operation dropped before it is settled. From then
-        // on only this one can change the history.
-        self.begin(Asked::Push, Vec::new(), Request::Push(Vec::new())).await?;
         // The view holds the history it shows, so the agent's is another once it has changed.
-        if !Arc::ptr_eq(&self.driver().live().history, &self.shown().history) {
-            return Err(Error::StaleCheckpoint);
-        }
-        let shapes = replacement.clone();
-        let body = Body::Context(replacement);
-        let replaced = self.driver().ask(Asked::Checkpoint, vec![body], |op, ids| Input::Begin {
-            op,
-            request: Request::Checkpoint(ids.shapes(&shapes)),
-        });
-        replaced.await.map(drop)
+        self.driver().checkpoint(&self.shown().history, replacement).await
     }
 
     /// A request for the whole history, with the agent's tools and model params: the only way
