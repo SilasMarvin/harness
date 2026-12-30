@@ -523,10 +523,12 @@ impl<'a> Printer<'a> {
             let record = match extra.filter(|_| patterns.is_none_or(|p| p.is_empty())) {
                 Some(Value::Bool(false)) => "{}".into(),
                 Some(extra @ Value::Object(_)) => {
-                    let ty = self.ty(extra, indent, depth + 1).text;
-                    format!("Record<string,{}>", spaced(&ty))
+                    // TypeScript refuses `Record<string, T>` where `T` leads back to an alias of
+                    // this type.
+                    let ty = self.ty(extra, indent + 1, depth + 1).text;
+                    braced(vec![(Vec::new(), format!("[key: string]:{};", spaced(&ty)))], indent)
                 }
-                _ => "Record<string, unknown>".into(),
+                _ => ANY_OBJECT.into(),
             };
             let record = Type::single(record);
             if members.is_empty() {
@@ -595,9 +597,12 @@ fn braced(members: Vec<(Vec<String>, String)>, indent: usize) -> String {
     body
 }
 
+/// The type of an object with any properties.
+const ANY_OBJECT: &str = "{ [key: string]: unknown; }";
+
 /// Whether `ty` says nothing about an object's properties.
 fn is_open(ty: &Type) -> bool {
-    matches!(ty.text.as_str(), "{}" | "Record<string, unknown>")
+    matches!(ty.text.as_str(), "{}" | ANY_OBJECT)
 }
 
 /// The kinds of value the `type` of `schema` names.
@@ -961,7 +966,7 @@ declare const tools: {
         let input = json!({"type": "object", "properties": {}});
         let actual = declare("shot", input, Some(<Image as ToolOutput>::schema()));
         assert!(
-            actual.contains("shot(args?: Record<string, unknown>): Promise<NativeImage>;"),
+            actual.contains("shot(args?: { [key: string]: unknown; }): Promise<NativeImage>;"),
             "{actual}"
         );
     }
@@ -1081,7 +1086,7 @@ declare const tools: {
             },
         });
         let actual = declare("t", input, None);
-        let expected = r#"t(args: { mode: "fast" | "slow" | 3; pair: [string, number]; both: (string | null) & (string | null); map?: Record<string, number>; closed?: {}; }): Promise<string>;"#;
+        let expected = r#"t(args: { mode: "fast" | "slow" | 3; pair: [string, number]; both: (string | null) & (string | null); map?: { [key: string]: number; }; closed?: {}; }): Promise<string>;"#;
         assert!(actual.contains(expected), "{actual}");
     }
 
@@ -1227,7 +1232,7 @@ declare const tools: {
             "nothing?: never;",
             "bare?: unknown;",
             "list?: Array<unknown>;",
-            "open?: Record<string, unknown>;",
+            "open?: { [key: string]: unknown; };",
             "no_choices?: unknown;",
         ] {
             assert!(actual.contains(expected), "missing {expected:?} in {actual}");
@@ -1288,7 +1293,7 @@ declare const tools: {
             "    // @exclusiveMinimum 0 @exclusiveMaximum 1 @multipleOf 0.5\n    n?: number;",
             "    // @maxLength 9 @pattern a\\u000ab @format date-time\n    s?: string;",
             "    // @minItems 1 @maxItems 2 @uniqueItems\n    a?: Array<unknown>;",
-            "    // @minProperties 1 @maxProperties 3 @default {\"k\":\"v\"}\n    o?: Record<string, unknown>;",
+            "    // @minProperties 1 @maxProperties 3 @default {\"k\":\"v\"}\n    o?: { [key: string]: unknown; };",
             "    // Old.\n    // Use s.\n    // Really. */\n    // @deprecated\n    d?: string;",
             "    // @integer @exclusiveMinimum 1 @exclusiveMaximum 9\n    old?: number;",
             "    // @integer @minimum 5 @maximum 10\n    opt?: number | null;",
@@ -1364,7 +1369,7 @@ declare const tools: {
         let output = json!({"type": "object", "properties": huge});
         let actual = declare("t", json!({"type": "object"}), Some(output));
         assert!(
-            actual.contains("  t(args?: Record<string, unknown>): Promise<unknown>;"),
+            actual.contains("  t(args?: { [key: string]: unknown; }): Promise<unknown>;"),
             "{actual}"
         );
     }
@@ -1421,7 +1426,7 @@ declare const tools: {
             (reference(json!({"unevaluatedProperties": false})), "TR"),
             (
                 reference(json!({"type": "object", "additionalProperties": {"type": "string"}})),
-                "Record<string, string> & TR",
+                "{ [key: string]: string; } & TR",
             ),
             (
                 json!({"oneOf": [reference(json!({"properties": {"k": {"const": 1}}, "required": ["k"]})), {"type": "null"}]}),
@@ -1484,7 +1489,7 @@ declare const tools: {
             "patternProperties": {"^x-": {}},
             "additionalProperties": {"type": "string"},
         });
-        assert_eq!(declared(schema, json!({})), "Record<string, unknown>");
+        assert_eq!(declared(schema, json!({})), "{ [key: string]: unknown; }");
     }
 
     /// A schema up to `depth` levels deep that may refer to the definitions `a`, `b` and `c`.
@@ -1538,11 +1543,10 @@ declare const tools: {
         Named(String),
         Literal(Value),
         Array(Box<Ts>),
-        Record(Box<Ts>),
         /// The items, each with whether it may be missing, and the type of those that follow.
         Tuple(Vec<(Ts, bool)>, Option<Box<Ts>>),
-        /// The properties, each with whether it may be missing.
-        Object(Vec<(String, bool, Ts)>),
+        /// The properties, each with whether it may be missing, and the type of every property.
+        Object(Vec<(String, bool, Ts)>, Box<Ts>),
         Union(Vec<Ts>),
         All(Vec<Ts>),
     }
@@ -1618,8 +1622,11 @@ declare const tools: {
             }
             if self.eat("{") {
                 let mut properties = Vec::new();
+                let mut rest = Ts::Named("unknown".into());
                 while !self.eat("}") {
-                    if self.eat("[key: string]: unknown;") {
+                    if self.eat("[key: string]:") {
+                        rest = self.ty();
+                        self.eat(";");
                         continue;
                     }
                     let name = match self.literal() {
@@ -1631,7 +1638,7 @@ declare const tools: {
                     properties.push((name, optional, self.ty()));
                     let _ = self.eat(";") || self.eat(",");
                 }
-                return Ts::Object(properties);
+                return Ts::Object(properties, Box::new(rest));
             }
             self.eat("");
             if let Some(value) = self.literal() {
@@ -1643,12 +1650,6 @@ declare const tools: {
                     let item = self.ty();
                     self.expect(">");
                     Ts::Array(Box::new(item))
-                }
-                "Record" => {
-                    self.expect("<string,");
-                    let value = self.ty();
-                    self.expect(">");
-                    Ts::Record(Box::new(value))
                 }
                 name => Ts::Named(name.into()),
             }
@@ -1669,9 +1670,6 @@ declare const tools: {
                 },
                 Ts::Literal(literal) => literal == value,
                 Ts::Array(item) => value.as_array().is_some_and(|items| all(item, items)),
-                Ts::Record(ty) => value
-                    .as_object()
-                    .is_some_and(|fields| fields.values().all(|v| ty.takes(v, aliases))),
                 Ts::Tuple(first, rest) => value.as_array().is_some_and(|items| {
                     let given = |(i, (ty, optional)): (usize, &(Ts, bool))| {
                         items.get(i).map_or(*optional, |item| ty.takes(item, aliases))
@@ -1680,10 +1678,10 @@ declare const tools: {
                     first.iter().enumerate().all(given)
                         && rest.as_ref().map_or(more.is_empty(), |ty| all(ty, more))
                 }),
-                Ts::Object(properties) => value.as_object().is_some_and(|fields| {
+                Ts::Object(properties, every) => value.as_object().is_some_and(|fields| {
                     properties.iter().all(|(name, optional, ty)| {
                         fields.get(name).map_or(*optional, |v| ty.takes(v, aliases))
-                    })
+                    }) && fields.values().all(|v| every.takes(v, aliases))
                 }),
                 Ts::Union(types) => types.iter().any(|ty| ty.takes(value, aliases)),
                 Ts::All(types) => types.iter().all(|ty| ty.takes(value, aliases)),

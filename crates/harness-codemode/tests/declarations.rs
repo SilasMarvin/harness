@@ -273,7 +273,7 @@ declare const tools: {
     flag: boolean;
     maybe?: string;
     items: Array<{ name: string; }>;
-    scores: Record<string, number | bigint>;
+    scores: { [key: string]: number | bigint; };
     pair: [string, number];
     mode: "Fast" | "Slow";
     shape:
@@ -467,6 +467,15 @@ fn the_reference_tools_declare_their_configured_limits_and_results() {
     assert!(description.contains("\n### tools.bash\nExecute a bash command"), "{description}");
 }
 
+/// What the TypeScript compiler says of `file`.
+fn tsc(file: &std::path::Path) -> std::process::Output {
+    std::process::Command::new("tsc")
+        .args(["--noEmit", "--strict", "--target", "es2022", "--lib", "es2022"])
+        .arg(file)
+        .output()
+        .expect("tsc runs")
+}
+
 /// Checks the declarations for the whole corpus with the TypeScript compiler, together with a
 /// program that uses them as the model would. Needs `tsc` on `PATH`.
 #[test]
@@ -520,6 +529,37 @@ async function uses(): Promise<void> {
         String::from_utf8_lossy(&output.stdout),
         std::fs::read_to_string(&file).unwrap()
     );
+}
+
+/// A map of itself.
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+struct Tree(HashMap<String, Tree>);
+
+/// A union that holds a map of itself.
+#[derive(JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum Config {
+    Text(String),
+    Table(HashMap<String, Config>),
+}
+
+/// TypeScript refuses an alias that refers to itself through `Record`. Needs `tsc` on `PATH`.
+#[test]
+#[ignore = "needs tsc on PATH"]
+fn a_type_that_holds_a_map_of_itself_type_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("map.ts");
+    let schemas =
+        [schemars::schema_for!(Tree).to_value(), schemars::schema_for!(Config).to_value()];
+    for schema in schemas {
+        let tool = Raw("load", json!({"type": "object"}), Some(schema));
+        std::fs::write(&file, declarations(vec![Arc::new(tool)])).unwrap();
+        let output = tsc(&file);
+        let source = std::fs::read_to_string(&file).unwrap();
+        assert!(output.status.success(), "{}\n{source}", String::from_utf8_lossy(&output.stdout));
+    }
 }
 
 /// A deterministic xorshift generator, so a failing seed can be rerun.
@@ -694,11 +734,7 @@ fn random_schemas_type_check() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("random.ts");
     std::fs::write(&file, declarations(tools)).unwrap();
-    let output = std::process::Command::new("tsc")
-        .args(["--noEmit", "--strict", "--target", "es2022", "--lib", "es2022"])
-        .arg(&file)
-        .output()
-        .expect("tsc runs");
+    let output = tsc(&file);
     let errors = String::from_utf8_lossy(&output.stdout);
     let source = std::fs::read_to_string(&file).unwrap();
     let context: String = errors
