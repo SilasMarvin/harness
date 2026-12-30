@@ -952,22 +952,20 @@ impl Checker<'_> {
                     // An ancestor that finishes stops all that belong to it.
                     let over = self.belonging_to(life);
                     let mut over = over[1..].iter();
-                    let finished = over.find(|l| l.ended.is_some_and(|ended| ended < at));
-                    match finished.and_then(|l| self.cause_of(l)).map(|(_, cause, _)| cause) {
-                        _ if finished.is_none() => {
-                            wrong("parent-finished", "its parent had not finished".into());
+                    match over.find(|l| l.ended.is_some_and(|ended| ended < at)) {
+                        None => wrong("parent-finished", "its parent had not finished".into()),
+                        Some(parent) => {
+                            if let Some(by) = self.stopped_by(parent) {
+                                let tag = match by {
+                                    CancelCause::ShutDown => "parent-finished-for-shutdown",
+                                    _ => "parent-finished-for-cancel",
+                                };
+                                let detail = format!(
+                                    "it reports that its parent finished, but {by:?} stopped both"
+                                );
+                                wrong(tag, detail);
+                            }
                         }
-                        Some(Some(by @ (CancelCause::ShutDown | CancelCause::Cancelled))) => {
-                            let tag = match by {
-                                CancelCause::ShutDown => "parent-finished-for-shutdown",
-                                _ => "parent-finished-for-cancel",
-                            };
-                            let detail = format!(
-                                "it reports that its parent finished, but {by:?} stopped both"
-                            );
-                            wrong(tag, detail);
-                        }
-                        _ => {}
                     }
                 }
                 Some(CancelCause::ShutDown) => match shutdown {
@@ -1010,6 +1008,24 @@ impl Checker<'_> {
         for (check, tag, detail) in found {
             self.broke(check, tag, detail);
         }
+    }
+
+    /// What had certainly stopped `life` by the time its policy ended: the cause its policy could
+    /// read then, or else what its finish reports, if a call to stop it for that had returned. A
+    /// stop that comes later finds its sub-agents told that it finished.
+    fn stopped_by(&self, life: &Life) -> Option<CancelCause> {
+        let ended = life.ended?;
+        let What::PolicyEnded { cause: read, .. } = &self.w.seen[ended].what else { return None };
+        let (_, reported, _) = self.cause_of(life)?;
+        let returned = |by: &CancelCause| {
+            self.stops(life, ended).iter().any(|(begun, done, stop)| {
+                matches!(stop, Stopping::Cancel(_)) == (*by == CancelCause::Cancelled)
+                    && *begun > life.from
+                    && done.is_some_and(|done| done < ended)
+            })
+        };
+        let stop = |by: &CancelCause| *by != CancelCause::ParentFinished;
+        read.filter(stop).or_else(|| reported.filter(stop).filter(returned))
     }
 
     /// Whether the call `life` was spawned under may have ended before `at` for a reason other
