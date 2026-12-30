@@ -104,7 +104,7 @@ impl Checker<'_> {
                         false => {
                             self.lives.iter().filter(|life| life.agent == *agent).any(|life| {
                                 life.failure.is_some_and(|failure| failure < i)
-                                    || life.finish.is_some_and(|finish| finish < i)
+                                    || life.ended.is_some_and(|ended| ended < i)
                                     || !self.is_sound(life)
                             })
                         }
@@ -192,12 +192,11 @@ impl Checker<'_> {
                 *begun < at && messages(append) && append.done.is_none_or(|(done, _)| done > at)
             })
         };
-        // A dropped call leaves its write under way.
-        let end = life.ended.unwrap_or(life.to).min(self.refuses(life).unwrap_or(usize::MAX));
+        let end = life.ended.unwrap_or(life.to).min(life.failure.unwrap_or(usize::MAX));
         for (i, what) in self.between(life.from, end) {
             let goes_on = match what {
-                // It runs beside another session call.
-                What::SessionEnded { call: WAIT, .. } => false,
+                // None of these waits for what else the session writes.
+                What::SessionEnded { call: "recv" | "sample" | WAIT, .. } => false,
                 What::ContextUpdate { agent }
                 | What::ModelCall { agent, .. }
                 | What::SessionEnded { agent, error: None, .. } => *agent == life.agent,
@@ -248,9 +247,7 @@ impl Checker<'_> {
 
     /// Each model call and tool call reported to start is reported to end, once.
     fn call_ends(&self, life: &Life, found: &mut Found) {
-        // A resume its caller dropped may still journal, and be reported, in a later life.
-        let dropped = self.dropped_start(life.agent, usize::MAX);
-        if !self.done(life.phase) || life.finish.is_none() || dropped {
+        if !self.done(life.phase) || life.finish.is_none() {
             return;
         }
         let name = self.name(life.agent);
@@ -273,38 +270,28 @@ impl Checker<'_> {
                 _ => {}
             }
         }
-        let panicked = life.ended.is_some_and(|ended| {
-            matches!(self.w.seen[ended].what, What::PolicyEnded { panicked: true, .. })
-        });
-        let how = |starts: usize, ends: usize| match () {
-            () if ends >= starts => "",
-            () if life.dropped.is_some() => "dropped",
-            () if panicked => "panicked",
-            () if life.failure.is_some() => "journal-failed",
-            () => "",
-        };
         for (call, (starts, ends)) in models {
             if starts != 1 || ends != 1 {
                 let detail =
                     format!("{name}: model call {call} starts {starts} times and ends {ends}");
-                found.push(("model-call-ends", how(starts, ends).into(), detail));
+                found.push(("model-call-ends", String::new(), detail));
             }
         }
         for (id, (starts, ends, invoked)) in tools {
-            // A call stopped before it starts is only reported to end.
-            if ends < starts || invoked && ends > starts {
+            // A call stopped before it starts is only reported to end, and one whose result cannot
+            // be journaled only to start.
+            let failed = !invoked && life.failure.is_some();
+            if ends < starts && !failed || invoked && ends > starts {
                 let detail =
                     format!("{name}: tool call {id} starts {starts} times and ends {ends}");
-                let tag = if invoked { "" } else { how(starts, ends) };
-                found.push(("tool-call-ends", tag.into(), detail));
+                found.push(("tool-call-ends", String::new(), detail));
             }
         }
     }
 
     /// Each call of the provider is reported as an attempt, and one the provider fails as failed.
     fn attempts(&self, life: &Life, found: &mut Found) {
-        let dropped = self.dropped_start(life.agent, usize::MAX);
-        if !self.done(life.phase) || life.finish.is_none() || dropped {
+        if !self.done(life.phase) || life.finish.is_none() {
             return;
         }
         let end = life.ended.unwrap_or(life.to).max(life.from);
@@ -392,6 +379,14 @@ impl Checker<'_> {
         if !self.done(life.phase) || life.finish.is_none() {
             return;
         }
+        let layers = self.between(life.from, life.to).filter_map(|(_, what)| match what {
+            What::LayerStarted { agent, call } if *agent == life.agent => Some(*call),
+            _ => None,
+        });
+        let layers: BTreeSet<u64> = layers.collect();
+        let cut = self.w.seen.iter().any(|seen| {
+            matches!(&seen.what, What::LayerEnded { call, returned: false } if layers.contains(call))
+        });
         let answer = |text: &str| text.split('.').next().map(str::to_string);
         let mut streamed: BTreeMap<_, Vec<&str>> = BTreeMap::new();
         for (_, what) in self.between(life.from, life.ended.unwrap_or(life.to).max(life.from)) {
@@ -410,11 +405,6 @@ impl Checker<'_> {
         for (answer, streamed) in streamed {
             let yielded = yielded.remove(&answer).unwrap_or_default();
             let but_last = &streamed[..streamed.len() - 1];
-            let cut = self
-                .w
-                .seen
-                .iter()
-                .any(|seen| matches!(&seen.what, What::LayerEnded { returned: false, .. }));
             if yielded != streamed && !(cut && yielded == but_last) {
                 let detail = format!(
                     "{}: the model streamed {streamed:?}, and the subscription yielded {yielded:?}",
@@ -454,10 +444,10 @@ impl Checker<'_> {
                     }
                 }
                 What::Used { history, turn, .. } => {
-                    let Some(finish) = life.finish.filter(|_| self.refuses(life).is_none()) else {
+                    let Some(finish) = life.finish.filter(|_| life.failure.is_none()) else {
                         continue;
                     };
-                    let state = replay(self.records_at(life.agent, finish));
+                    let state = replay(self.records_to(life.agent, finish));
                     if texts(&state.history) != texts(history) || state.turn != *turn {
                         let detail = format!(
                             "{}: its handle says turn {turn} and {:?}, its journal turn {} and {:?}",
@@ -466,7 +456,7 @@ impl Checker<'_> {
                             state.turn,
                             texts(&state.history)
                         );
-                        found.push(("snapshot", self.tag(life.agent, i), detail));
+                        found.push(("snapshot", String::new(), detail));
                     }
                 }
                 _ => {}
@@ -589,9 +579,7 @@ impl Checker<'_> {
             }
             let calls: usize = tree.iter().map(|life| self.completed(life, i).count()).sum();
             let calls = calls as u64;
-            // A call dropped while it is journaled counts for nobody.
-            let uncounted: u64 = tree.iter().map(|life| self.drops(life)).sum();
-            if !(calls.saturating_sub(uncounted)..=calls).contains(&with_descendants) {
+            if calls != with_descendants {
                 let detail = format!(
                     "{} reports {with_descendants} model calls with its descendants', and they \
                      journaled {calls}",
@@ -634,8 +622,11 @@ impl Checker<'_> {
                 let Some(life) = self.life_of(*agent, *stop) else { continue };
                 let over = self.belonging_to(life);
                 // One that another stop is reaching is not cancelled again.
-                let other = self.stops(life, i).iter().any(|(begun, ended, _)| {
-                    begun != stop && ended.is_none_or(|ended| ended > *stop)
+                let other = self.stops(life, i).iter().any(|(begun, ended, by)| {
+                    // The shutdown a drop starts goes on after it.
+                    begun != stop
+                        && (matches!(by, Stopping::DropHarness)
+                            || ended.is_none_or(|ended| ended > *stop))
                 });
                 let ending = over.iter().any(|life| life.ended.is_some_and(|ended| ended < i))
                     || over.iter().any(|life| self.call_ended(life, i));

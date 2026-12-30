@@ -116,8 +116,7 @@ impl Checker<'_> {
                 }
                 // Which of two resumes made the append is not sure if one was dropped.
                 let sure = !self.dropped_start(life.agent, life.from)
-                    && !self.shared.contains(&life.agent)
-                    && self.broken(life.agent, life.from).is_none();
+                    && !self.shared.contains(&life.agent);
                 if !sure
                     || !life.kept
                     || append.kept.is_some_and(|(_, kept)| kept < append.events.len())
@@ -132,17 +131,21 @@ impl Checker<'_> {
                     wrong("instructions", detail);
                 }
                 let repairs = rules::check(&before.history).1 > 0;
+                // Into an empty history they go as its first message.
+                let leads = instructions.is_some() && before.history.is_empty();
                 let last = history.last().map(|last| last.text());
                 if prompt.is_some() && last != *prompt
-                    || history.len() != usize::from(prompt.is_some()) + usize::from(repairs)
+                    || history.len()
+                        != usize::from(prompt.is_some()) + usize::from(repairs) + usize::from(leads)
                 {
                     let detail =
                         format!("resumed with {prompt:?}, it appends {:?}", texts(&history));
                     wrong("prompt", detail);
                 }
                 let first = before.history.first().filter(|first| first.role == Role::System);
-                let changes =
-                    instructions.is_some() && first.map(|first| first.text()) != *instructions;
+                let changes = !leads
+                    && instructions.is_some()
+                    && first.map(|first| first.text()) != *instructions;
                 let checkpoints = append
                     .events
                     .iter()
@@ -173,9 +176,11 @@ impl Checker<'_> {
         }
     }
 
-    /// Nothing is written of an agent whose start failed until another start, or an abandon of it.
+    /// Nothing is written of an agent whose resume failed until another start, or an abandon of it,
+    /// and only the finish of one whose spawn did.
     fn writes_nothing_after_refusal(&self, append: &Append, found: &mut Found) {
-        if append.starts().is_none() || !append.failed() || self.shared.contains(&append.agent) {
+        let Some(spawned) = append.starts().filter(|_| append.failed()) else { return };
+        if self.shared.contains(&append.agent) {
             return;
         }
         let next = self.appends.range(append.seen + 1..).map(|(_, next)| next).find(|next| {
@@ -184,7 +189,7 @@ impl Checker<'_> {
         if let Some(next) = next
             && next.starts().is_none()
             && !next.abandons()
-            && !self.dropped_start(append.agent, next.seen)
+            && (spawned.resumed || !next.finishes())
         {
             let detail = format!(
                 "{}: append #{} follows its start #{}, which failed",
@@ -197,7 +202,7 @@ impl Checker<'_> {
     }
 
     /// The records of `agent` up to those of the append seen at `append`.
-    fn records_to(
+    pub(super) fn records_to(
         &self,
         agent: AgentId,
         append: usize,
@@ -205,11 +210,11 @@ impl Checker<'_> {
         of(&self.w.records, agent).filter(move |record| record.append <= append)
     }
 
-    /// The ancestors `agent` was first spawned with.
+    /// The ancestors `agent` was first spawned with, as the journal has them.
     fn lineage(&self, agent: AgentId) -> Option<Vec<AgentId>> {
         self.appends
             .values()
-            .filter(|append| append.agent == agent)
+            .filter(|append| append.agent == agent && append.kept.is_some_and(|(_, kept)| kept > 0))
             .find_map(|append| append.starts().map(|spawned| spawned.lineage.ancestors().to_vec()))
     }
 
@@ -238,12 +243,11 @@ impl Checker<'_> {
             let (asked, agent, runtime, error) = match &seen.what {
                 What::Spawned { spawn, result: Outcome::Err(error) } => {
                     let What::Spawning { parent, .. } = &self.w.seen[*spawn].what else { continue };
-                    if parent.is_some_and(|parent| self.shared.contains(&parent)) {
+                    let over = parent.and_then(|parent| self.life_of(parent, *spawn));
+                    if over.is_some_and(|life| !self.is_sound(life)) {
                         continue;
                     }
-                    let runtime = parent
-                        .and_then(|parent| self.life_of(parent, *spawn))
-                        .map_or(0, |l| l.runtime);
+                    let runtime = over.map_or(0, |life| life.runtime);
                     (*spawn, None, runtime, error)
                 }
                 What::Resumed { resume, result: Outcome::Err(error) } => {
@@ -278,7 +282,11 @@ impl Checker<'_> {
                                 || life.ended.is_some_and(|ended| ended < i)
                         })
                     }
-                    _ => self.is_going_down(runtime, seen.phase, i),
+                    What::Resuming { agent, .. } => self.between(asked, i).any(|(_, what)| {
+                        matches!(what, What::Stopping { runtime: r, stop: Stopping::Cancel(a) }
+                            if (r, a) == (&runtime, agent))
+                    }),
+                    _ => false,
                 },
                 Error::AlreadyFinished(finished) => {
                     let is_open = |at| {
@@ -294,11 +302,12 @@ impl Checker<'_> {
                         && (self.shared.contains(finished) || !is_open(asked) || !is_open(i))
                 }
                 Error::Journal(_) => {
-                    journal() || agent.is_some_and(|agent| self.broken(agent, i).is_some())
+                    journal() || agent.is_some_and(|agent| self.shared.contains(&agent))
                 }
                 Error::InvalidSpawn(_) => match &self.w.seen[asked].what {
-                    What::Spawning { lifetime, call, parent, .. } => {
+                    What::Spawning { lifetime, call, parent, seed, .. } => {
                         *lifetime == Lifetime::Call && call.is_none() && parent.is_some()
+                            || rules::check(seed).0.is_some()
                     }
                     _ => false,
                 },
@@ -308,8 +317,7 @@ impl Checker<'_> {
                 Error::StaleResume(stale) => {
                     Some(*stale) == agent
                         && (self.shared.contains(stale)
-                            || self.appends.range(asked..i).any(|(_, a)| a.agent == *stale)
-                            || self.dropped_start(*stale, i))
+                            || self.appends.range(asked..i).any(|(_, a)| a.agent == *stale))
                 }
                 Error::NotJournaled(id) => {
                     // An append that was still under way may not have been there to load.
@@ -320,7 +328,7 @@ impl Checker<'_> {
                     };
                     Some(*id) == agent && !self.appends.values().any(journaled)
                 }
-                _ => agent.is_some_and(|agent| self.broken(agent, i).is_some()),
+                _ => false,
             };
             if !good {
                 let detail = format!("#{asked} failed at #{i}, and nothing explains `{error}`");
@@ -346,6 +354,11 @@ impl Checker<'_> {
                     d > from || self.at(d) == self.at(from)
                 })
         });
+        // Whoever asked for a write may have dropped the start it is part of.
+        let writes = self.appends.range(..to).any(|(_, append)| {
+            (append.agent, append.runtime, append.phase) == (agent, runtime, phase)
+                && append.done.is_none_or(|(done, _)| done > from || self.at(done) == self.at(from))
+        });
         let starting = self.between(0, to).any(|(i, what)| {
             let asks = match what {
                 What::Resuming { agent: a, runtime: r, .. } => *a == agent && *r == runtime,
@@ -359,7 +372,7 @@ impl Checker<'_> {
                     returned > from || self.at(returned) == self.at(from)
                 })
         });
-        runs || starting
+        runs || writes || starting
     }
 
     /// Whoever cancels or interrupts an agent, or closes its inbox, is told whether it reached a
@@ -389,7 +402,13 @@ impl Checker<'_> {
                     && life.ended.is_none_or(|ended| ended > i)
             });
             let may_run = || self.is_registered(*agent, *runtime, stop, i);
+            let noted = match of {
+                Stopping::Interrupt(_, Some(note)) => !note.tool_uses().is_empty(),
+                _ => false,
+            };
             let tag = match (ok, listed) {
+                (Some(true), _) if noted => "takes-a-bad-note",
+                (Some(false), _) if noted => continue,
                 (Some(false), _) if runs => "refused",
                 (Some(true), _) if !may_run() => "accepted",
                 (_, Some(false)) if runs => "unlisted",

@@ -34,7 +34,6 @@ use crate::plan::At;
 use crate::plan::Fault;
 use crate::plan::Faults;
 use crate::plan::Io;
-use crate::plan::Kept;
 use crate::plan::Micros;
 use crate::plan::Note;
 use crate::plan::Plan;
@@ -657,12 +656,12 @@ impl World {
         self.wait(10).await;
     }
 
-    /// The process dies. An append under way may have kept any prefix of its events.
+    /// The process dies. An append under way may have kept its events.
     pub fn crash(&self) {
         self.with(|w| {
             for (append, events) in std::mem::take(&mut w.in_flight) {
                 let random = hash(&[self.plan.schedule.seed, append as u64]);
-                let kept = random as usize % (events.len() + 1);
+                let kept = if random.is_multiple_of(2) { events.len() } else { 0 };
                 w.keep(append, &events[..kept]);
             }
             w.saw(What::Note("the process dies".into()));
@@ -1104,14 +1103,5 @@ impl What {
             }
             What::Phase(phase) => format!("──── {phase}"),
         }
-    }
-}
-
-/// How many of `events` an append that keeps `kept` has written.
-pub fn kept(kept: Kept, events: usize) -> usize {
-    match kept {
-        Kept::None => 0,
-        Kept::Part => events / 2,
-        Kept::All => events,
     }
 }

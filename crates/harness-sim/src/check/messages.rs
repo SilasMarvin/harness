@@ -367,18 +367,14 @@ impl Checker<'_> {
                 What::EndpointClosed { runtime } => left(&|message| {
                     message.runtime == *runtime && self.name(message.to) == "clients"
                 }),
-                What::SessionEnded {
-                    agent,
-                    call: "recv" | WAIT,
-                    error: Some(Error::Closed),
-                } => {
+                What::SessionEnded { agent, call: "recv" | WAIT, error: Some(Error::Closed) } => {
                     let Some(life) = self.life_of(*agent, i).filter(|life| self.is_sound(life))
                     else {
                         continue;
                     };
                     left(&|message| {
                         (message.to, message.runtime) == (*agent, life.runtime)
-                            && message.begun > life.asked
+                            && message.begun > self.has_inbox_from(life)
                     })
                 }
                 _ => continue,
@@ -464,12 +460,13 @@ impl Checker<'_> {
             for (i, what) in self.between(started, ended) {
                 if self.at(i) > self.at(i - 1) {
                     let waits = match self.is_moves(life.agent) {
-                        true => waiting > 0,
+                        // It may first journal an interrupt it reports.
+                        true => waiting > 0 && busy.has_no_append(),
                         false => busy.is_idle() && !self.has_children(life, i),
                     };
                     let left = messages.iter().find(|(_, message)| {
                         (message.to, message.runtime) == (life.agent, life.runtime)
-                            && message.begun > life.asked
+                            && message.begun > self.has_inbox_from(life)
                             && message.waits(i)
                     });
                     if let Some((token, _)) = left.filter(|_| waits) {
@@ -509,14 +506,21 @@ impl Checker<'_> {
     /// asked for, and where it failed or the sub-agent finished.
     fn spawns(&self, agent: AgentId) -> impl Iterator<Item = (usize, Option<usize>)> {
         self.between(0, self.w.seen.len()).filter_map(move |(i, what)| {
-            let What::Spawning { parent, lifetime, .. } = what else { return None };
+            let What::Spawning { label, parent, lifetime, .. } = what else { return None };
             if *parent != Some(agent) || *lifetime != Lifetime::Call {
                 return None;
             }
             let life = self.lives.iter().find(|life| life.asked == i);
             let over = match life {
                 Some(life) => life.finish.and_then(|at| self.appends[&at].done).map(|(at, _)| at),
-                None => self.returned(i).map(|(at, _)| at),
+                None => {
+                    let returned = self.returned(i).map(|(at, _)| at);
+                    let mine = self.appends.values().filter(|a| self.name(a.agent) == *label);
+                    let done = mine.map(|append| append.done.map(|(done, _)| done));
+                    // One that never ends comes first, as nothing does.
+                    done.chain([returned])
+                        .min_by_key(|over| std::cmp::Reverse(over.unwrap_or(usize::MAX)))?
+                }
             };
             Some((i, over))
         })
@@ -543,7 +547,7 @@ impl Checker<'_> {
             life.agent == message.to
                 && (life.phase, life.runtime) == (message.phase, message.runtime)
                 && life.started_by.is_some_and(|(at, _)| at < message.begun)
-                && life.ended.is_none_or(|ended| ended > message.begun)
+                && life.ended.or(life.finish).is_none_or(|ended| ended > message.begun)
                 && !self.shared.contains(&life.agent)
         });
         if let Some(finish) = life.and_then(|life| life.finish)

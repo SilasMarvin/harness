@@ -288,11 +288,11 @@ pub enum Io {
     Recover,
 }
 
+/// How much of an append that fails is in the journal: nothing or, as for any append, the whole.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kept {
+    #[serde(alias = "Part")]
     None,
-    /// The first half, at least one event if there are two.
-    Part,
     All,
 }
 
@@ -307,7 +307,7 @@ pub enum At {
 pub enum Fault {
     /// Takes this long before and after it takes effect.
     Slow(Micros, Micros),
-    /// An append or a load fails, the append having kept some of its events.
+    /// An append or a load fails, and the append may have kept its events.
     Fail(Kept),
     /// This append and every later one fails.
     Down,
@@ -358,7 +358,6 @@ impl Io {
         match self {
             Io::Append => vec![
                 Fail(Kept::None),
-                Fail(Kept::Part),
                 Fail(Kept::All),
                 Down,
                 Panic,
@@ -379,7 +378,7 @@ impl Io {
         use Fault::*;
         let mut cuts = vec![Crash(Kept::None)];
         if self == Io::Append {
-            cuts.extend([Crash(Kept::Part), Crash(Kept::All)]);
+            cuts.push(Crash(Kept::All));
         }
         for at in [At::Start, At::End] {
             cuts.extend([Cancel(at), Interrupt(at), Shutdown(at), Abandoned(at)]);

@@ -1,5 +1,5 @@
 //! The simulated journal. It keeps every promise `Journal` makes and none it does not: an append
-//! that fails may have kept some or all of its events.
+//! that fails may have kept its events.
 
 use std::sync::Arc;
 
@@ -15,11 +15,11 @@ use harness_core::Result;
 
 use crate::plan::Fault;
 use crate::plan::Io;
+use crate::plan::Kept;
 use crate::world::State;
 use crate::world::Stored;
 use crate::world::What;
 use crate::world::World;
-use crate::world::kept;
 
 pub struct SimJournal {
     pub world: Arc<World>,
@@ -62,8 +62,9 @@ impl Journal for SimJournal {
             _ => fault,
         };
         let keep = match fault {
-            Some(Fault::Fail(keep) | Fault::Crash(keep)) => kept(keep, events.len()),
-            Some(Fault::Down | Fault::Panic) => 0,
+            Some(
+                Fault::Fail(Kept::None) | Fault::Crash(Kept::None) | Fault::Down | Fault::Panic,
+            ) => 0,
             _ => events.len(),
         };
         let refused = world.with(|w| {

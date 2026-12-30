@@ -80,7 +80,8 @@ impl Checker<'_> {
     /// The interrupts of `life`, whose policy ran from `started` to `ended`.
     fn interrupts_of(&self, life: &Life, started: usize, ended: usize) -> Vec<Interrupt> {
         let mut interrupts = Vec::new();
-        for (begun, what) in self.between(life.from, ended) {
+        // One can come as soon as the agent is being started.
+        for (begun, what) in self.between(life.asked, ended) {
             let What::Stopping { runtime, stop: Stopping::Interrupt(agent, note) } = what else {
                 continue;
             };
@@ -129,7 +130,7 @@ impl Checker<'_> {
     /// Whether something else than an interrupt may have ended the work of `life` before `at`: a
     /// stop, or a write that failed.
     fn is_over(&self, life: &Life, at: usize) -> bool {
-        self.is_stopped(life, at) || self.refuses(life).is_some_and(|refuses| refuses < at)
+        self.is_stopped(life, at) || life.failure.is_some_and(|failure| failure < at)
     }
 
     /// Whether `interrupt` surely found work in progress, which nothing dropped before `until`.
@@ -138,9 +139,36 @@ impl Checker<'_> {
             return false;
         }
         if self.is_moves(life.agent) {
-            return !ops.iter().any(|op| op.is_wait() && op.overlaps(it.begun, until));
+            return !ops.iter().any(|op| op.is_wait() && op.overlaps(it.begun, until))
+                && self.works(life, ops, it.begun);
         }
         it.waiting == Some(false) && !self.serves(life.agent)
+    }
+
+    /// Whether the policy of `life`, one of the simulator's own, surely had work at `at`, when it
+    /// does not wait for input. Work begins with a delivery it takes or with the first operation
+    /// after a wait.
+    fn works(&self, life: &Life, ops: &[Op<'_>], at: usize) -> bool {
+        let waits = ops.iter().filter(|op| op.is_wait() && op.begun < at);
+        let Some(over) = waits.filter_map(|op| op.ended).max() else { return true };
+        let took = |op: &Op<'_>| {
+            op.call == "recv" && op.ended == Some(over) && op.error.is_none() && !op.dropped
+        };
+        let shows = |what: &What| match what {
+            What::ContextUpdate { agent }
+            | What::LayerStarted { agent, .. }
+            | What::ToolStarted { agent, .. }
+            | What::ModelCall { agent, .. } => *agent == life.agent,
+            _ => false,
+        };
+        ops.iter().any(|op| {
+            let begins = !op.is_wait() && op.begun < at;
+            let goes_on = op.ended.is_none_or(|ended| ended > over);
+            // An operation begins some time after it is seen to.
+            let begun = op.ended.is_some_and(|ended| ended < at)
+                || self.between(op.begun, at).any(|(_, what)| shows(what));
+            took(op) || begins && goes_on && begun
+        })
     }
 
     /// The first session call that needs the model or a tool after an interrupt of work in progress
@@ -224,9 +252,11 @@ impl Checker<'_> {
             let waits = |op: &&Op<'_>| {
                 op.is_wait()
                     && self.at(op.begun) < self.at(it.begun)
-                    && op.ended.is_none_or(|ended| ended > it.ended + 1)
+                    && op.ended.is_none_or(|ended| self.at(ended) > self.at(it.ended))
             };
-            let sure = ops.iter().any(|op| waits(&op));
+            // Beside an operation it waits, and has work.
+            let works = |op: &&Op<'_>| !op.is_wait() && op.overlaps(it.begun, it.ended);
+            let sure = ops.iter().any(|op| waits(&op)) && !ops.iter().any(|op| works(&op));
             // It was asked just before the interrupt, and again just after.
             let maybe = ops.iter().any(|op| {
                 op.is_wait()
@@ -250,7 +280,11 @@ impl Checker<'_> {
             let waited = ops.iter().rfind(|wait| {
                 wait.is_wait()
                     && wait.begun < op.begun
-                    && wait.ended.is_some_and(|over| over < op.begun)
+                    && wait.ended.is_some_and(|over| {
+                        // Beside an operation it ends no work.
+                        let beside = |op: &Op<'_>| !op.is_wait() && op.overlaps(over, over);
+                        over < op.begun && !ops.iter().any(beside)
+                    })
                     && self.closes(life.agent, life.phase, wait.begun + 1).next().is_none()
             });
             let Some(waited) = waited else { continue };
@@ -280,10 +314,20 @@ impl Checker<'_> {
             })
             .collect();
         let calls = || ops.iter().filter(|op| matches!(op.call, "call" | "step"));
-        let within = |op: &Op<'_>, at: usize| op.begun < at && op.ended.is_none_or(|end| at < end);
+        let within = |op: &Op<'_>, at: usize| {
+            // The reply of a dropped call may be journaled until the next operation goes on.
+            let next = || {
+                let after = ops
+                    .iter()
+                    .filter(|next| !next.is_wait() && next.begun > op.begun && !next.dropped);
+                after.filter_map(|next| next.ended).min()
+            };
+            let end = if op.dropped { next() } else { op.ended };
+            op.begun < at && end.is_none_or(|end| at < end)
+        };
         let name = self.name(life.agent);
-        let refuses = self.refuses(life).unwrap_or(usize::MAX);
-        for (at, stop) in replies.iter().filter(|(at, _)| *at < refuses) {
+        let fails = life.failure.unwrap_or(usize::MAX);
+        for (at, stop) in replies.iter().filter(|(at, _)| *at < fails) {
             if !calls().any(|op| within(op, *at)) {
                 let detail =
                     format!("{name}: append #{at} holds a reply, {stop:?}, no call asked for");
@@ -291,7 +335,7 @@ impl Checker<'_> {
             }
         }
         for op in calls().filter(|op| !op.dropped) {
-            let Some(ended) = op.ended.filter(|ended| *ended < refuses) else { continue };
+            let Some(ended) = op.ended.filter(|ended| *ended < fails) else { continue };
             let mut mine = replies.iter().filter(|(at, _)| within(op, *at));
             let good = match op.error {
                 None => {
@@ -315,36 +359,23 @@ impl Checker<'_> {
         }
     }
 
-    /// The session call that reports an interrupt journals it first. A wait for input leaves that
-    /// to a later call.
+    /// Whatever reports an interrupt does so once it is journaled, whether it had begun before the
+    /// interrupt or just after.
     fn journaled_by_return(&self, life: &Life, ops: &[Op<'_>], found: &mut Found) {
-        // What a wait beside another call takes from it is not journaled by either.
-        if ops.iter().any(|op| op.call == WAIT) {
-            return;
-        }
-        let mut reported = 0;
-        for op in ops.iter().filter(|op| op.is_interrupted() && op.call != "sample") {
-            reported += 1;
-            let Some(ended) = op.ended.filter(|_| !op.is_wait()) else { continue };
-            if self.refuses(life).is_some_and(|refuses| refuses < ended) {
-                return;
-            }
-            let journaled = self
-                .appends_of(life)
-                .filter(|(_, append)| append.done.is_some_and(|(done, ok)| ok && done < ended))
-                .flat_map(|(_, append)| &append.events)
-                .filter(|event| matches!(&***event, Event::AgentInterrupted(_)))
-                .count();
-            if journaled < reported {
+        for op in ops.iter().filter(|op| op.is_interrupted()) {
+            let Some(ended) = op.ended else { continue };
+            let journaled = self.appends_of(life).any(|(_, append)| {
+                append.done.is_some_and(|(done, ok)| ok && op.begun < done && done < ended)
+                    && append.events.iter().any(|e| matches!(&**e, Event::AgentInterrupted(_)))
+            });
+            if !journaled {
                 let detail = format!(
-                    "{}: the {} at #{} is the interrupt number {reported} to be reported, and \
-                     {journaled} were journaled when it returned",
+                    "{}: the {} at #{} reports an interrupt that was not journaled meanwhile",
                     self.name(life.agent),
                     op.call,
                     op.begun
                 );
                 found.push(("late", detail));
-                return;
             }
         }
     }

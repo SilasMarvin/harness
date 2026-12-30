@@ -23,6 +23,7 @@ use super::replay;
 use super::texts;
 use crate::plan::Fault;
 use crate::plan::Io;
+use crate::policy::WAIT;
 use crate::world::Stopping;
 use crate::world::What;
 
@@ -172,11 +173,10 @@ impl Checker<'_> {
     fn dispatches(&self, life: &Life, tools: &Tools<'_>, found: &mut Found) {
         let (Some(started), Some(plan)) = (life.started, self.entry(life.agent)) else { return };
         let ended = life.ended.unwrap_or(life.to);
-        let ended = self.refuses(life).map_or(ended, |refuses| refuses.min(ended)).max(started);
+        let ended = life.failure.map_or(ended, |failure| failure.min(ended)).max(started);
         let name = self.name(life.agent);
         let at_once = plan.tools_at_once.max(1);
         let mut runs: BTreeMap<(Option<usize>, &str), usize> = BTreeMap::new();
-        // Since the last session call the policy dropped, whose tools end some time after it.
         let mut open = BTreeSet::new();
         let mut uses: Vec<&str> = Vec::new();
         let (mut begun, mut over, mut answered) = (0_usize, 0_usize, 0_usize);
@@ -213,7 +213,6 @@ impl Checker<'_> {
             busy.see(life.agent, i, what);
             match what {
                 What::SessionDropped { agent, .. } if *agent == life.agent => {
-                    open.clear();
                     uses.clear();
                     (begun, over, answered) = (0, 0, 0);
                 }
@@ -312,7 +311,9 @@ impl Checker<'_> {
                                     || over.agent != life.agent
                                         && over.ended.is_some_and(|ended| ended < at)
                             });
-                        result.is_error && (interrupted || by_other)
+                        // The policy dropped its work, or returned with the call open.
+                        let left = append.finishes() || self.drops_since_reply(life, at);
+                        result.is_error && (interrupted || by_other || left)
                     }
                     text if text.starts_with("unknown outcome: ") => {
                         result.is_error && !interrupted && stopped().0
@@ -337,6 +338,19 @@ impl Checker<'_> {
                 }
             }
         }
+    }
+
+    /// Whether the policy of `life` dropped the call or the dispatch of its latest reply before
+    /// `at`.
+    fn drops_since_reply(&self, life: &Life, at: usize) -> bool {
+        let asked = self.between(life.from, at).filter(|(_, what)| {
+            matches!(what, What::Session { agent, call: "call" | "step" } if *agent == life.agent)
+        });
+        let asked = asked.last().map_or(life.from, |(asked, _)| asked);
+        self.between(asked, at).any(|(_, what)| {
+            matches!(what, What::SessionDropped { agent, call: "call" | "step" | "dispatch" }
+                if *agent == life.agent)
+        })
     }
 
     /// A reply is journaled with its completion, which says what the call used, why it stopped and
@@ -389,7 +403,9 @@ impl Checker<'_> {
             for event in &append.events {
                 let Event::ContextCheckpoint(checkpoint) = &**event else { continue };
                 let last_call = self.between(life.from, at).filter_map(|(_, what)| match what {
-                    What::Session { agent, call } if *agent == life.agent => Some(*call),
+                    What::Session { agent, call } if *agent == life.agent && *call != WAIT => {
+                        Some(*call)
+                    }
                     _ => None,
                 });
                 if last_call.last() == Some("checkpoint") {

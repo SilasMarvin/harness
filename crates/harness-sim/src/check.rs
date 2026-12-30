@@ -101,10 +101,6 @@ fn replay<'a>(records: impl IntoIterator<Item = &'a Stored>) -> Replayed {
                     next.append == record.append
                         && matches!(&*next.event, Event::AgentInterrupted(i) if i.note)
                 });
-                // An append can keep a note and not the record that it is one.
-                let noted = noted
-                    || message.role == Role::User
-                        && message.content.iter().any(|b| b.as_tool_use().is_some());
                 let known = message.content.iter().filter_map(|b| b.as_tool_result());
                 let source = match message.role {
                     _ if spawned_in == Some(record.append) => Source::Seed,
@@ -368,33 +364,6 @@ impl Checker<'_> {
         broken.filter(|(_, append)| *append < at).map(|(rule, _)| rule.clone())
     }
 
-    /// How `agent`'s history broke before `at`, or else that a start of it was dropped by then.
-    fn tag(&self, agent: AgentId, at: usize) -> String {
-        let dropped = || if self.dropped_start(agent, at) { "dropped-start" } else { "" };
-        self.broken(agent, at).unwrap_or_else(|| dropped().into())
-    }
-
-    /// What may keep `agent` from answering each of its calls: that a reply before `at` gave two
-    /// one id, or else how its history broke.
-    fn open_tag(&self, agent: AgentId, at: usize) -> Option<String> {
-        let mut before = of(&self.w.records, agent).take_while(|record| record.append < at);
-        let doubled = before.any(|record| match &*record.event {
-            Event::MessageAppended(appended) => {
-                let uses = appended.message.tool_uses();
-                let ids: BTreeSet<_> = uses.iter().map(|tool_use| &tool_use.id).collect();
-                ids.len() < uses.len()
-            }
-            _ => false,
-        });
-        if doubled { Some("same-id/reply".into()) } else { self.broken(agent, at) }
-    }
-
-    /// That a start of `agent` was dropped before `at`, whose write may land at any time, or else
-    /// how its history broke.
-    fn write_tag(&self, agent: AgentId, at: usize) -> String {
-        if self.dropped_start(agent, at) { "dropped-start".into() } else { self.tag(agent, at) }
-    }
-
     /// Whether a spawn, resume or abandon of `agent` was dropped.
     fn dropped_start(&self, agent: AgentId, at: usize) -> bool {
         let mut before = self.w.seen[..at.min(self.w.seen.len())].iter();
@@ -497,7 +466,16 @@ impl Checker<'_> {
             }
             _ => false,
         });
-        let calls: Vec<usize> = call.map(|(call, _)| call).collect();
+        let resumed = append.starts().is_some_and(|spawned| spawned.resumed);
+        let of_kind = call.filter(|(_, what)| matches!(what, What::Resuming { .. }) == resumed);
+        let calls: Vec<usize> = of_kind.map(|(call, _)| call).collect();
+        // One that a stop ended returns before its write, if it had read what it resumes.
+        let stopped = |call: usize, at: usize| {
+            matches!(
+                &self.w.seen[at].what,
+                What::Resumed { result: Outcome::Err(Error::ShutDown | Error::Cancelled), .. }
+            ) && self.loads(append.agent, call, at)
+        };
         let is_open = |call: &&usize| match self.returned(**call) {
             // One of an agent that is already being resumed appends nothing.
             Some((at, _))
@@ -508,10 +486,29 @@ impl Checker<'_> {
             {
                 false
             }
-            Some((at, how)) => at > append.seen || how == "dropped",
+            Some((at, how)) => at > append.seen || how == "dropped" || stopped(**call, at),
             None => true,
         };
         calls.iter().rfind(is_open).or(calls.last()).copied()
+    }
+
+    /// Whether something read the records of `agent` between `from` and `to`.
+    fn loads(&self, agent: AgentId, from: usize, to: usize) -> bool {
+        let kind = format!("{} {} ", Io::Load.name(), self.w.name(agent));
+        self.between(from, to)
+            .any(|(_, what)| matches!(what, What::Io { key, .. } if key.starts_with(&kind)))
+    }
+
+    /// Where the inbox of `life` was there at the latest: once whoever starts it had asked, and an
+    /// earlier life was over.
+    fn has_inbox_from(&self, life: &Life) -> usize {
+        let earlier = self.lives.iter().filter(|other| {
+            (other.agent, other.phase, other.runtime) == (life.agent, life.phase, life.runtime)
+                && other.from < life.from
+        });
+        let done = |other: &Life| other.finish.and_then(|finish| self.appends[&finish].done);
+        let over = earlier.filter_map(|other| done(other).map(|(done, _)| done)).max();
+        over.map_or(life.asked, |over| over.max(life.asked))
     }
 
     /// How the spawn or resume seen at `call` ended, and where.
@@ -656,12 +653,11 @@ impl Checker<'_> {
                     && !a.started_nothing()
             };
             let mut before = appends[..i].iter().filter(same).rev();
-            let tag = self.write_tag(b.agent, b.seen);
             let name = self.name(b.agent);
             if let Some(a) = before.clone().find(|a| a.done.is_none_or(|(done, _)| done > b.seen)) {
                 let detail =
                     format!("{name}: append #{} started before #{} returned", b.seen, a.seen);
-                found.push(("concurrent-writes", tag.clone(), detail));
+                found.push(("concurrent-writes", detail));
             }
             let starts = |a: &&&Append| a.starts().is_some();
             if !b.finishes() && b.starts().is_none() {
@@ -678,7 +674,7 @@ impl Checker<'_> {
                 if let Some(a) = life.iter().find(|a| a.failed()) {
                     let detail =
                         format!("{name}: append #{} follows #{}, which failed", b.seen, a.seen);
-                    found.push(("write-after-failure", tag, detail));
+                    found.push(("write-after-failure", detail));
                 }
             }
         }
@@ -697,12 +693,12 @@ impl Checker<'_> {
                         self.name(agent),
                         event(&pair[1].event)
                     );
-                    found.push(("after-finish", self.write_tag(agent, pair[1].append), detail));
+                    found.push(("after-finish", detail));
                 }
             }
         }
-        for (check, tag, detail) in found {
-            self.broke(check, tag, detail);
+        for (check, detail) in found {
+            self.broke(check, "", detail);
         }
     }
 
@@ -747,35 +743,11 @@ impl Checker<'_> {
                 "{} is open in the journal, but its runtime shut down; its {what} {how}",
                 self.name(life.agent)
             );
-            // The append of a resume its caller dropped can come after a later one returned.
-            let dropped = life.resumed
-                && self.between(0, life.from).any(|(_, seen)| {
-                    matches!(seen, What::Resumed { resume, result: Outcome::Dropped }
-                    if matches!(&self.w.seen[*resume].what, What::Resuming { agent, .. }
-                        if *agent == life.agent))
-                });
-            let how = if dropped { "dropped" } else { self.dropped_how(life, how) };
             found.push(("left-open", format!("{what}-{how}"), detail));
         }
         for (check, tag, detail) in found {
             self.broke(check, tag, detail);
         }
-    }
-
-    /// `how`, or, for a spawn dropped with the tool call it was part of, that.
-    fn dropped_how(&self, life: &Life, how: &'static str) -> &'static str {
-        let name = self.w.name(life.agent);
-        let call = self.between(0, life.from).find_map(|(_, what)| match what {
-            What::Spawning { label, call, .. } if *label == name => *call,
-            _ => None,
-        });
-        let (Some(call), "dropped", Some((at, _))) = (call, how, life.started_by) else {
-            return how;
-        };
-        let stopped = self.between(at, self.w.seen.len()).take(3).any(
-            |(_, what)| matches!(what, What::ToolEnded { call: c, result: None, .. } if *c == call),
-        );
-        if stopped { "dropped-with-its-call" } else { how }
     }
 
     /// The records of `agent` an append had put in the journal by `at`.
@@ -785,6 +757,15 @@ impl Checker<'_> {
                 || self.appends.get(&r.append).and_then(|a| a.kept).is_some_and(|(k, _)| k < at)
         };
         of(&self.w.records, agent).filter(kept).collect()
+    }
+
+    /// Those of `records` whose append had returned by `at`, when their agent learned of them.
+    fn told_of<'b>(&self, records: &[&'b Stored], at: usize) -> Vec<&'b Stored> {
+        let done = |append: &Append| append.done.is_some_and(|(done, _)| done < at);
+        let told = |r: &&&Stored| {
+            r.phase < self.w.seen[at].phase || self.appends.get(&r.append).is_some_and(done)
+        };
+        records.iter().filter(told).copied().collect()
     }
 
     /// What a session holds is what its journal replays to.
@@ -801,20 +782,15 @@ impl Checker<'_> {
                 let shown = shown.unwrap_or(at);
                 let (records, latest) =
                     (self.records_at(life.agent, shown), self.records_at(life.agent, at));
+                let told = self.told_of(&records, shown);
                 let name = self.name(life.agent);
-                let excused = self.refuses(life).is_some_and(|refuses| refuses < at);
+                let excused = life.failure.is_some_and(|failure| failure < at);
                 let excused = excused || self.waited_through_cx(life, at);
-                if let Some(difference) = differs(state, &records, &latest, excused) {
+                if let Some(difference) = differs(state, &records, &latest, excused)
+                    && differs(state, &told, &latest, excused).is_some()
+                {
                     let detail = format!("{name} at #{at}: {difference}");
-                    // A resume answers the call of a note after the interrupt it came with.
-                    let noted = state.history.iter().any(|message| {
-                        message.role == Role::User && !message.tool_uses().is_empty()
-                    });
-                    let tag = match noted && state.interrupted {
-                        true => "call-outside-assistant/note".into(),
-                        false => self.write_tag(life.agent, at),
-                    };
-                    found.push(("live-state", tag, detail));
+                    found.push(("live-state", String::new(), detail));
                 }
                 let restored = state.restored;
                 let most = if life.resumed { state.history.len() } else { 0 };
@@ -825,8 +801,7 @@ impl Checker<'_> {
                 let open = rules::check(&state.history).1;
                 if Some(at) == life.started && life.resumed && open > 0 {
                     let detail = format!("{name} was resumed at #{at} with {open} calls open");
-                    let tag = self.open_tag(life.agent, at).unwrap_or_default();
-                    found.push(("resumed-with-open-calls", tag, detail));
+                    found.push(("resumed-with-open-calls", String::new(), detail));
                 }
             }
             if let Some(found_open) = self.open_at_finish(life) {
@@ -916,9 +891,9 @@ impl Checker<'_> {
         });
         interrupts
             && closed
-            && self.entry(life.agent).is_some_and(|plan| {
-                matches!(plan.policy, PolicyPlan::Collaborative { .. })
-            })
+            && self
+                .entry(life.agent)
+                .is_some_and(|plan| matches!(plan.policy, PolicyPlan::Collaborative { .. }))
     }
 
     /// When the session of `agent` last had to show the history as it was, before `at`. `None` if
@@ -975,9 +950,8 @@ impl Checker<'_> {
             (Some(_), _) => "stopped",
             _ => "policy-returned",
         };
-        let tag = self.open_tag(life.agent, finish.seen).unwrap_or_else(|| how.into());
         let detail = format!("{} finished with {open} calls open: {how}", self.name(life.agent));
-        Some(("open-calls", tag, detail))
+        Some(("open-calls", how.into(), detail))
     }
 
     /// A request is the journaled history, valid, and none is made after a failed write.
@@ -1003,14 +977,13 @@ impl Checker<'_> {
                     }
                     What::ModelCall { agent, messages, .. } if *agent == life.agent => {
                         let name = self.name(life.agent);
-                        let tag = self.tag(life.agent, i);
                         let (breach, open) = rules::check(messages);
                         if breach.is_some() || open > 0 {
                             let detail = format!(
                                 "{name}: the request at #{i} is not a valid history: {breach:?}, \
                                  {open} calls open"
                             );
-                            found.push(("request", tag.clone(), detail));
+                            found.push(("request", detail));
                         }
                         let failed = self.failed_before(life, asked);
                         if let (Some(failed), Some(asked)) = (failed, asked) {
@@ -1018,7 +991,7 @@ impl Checker<'_> {
                                 "{name}: append #{failed} had failed when #{asked} led to a model \
                                  call"
                             );
-                            found.push(("model-call-after-failure", String::new(), detail));
+                            found.push(("model-call-after-failure", detail));
                         }
                         let at = |at| texts(&replay(self.records_at(life.agent, at)).history);
                         // An interrupt's note may have followed the request that it samples.
@@ -1027,22 +1000,22 @@ impl Checker<'_> {
                         // A policy may send a request again.
                         let again =
                             sent.replace(request.clone()).is_some_and(|sent| sent == request);
-                        if self.refuses(life).is_none_or(|refuses| refuses > i)
+                        if life.failure.is_none_or(|failure| failure > i)
                             && !again
                             && at(i) != request
                             && sampled.is_none_or(|built| at(built) != request)
                         {
                             let detail =
                                 format!("{name}: the request at #{i} is not the journaled history");
-                            found.push(("request-differs", tag, detail));
+                            found.push(("request-differs", detail));
                         }
                     }
                     _ => {}
                 }
             }
         }
-        for (check, tag, detail) in found {
-            self.broke(check, tag, detail);
+        for (check, detail) in found {
+            self.broke(check, "", detail);
         }
     }
 
@@ -1267,86 +1240,6 @@ impl Checker<'_> {
             })
     }
 
-    /// From where on the session of `life` may refuse to journal: a write failed, or its policy
-    /// dropped a session call that was writing.
-    fn refuses(&self, life: &Life) -> Option<usize> {
-        let drops = self.between(life.from, life.to).filter(
-            |(_, what)| matches!(what, What::SessionDropped { agent, .. } if *agent == life.agent),
-        );
-        let writes = |at: usize| {
-            // The call may be dropped before it learns that its write returned.
-            let went_on = |done: usize| {
-                self.between(done, at).any(|(_, what)| match what {
-                    What::Session { agent, .. }
-                    | What::SessionEnded { agent, .. }
-                    | What::ContextUpdate { agent }
-                    | What::LayerStarted { agent, .. }
-                    | What::ToolStarted { agent, .. }
-                    | What::Append { agent, .. } => *agent == life.agent,
-                    _ => false,
-                })
-            };
-            let open = |(_, append): (&usize, &Append)| {
-                append.agent == life.agent && append.done.is_none_or(|(done, _)| !went_on(done))
-            };
-            let refused = |(_, what): (usize, &What)| {
-                matches!(what, What::SessionEnded { agent, error: Some(Error::Journal(_)), .. }
-                    if *agent == life.agent)
-            };
-            // A write the drop left behind may start after it, until a call that writes itself.
-            let next = self.between(at, life.to).find(|(i, what)| {
-                let refused = || {
-                    let mut ends = self.between(*i, life.to);
-                    ends.find_map(|(_, what)| match what {
-                        What::SessionEnded { agent, error, .. } if *agent == life.agent => {
-                            Some(matches!(error, Some(Error::UnansweredToolUses(_))))
-                        }
-                        _ => None,
-                    }) == Some(true)
-                };
-                matches!(what, What::Session { agent, call } if *agent == life.agent
-                    && !matches!(*call, "recv" | WAIT))
-                    && !refused()
-            });
-            // Whether the wait for input that was on at `begun` journals its own interrupt.
-            let reports = |begun: usize| {
-                let over = self.between(begun, life.to).find_map(|(_, what)| match what {
-                    What::SessionEnded { agent, error, .. } if *agent == life.agent => {
-                        Some(matches!(error, Some(Error::Interrupted)))
-                    }
-                    What::SessionDropped { agent, .. } if *agent == life.agent => Some(false),
-                    // It may be the later one that the wait reports.
-                    What::Stopping { stop: Stopping::Interrupt(agent, _), .. }
-                        if *agent == life.agent =>
-                    {
-                        Some(false)
-                    }
-                    _ => None,
-                });
-                over == Some(true)
-            };
-            let left = |(begun, append): (usize, &Append)| {
-                let is = |of: fn(&Event) -> bool| append.events.iter().any(|event| of(event));
-                begun > at
-                    && next.is_none_or(|(next, _)| begun < next)
-                    && is(|e| {
-                        matches!(
-                            e,
-                            Event::MessageAppended(_)
-                                | Event::ContextCheckpoint(_)
-                                | Event::AgentInterrupted(_)
-                        )
-                    })
-                    && !(is(|e| matches!(e, Event::AgentInterrupted(_))) && reports(begun))
-            };
-            self.appends.range(life.from..at).any(open)
-                || self.between(at, life.to).any(refused)
-                || self.appends_of(life).any(left)
-        };
-        let dropped = drops.map(|(at, _)| at).find(|at| writes(*at));
-        life.failure.into_iter().chain(dropped).min()
-    }
-
     /// An error is one the program caused. An operation that a stop ended reports the stop.
     fn errors(&mut self) {
         let mut found = Vec::new();
@@ -1413,7 +1306,7 @@ impl Checker<'_> {
         let agent = life.agent;
         let stopped = self.is_stopped(life, at);
         let fired = |io: Io, faults: &[Fault]| self.fired(agent, io, faults, life.asked..at);
-        let refuses = self.refuses(life).is_some_and(|refuses| refuses < at);
+        let failed = life.failure.is_some_and(|failure| failure < at);
         // A resumed policy may act on the reply its history ends with.
         let replied = |stop: &StopReason| {
             let appends = self.appends.range(..at).filter(|(_, append)| append.agent == agent);
@@ -1423,15 +1316,14 @@ impl Checker<'_> {
         };
         let refused_reply =
             fired(Io::Reply, &[Fault::SameIds]) || fired(Io::Model, &[Fault::OtherRole]);
-        let unexplained = || Some(self.broken(agent, at).unwrap_or_else(|| "unexplained".into()));
-        let broken = self.broken(agent, at).is_some();
         match error {
             Error::Cancelled | Error::ShutDown if stopped => None,
             Error::Interrupted => {
                 let interrupted = self.between(life.asked, at).any(|(_, what)| {
                     matches!(what, What::Stopping { stop: Stopping::Interrupt(a, _), .. } if *a == agent)
                 });
-                (!interrupted).then(|| "interrupted-by-nobody".into())
+                (!interrupted && !self.resumes_interrupted(life))
+                    .then(|| "interrupted-by-nobody".into())
             }
             Error::Provider(_)
                 if fired(Io::Reply, &[Fault::Error, Fault::CutOff, Fault::NoReply]) =>
@@ -1450,7 +1342,7 @@ impl Checker<'_> {
             {
                 None
             }
-            Error::Journal(_) if refuses || fired(Io::Load, &[]) => None,
+            Error::Journal(_) if failed || fired(Io::Load, &[]) => None,
             Error::Failed(why)
                 if why.contains("sim:")
                     || why.contains("no acceptable reply")
@@ -1460,20 +1352,23 @@ impl Checker<'_> {
             }
             // `replacements` checks each refusal.
             Error::StaleCheckpoint if self.is_moves(agent) => None,
-            _ if refused_reply && !broken => None,
-            Error::UnansweredToolUses(_)
-                if self.is_moves(agent) && life.dropped.is_some_and(|dropped| dropped < at) =>
-            {
-                None
-            }
-            Error::Failed(_) | Error::AgentTaskFailed(_) if !broken && stopped => {
-                Some("stop-reported-as-failure".into())
-            }
-            _ => unexplained(),
+            Error::Failed(why) if refused_reply && why.starts_with("invalid model reply: ") => None,
+            _ => Some("unexplained".into()),
         }
     }
 
-    /// An interrupt is reported exactly once.
+    /// Whether `life` started with a history whose latest work an interrupt had ended, which a
+    /// policy may report without going on.
+    fn resumes_interrupted(&self, life: &Life) -> bool {
+        let Some(What::PolicyStarted { state, .. }) =
+            life.started.map(|started| &self.w.seen[started].what)
+        else {
+            return false;
+        };
+        state.interrupted || state.last == Some((StopReason::Interrupted, true))
+    }
+
+    /// No more interrupts are journaled than were made.
     fn interrupts(&mut self) {
         let mut found = Vec::new();
         for agent in self.w.agents() {
@@ -1488,50 +1383,11 @@ impl Checker<'_> {
             });
             if journaled > asked.count() {
                 let detail = format!("{}: more interrupts journaled than made", self.name(agent));
-                found.push(("interrupt", "twice".to_string(), detail));
+                found.push(detail);
             }
         }
-        for life in self.sound() {
-            let (Some(started), Some(ended), Some(finish)) =
-                (life.started, life.ended, life.finish)
-            else {
-                continue;
-            };
-            let state = replay(self.records_at(life.agent, finish));
-            if self.refuses(life).is_some_and(|refuses| refuses < finish)
-                || rules::check(&state.history).1 > 0
-            {
-                continue;
-            }
-            let reported = self
-                .between(started, ended)
-                .filter(|(_, what)| {
-                    matches!(what, What::SessionEnded { agent, call, error: Some(Error::Interrupted) }
-                        if *agent == life.agent && *call != "sample")
-                })
-                .count();
-            let journaled = self
-                .appends
-                .range(started..=finish)
-                .filter(|(_, a)| a.agent == life.agent)
-                .flat_map(|(_, a)| &a.events)
-                .filter(|e| matches!(&***e, Event::AgentInterrupted(_)))
-                .count();
-            if journaled < reported {
-                let detail = format!(
-                    "{}: session calls reported {reported} interrupts, and {journaled} were \
-                     journaled",
-                    self.name(life.agent)
-                );
-                let watches = self.between(started, ended).any(|(_, what)| {
-                    matches!(what, What::Session { agent, call: WAIT } if *agent == life.agent)
-                });
-                let tag = if watches { "lost" } else { "lost-without-a-wait" };
-                found.push(("interrupt", tag.into(), detail));
-            }
-        }
-        for (check, tag, detail) in found {
-            self.broke(check, tag, detail);
+        for detail in found {
+            self.broke("interrupt", "twice", detail);
         }
     }
 
@@ -1598,12 +1454,7 @@ impl Checker<'_> {
                         "{}: call {call} ended, and the token it gave out is not cancelled",
                         self.name(*agent)
                     );
-                    let dropped = self.between(0, i).any(|(_, what)| {
-                        // A panic drops what the policy was doing too.
-                        matches!(what, What::SessionDropped { agent: a, .. }
-                            | What::PolicyEnded { agent: a, panicked: true, .. } if a == agent)
-                    });
-                    found.push((if dropped { "token" } else { "token-of-ended-call" }, detail));
+                    found.push(("token", detail));
                 }
                 _ => {}
             }
@@ -1636,9 +1487,6 @@ impl Checker<'_> {
         if !self.is_sound(life) {
             return None;
         }
-        if self.broken(agent, at).is_some() {
-            return None;
-        }
         let appends = self.appends_of(life).filter(|(i, _)| *i >= at);
         appends.flat_map(|(_, append)| &append.events).find_map(|event| match &**event {
             Event::MessageAppended(appended) => {
@@ -1665,7 +1513,7 @@ impl Checker<'_> {
             let name = self.name(life.agent);
             if over.finish.is_some_and(|over| over < done) {
                 let detail = format!("{name} finished after the agent it belongs to");
-                found.push(("sub-agent-outlives-agent", String::new(), detail));
+                found.push(("sub-agent-outlives-agent", detail));
             }
             if life.lifetime != Lifetime::Call {
                 continue;
@@ -1685,16 +1533,13 @@ impl Checker<'_> {
                         _ => false,
                     })
             });
-            // Dropping a dispatch only cancels the sub-agents of its calls.
-            let waited = |at: usize| over.dropped.is_none_or(|dropped| dropped > at);
-            if answered.is_some_and(|(at, _)| *at < done && waited(*at)) {
+            if answered.is_some_and(|(at, _)| *at < done) {
                 let detail = format!("{name} finished after the result of the call it belongs to");
-                let tag = self.open_tag(parent, done).unwrap_or_default();
-                found.push(("sub-agent-outlives-call", tag, detail));
+                found.push(("sub-agent-outlives-call", detail));
             }
         }
-        for (check, tag, detail) in found {
-            self.broke(check, tag, detail);
+        for (check, detail) in found {
+            self.broke(check, "", detail);
         }
     }
 
@@ -1741,21 +1586,13 @@ impl Checker<'_> {
                 }
                 if let Some(wrong) = wrong {
                     let detail = format!("the subscription {wrong}, of {}", self.name(agent));
-                    found.push((self.write_tag(agent, i), detail));
+                    found.push(detail);
                 }
             }
         }
-        for (tag, detail) in found {
-            self.broke("subscription", tag, detail);
+        for detail in found {
+            self.broke("subscription", "", detail);
         }
-    }
-
-    /// How many session calls the policy of `life` dropped.
-    fn drops(&self, life: &Life) -> u64 {
-        let drops = self.between(life.from, life.to).filter(
-            |(_, what)| matches!(what, What::SessionDropped { agent, .. } if *agent == life.agent),
-        );
-        drops.count() as u64
     }
 
     /// The usage a handle reports is that of the model calls its agent journaled.
@@ -1771,16 +1608,7 @@ impl Checker<'_> {
             let journaled = self.completed(life, i).fold((0, 0), |(calls, tokens), completed| {
                 (calls + 1, tokens + completed.usage.input_tokens)
             });
-            // A reply dropped while it is journaled does not count, and the journal has it.
-            let uncounted = self.drops(life);
-            let same = match uncounted {
-                0 => journaled == (model_calls, input_tokens),
-                _ => {
-                    (journaled.0.saturating_sub(uncounted)..=journaled.0).contains(&model_calls)
-                        && input_tokens <= journaled.1
-                }
-            };
-            if !same {
+            if journaled != (model_calls, input_tokens) {
                 let detail = format!(
                     "{} reports {model_calls} model calls and {input_tokens} tokens, and \
                      journaled {journaled:?}",
@@ -1857,7 +1685,6 @@ impl Checker<'_> {
         for probe in probes.iter().filter(|probe| !self.shared.contains(&probe.agent)) {
             let name = self.name(probe.agent);
             let expected = &self.replayed[&probe.agent];
-            let tag = self.tag(probe.agent, usize::MAX);
             let how = match probe.instructions {
                 None => "as it was".into(),
                 Some(new) => format!("with instructions `{new}`"),
@@ -1866,7 +1693,7 @@ impl Checker<'_> {
                 Ok(live) => live,
                 Err(error) => {
                     let detail = format!("{name} cannot be resumed {how}: {error}");
-                    found.push(("unresumable", tag, detail));
+                    found.push(("unresumable", detail));
                     continue;
                 }
             };
@@ -1881,19 +1708,18 @@ impl Checker<'_> {
             let open = rules::check(&live.history).1;
             if open > 0 {
                 let detail = format!("{name}, resumed {how}, has {open} calls open");
-                let tag = self.open_tag(probe.agent, usize::MAX).unwrap_or_default();
-                found.push(("resumed-with-open-calls", tag, detail));
+                found.push(("resumed-with-open-calls", detail));
             }
             let repaired = is.len() == was.len() + 1
                 && live.history.last().is_some_and(|m| m.role == Role::Tool);
             let same = is.starts_with(&was) && (is.len() == was.len() || repaired);
             if !same || live.turn != expected.turn {
                 let detail = format!("{name}, resumed {how}, holds {is:?}, journaled {was:?}");
-                found.push(("resumed-differs", tag, detail));
+                found.push(("resumed-differs", detail));
             }
         }
-        for (check, tag, detail) in found {
-            self.broke(check, tag, detail);
+        for (check, detail) in found {
+            self.broke(check, "", detail);
         }
     }
 }
@@ -1906,12 +1732,14 @@ fn how<T>(outcome: &Outcome<T>) -> &'static str {
     }
 }
 
-/// How `live` differs from what `records` replay to, and its turn, which is of the moment, from
-/// `latest`. If `excused`, the records of the last append may be missing from it.
+/// How `live` differs from what `records` replay to, or its turn, which is of the moment, from that
+/// of anything between them and `latest`. If `excused`, the records of the last append may be
+/// missing from it.
 fn differs(live: &Live, records: &[&Stored], latest: &[&Stored], excused: bool) -> Option<String> {
     let whole = replay(records.iter().copied());
     let turn = replay(latest.iter().copied()).turn;
-    let turns = turn == live.turn || excused && live.turn.checked_add(1) == Some(turn);
+    let turns = (whole.turn..=turn).contains(&live.turn)
+        || excused && live.turn.checked_add(1) == Some(turn);
     let same = |state: &Replayed| {
         texts(&state.history) == texts(&live.history)
             && turns
