@@ -718,10 +718,10 @@ theorem walk_durable (hi : i = .written .durable) (hf : s.Fresh i) :
   split
   · rename_i op
     exact ⟨_, _, _, _, .started hi hf hw (.inl rfl), Nat.le_refl _, rfl, by omega,
-      (walk_completed (by simp [landWrite])).weaken (by omega) (by omega)⟩
+      (walk_completed (by simp [landWrite]) (by rw [hi]; rfl)).weaken (by omega) (by omega)⟩
   · rename_i op
     exact ⟨_, _, _, _, .started hi hf hw (.inr rfl), Nat.le_refl _, rfl, by omega,
-      (walk_completed (by simp [landWrite])).weaken (by omega) (by omega)⟩
+      (walk_completed (by simp [landWrite]) (by rw [hi]; rfl)).weaken (by omega) (by omega)⟩
   · rename_i op reply landed
     split
     · rename_i hl

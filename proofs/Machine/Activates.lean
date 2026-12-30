@@ -57,6 +57,7 @@ theorem _root_.Machine.Act.activates (a : Act i n m s h s' h') (g : Sound s)
     refine .inr ⟨p, ⟨hp, rfl, hf, rfl, rfl, rfl, rfl, rfl, .inr ⟨rfl, _, rfl⟩⟩, fun h => ?_⟩
     simpa [h, isDispatch] using k8 p (by simp [hp]) hd'
   all_goals (try cases ‹Lost _ _ _ _›)
+  all_goals try (rcases ‹i = .drop _ ∨ i = .returned› with rfl | rfl <;> cases hd; done)
   all_goals (try forms)
   all_goals
     unfold Active

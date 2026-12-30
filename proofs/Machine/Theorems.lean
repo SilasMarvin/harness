@@ -4,6 +4,7 @@ import Machine.Before
 import Machine.Calls
 import Machine.Carried
 import Machine.Cleared
+import Machine.Concluding
 import Machine.Deliveries
 import Machine.Ends
 import Machine.Finishes
@@ -24,7 +25,8 @@ import Machine.Window
 
 The theorems about the translated `step`, for every run: any inputs whatsoever, one after the other,
 from `State::new`. The other files of this directory hold the proofs; to know what is proved, read
-`Io`, `Trace`, `Asks`, `Outstanding`, `Interrupts`, `Drops`, `Turns`, `View` and this file.
+`Io`, `Trace`, `Asks`, `Outstanding`, `Interrupts`, `Drops`, `Turns`, `Verdicts`, `View` and this
+file.
 -/
 
 open Aeneas Aeneas.Std Result
@@ -794,5 +796,43 @@ theorem dropped_reply_answers_first (r : Run keepParked run g) (b : Bounded (Vie
     exact (l.log _ event rest' (by simpa using w') next hlt o' hb).imp id
       fun k => k past items mid call rfl ⟨reply, h, hc⟩
   · exact absurd ⟨_, h, by simp, rfl⟩ (h1.2 (.effect (.write items)) (h2 ▸ by simp))
+
+/-- What the reply to an operation says. It is one of these:
+
+- `Dropped`, once the policy dropped the operation or returned.
+- `Closed`, if it is refused as it is asked for, or the policy returned.
+- `Journal`, if a write failed, and then none of the following.
+- Its own result, if it is a push, a checkpoint, or a dispatch that started no call.
+- Of the stop, the interrupt and its own result the first that applied when its end was decided.
+  Nothing that came after that changes the reply, but for a failed write. -/
+theorem reply_names (r : Run keepParked run g) (b : Bounded (View.log run))
+    {past rest : List Event} {op : Nat} {reply : Reply} {request : Request}
+    (e : View.log run = past ++ .effect (.reply op reply) :: rest)
+    (o : Operation (View.log run) op request) :
+    reply = .error .dropped ∧ (.input (.drop op) ∈ past ∨ .input .returned ∈ past) ∨
+    reply = .error .closed ∧ (JustAsked past op request ∨ .input .returned ∈ past) ∨
+    reply = .error .journal ∧ Failed past ∨
+    ¬ Failed past ∧
+      (request.isWrite = true ∧ reply.isOwn = true ∨
+      (∃ max, request = .dispatch max) ∧ (∀ call, .effect (.startCall op call) ∉ past) ∧
+        reply.isOwn = true ∨
+      ∃ before after, past = before ++ after ∧ Decided before after op ∧
+        Names before op reply) := by
+  have k := (r.model (P := State.Concluding) b (.new _) fun _ _ k c p => p.step k.good c).2
+  have h := k.decides.log past op reply rest (by simpa using e)
+  have back : ∀ {j : Input}, brought past op = some j → j = .begin op request := fun h => by
+    have := o.1
+    rw [e, brought_more h] at this
+    simpa using this
+  rcases h with ⟨j, h1, h2⟩ | ⟨q, h1, h⟩
+  · exact absurd (back h1) (h2 request)
+  obtain rfl : q = request := by simpa using back h1
+  rcases h with h | h | h | ⟨nf, h | h⟩
+  · exact .inl h
+  · exact .inr (.inl h)
+  · exact .inr (.inr (.inl h))
+  · refine .inr (.inr (.inr ⟨nf, ?_⟩))
+    exact h.imp id fun h => .inr h.2
+  · exact .inr (.inr (.inr ⟨nf, .inr (.inl h)⟩))
 
 end Machine

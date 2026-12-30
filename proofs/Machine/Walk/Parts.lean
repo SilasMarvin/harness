@@ -53,27 +53,41 @@ theorem endOp_of (hd : s.dropped = false) (op : Nat) (r : Reply) :
 
 /-! ### Stopping work -/
 
-theorem walk_tell {op : Nat} {ms : List Msg} {b : Option Nat} {r : Reply} (hr : r.bare = true) :
+theorem walk_tell {op : Nat} {ms : List Msg} {b : Option Nat} {r : Reply} (hr : r.bare = true)
+    (hi : i.decides op = false := by simp only [*, Input.decides]) :
     Acts i 0 0 s (some ⟨op, ms, q, b⟩) (s.tell op r) none :=
-  (Act.tell r (Reply.bare_plain hr) (.bare hr)).one
+  (Act.tell r (Reply.bare_plain hr) (.bare hr hi)).one
+
+/-- The policy dropped the operation. -/
+theorem walk_dropped {op : Nat} {ms : List Msg} {b : Option Nat} (hi : i.drops = true) :
+    Acts i 0 0 s (some ⟨op, ms, q, b⟩) (s.tell op (.error .dropped)) none :=
+  (Act.tell _ rfl (.dropping hi)).one
+
+/-- The turn of the operation came, or it is over. -/
+theorem walk_judged {op : Nat} {ms : List Msg} {b : Option Nat} {r : Reply} (hr : r.plain = true)
+    (hi : i.goesOn = true ∨ i.ends op)
+    (hp : r = .ok .completed → s.phase ≠ .new ∧ s.phase ≠ .starting) (hj : s.Judges q r) :
+    Acts i 0 0 s (some ⟨op, ms, q, b⟩) (s.tell op r) none :=
+  (Act.tell r hr (.judge hi hp hj)).one
 
 /-- `Closed` answers what the input asks for, but no wait for input that would miss an interrupt. -/
 theorem walk_closed {op : Nat} {ms : List Msg} {b : Option Nat} (hi : i.ticket = some op)
     (hc : ¬ s.Missed i op) :
     Acts i 0 0 s (some ⟨op, ms, q, b⟩) (s.tell op (.error .closed)) none :=
-  (Act.tell _ rfl ⟨fun _ => ⟨hi, hc⟩, by simp, by simp⟩).one
+  (Act.tell _ rfl (.of (fun _ => ⟨hi, hc⟩) (by simp) (by simp) (.inr ⟨rfl, by simp [hi]⟩))).one
 
 /-- `Completed` is said once the agent runs. -/
 theorem walk_completed {op : Nat} {ms : List Msg} {b : Option Nat}
-    (hp : s.phase ≠ .new ∧ s.phase ≠ .starting) :
+    (hp : s.phase ≠ .new ∧ s.phase ≠ .starting) (hi : i.decides op = false) :
     Acts i 0 0 s (some ⟨op, ms, q, b⟩) (s.tell op (.ok .completed)) none :=
-  (Act.tell _ rfl ⟨by simp, fun _ => hp, by simp⟩).one
+  (Act.tell _ rfl (.of (by simp) (fun _ => hp) (by simp) (.inl hi))).one
 
 /-- `Ignored` answers the interrupt that the input brought. -/
 theorem walk_ignored {op : Nat} {ms : List Msg} {b : Option Nat} (hi : i.isInterrupt = true)
     (ht : i.ticket = some op) :
     Acts i 0 0 s (some ⟨op, ms, q, b⟩) (s.tell op (.ok .ignored)) none :=
-  (Act.tell _ rfl ⟨by simp, by simp, fun _ => ⟨hi, ht⟩⟩).one
+  (Act.tell _ rfl (.of (by simp) (by simp) (fun _ => ⟨hi, ht⟩)
+    (.inl (by cases i <;> simp [Input.isInterrupt] at hi; all_goals rfl)))).one
 
 theorem walk_abort {cause : Cause} (hc : s.Halts cause) : Acts i 0 0 s none (s.abort cause) none :=
   ((Act.abortOp cause hc).one.then (Act.abortSamples (s := s.abortOp cause) cause hc).one).then
@@ -222,12 +236,13 @@ theorem walk_report (k : Sound s) {op : Nat} {ms : List Msg} {b : Option Nat} {t
     (hs : s.stop = none) (ho : s.op = .none)
     (hi : s.interrupt.isSome) (ht : text = true → s.history.opened = [] ∧
         s.history.turns ≠ maxTurns)
-    (hb : b = none ∨ b = s.interrupt.map (·.op)) :
+    (hb : b = none ∨ b = s.interrupt.map (·.op))
+    (hq : q.any Request.isAside = false := by rfl) :
     Acts i 0 0 s (some ⟨op, ms, q, b⟩) (s.report op text) none := by
   obtain ⟨interrupt, hi⟩ := Option.isSome_iff_exists.mp hi
   rw [report_some hi]
   exact (Act.report (h := ⟨op, ms, q, b⟩) text hd hp hf hs ho (k.undropped ho) hi ht
-    (by simpa [hi] using hb)).one
+    ⟨by simpa [hi] using hb, hq⟩).one
 
 theorem walk_receive {op : Nat} {ms : List Msg} {how : Receive}
     (hi : i = .receive op how) :

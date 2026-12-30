@@ -50,8 +50,9 @@ inputs given and the effects returned, which [`Machine/Io.lean`](Machine/Io.lean
 kernel asks of the driver, which is in [`Machine/Asks.lean`](Machine/Asks.lean), what of that was
 answered, which is in [`Machine/Outstanding.lean`](Machine/Outstanding.lean), of interrupts, which
 is in [`Machine/Interrupts.lean`](Machine/Interrupts.lean), of dropped dispatches and calls to the
-model, which is in [`Machine/Drops.lean`](Machine/Drops.lean), and when an operation begins and what
-it does, which is in [`Machine/Turns.lean`](Machine/Turns.lean).
+model, which is in [`Machine/Drops.lean`](Machine/Drops.lean), when an operation begins and what it
+does, which is in [`Machine/Turns.lean`](Machine/Turns.lean), and what its reply says and when that
+was decided, which is in [`Machine/Verdicts.lean`](Machine/Verdicts.lean).
 
 | | Theorems |
 |---|---|
@@ -81,6 +82,7 @@ it does, which is in [`Machine/Turns.lean`](Machine/Turns.lean).
 | A stopped agent ends. While something it asked for is outstanding, some input answers it. The driver can give no more such answers than it was asked for things before the stop and `asks_bounded` allows after it. Once nothing is outstanding and the policy has returned or never ran, an agent that wrote anything is over | `stopped_ends` |
 | Operations run one at a time, in the order in which the policy began them, but for samples, which may run together. Once an operation shows that it has begun, by its chain, a call, a write of its messages or its reply, each one before it was answered, and nothing more is done for that one. Only the usage of a sample may be recorded later | `one_at_a_time` |
 | The calls of a dropped dispatch, and those that the reply of a dropped call to the model asks for, are answered before an operation begins that was asked for later: the answer is durable by then. A failed write is the exception, and for a dispatch a shutdown, which leaves parked calls open | `dropped_answers_first`, `dropped_reply_answers_first` |
+| The reply to an operation names the first of these that applied when its end was decided: the stop, the interrupt, its own result. That is when its chain ended, when its calls had and what they returned was durable, or when its turn came if it started nothing. What comes later changes the reply only if it is a failed write: then the reply is `Journal`. A push, a checkpoint and a dispatch that starts no call always get their own result. `Dropped` is said once the policy dropped the operation or returned, `Closed` if the operation is refused as it is asked for, or the policy returned | `reply_names` |
 
 The hypotheses of `stopped_ends` are the driver's part: that it goes on answering, and that the
 policy returns. The kernel cannot make either happen. An answer to a write is `Written`, to a chain
@@ -125,7 +127,7 @@ reaches it.
 | `History/Examples.lean` | Small legal and illegal journals, to check the rules by |
 | `History/Model.lean`, `History/Exact.lean` | The kernel's history over plain lists, and the proof that it keeps the rules |
 | `History/Loops.lean`, `History/Refine.lean`, `History/Replay.lean` | The proof that each translated function returns what the model does |
-| `Machine/Io.lean`, `Machine/Trace.lean`, `Machine/Asks.lean`, `Machine/Outstanding.lean`, `Machine/Interrupts.lean`, `Machine/Drops.lean`, `Machine/Turns.lean` | The inputs and effects of a run, and what a log of them says |
+| `Machine/Io.lean`, `Machine/Trace.lean`, `Machine/Asks.lean`, `Machine/Outstanding.lean`, `Machine/Interrupts.lean`, `Machine/Drops.lean`, `Machine/Turns.lean`, `Machine/Verdicts.lean` | The inputs and effects of a run, and what a log of them says |
 | `Machine/View.lean` | How a value of the translated types reads as one of the model's |
 | `Machine/Theorems.lean` | The theorems about the code |
 | `Machine/Model.lean` | The state machine over plain lists, with a log of what passed |
@@ -161,6 +163,7 @@ reaches it.
 | `Machine/Activates.lean`, `Machine/Drives.lean` | When the turn of an operation comes, and what each action does to those there are |
 | `Machine/Sequence.lean` | Why operations run one after the other |
 | `Machine/Before.lean` | Why the calls of a dropped operation are answered before the next one begins |
+| `Machine/Speaks.lean`, `Machine/Reasons.lean`, `Machine/Reasoning.lean`, `Machine/Concluding.lean` | Which replies an action gives or puts off, and why each says what applied when it was decided |
 | `Machine/Refine/` | The proof that each translated function returns what the model does |
 | `Check.lean` | The exported theorems, and the check of what they rest on |
 

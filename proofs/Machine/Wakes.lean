@@ -147,7 +147,12 @@ theorem Lingering.act (k : Lingering i s h) (g : Sound s) (hi : i.goesOn = false
   case dropWaiting hd _ _ =>
     intro h4 h5 h6
     have h7 : s.waits ≠ [] := by rintro h; simp [h] at h6
-    exact ⟨(k h4 h5 h7).1, fun hr => by simp [h3 hr] at hd⟩
+    exact ⟨(k h4 h5 h7).1, fun hr => by
+      rcases hd with rfl | rfl <;> cases hr⟩
+  case dropTold hd _ =>
+    intro h4 h5 h6
+    exact ⟨(k h4 h5 h6).1, fun hr => by
+      rcases hd with rfl | rfl <;> cases hr⟩
   case abortSamples =>
     intro h4 h5 h6
     obtain ⟨⟨h7, h8, h9⟩, h10⟩ := k h4 h5 h6
@@ -445,17 +450,17 @@ theorem Placed.receives (k : Placed b i s none) {t : Nat} {how : Receive} (ht : 
   · exact .inr ht
 
 /-- An interrupt the state holds is accepted. -/
-theorem Outside.accepts (k : Outside s) {a : Nat}
-    (h : s.interrupt.map (·.op) = some a ∨ .reported a ∈ s.thens) : Accepted s.log a := by
-  obtain ⟨h1, h2⟩ := k.known a (h.imp id .inr)
-  refine ⟨h1, (k.ledger.answers.owes (t := a) ?_).2, h2⟩
+theorem Vouched.accepts (k : Vouched s) (l : Ledger i s h) {a : Nat}
+    (hs : s.interrupt.map (·.op) = some a ∨ .reported a ∈ s.thens) : Accepted s.log a := by
+  obtain ⟨h1, h2⟩ := k a (hs.imp id .inr)
+  refine ⟨h1, (l.answers.owes (t := a) ?_).2, h2⟩
   simp only [owed, List.mem_append]
-  rcases h with h | h
+  rcases hs with hs | hs
   · refine .inl (.inl (.inr ?_))
-    cases hx : s.interrupt <;> simp [hx] at h ⊢
-    exact h.symm
+    cases hx : s.interrupt <;> simp [hx] at hs ⊢
+    exact hs.symm
   · exact .inl (.inl (.inl (.inl (.inl (.inl (.inl (.inr
-      (List.mem_flatMap.mpr ⟨_, h, by simp⟩))))))))
+      (List.mem_flatMap.mpr ⟨_, hs, by simp⟩))))))))
 
 /-- A report in progress is queued or being written. -/
 theorem Sound.reports (k : Sound s) {x : Nat} (ho : s.op = .reporting x) :
@@ -494,7 +499,8 @@ theorem Wakes.waits (k : Wakes s) (g : Good s) {op : Nat} {how : Receive}
       obtain ⟨h4, h5⟩ := k.behind hc hn
       obtain ⟨x, hx⟩ := Option.isSome_iff_exists.mp h4.1
       exact .inr ⟨h3 hc hp, (k.shut hc).resolve_right (by simp [Ends, hp]),
-        ⟨x.op, k.outside.accepts (.inl (by simp [hx]))⟩, fun h => h5 (k.owing.rests g h).op⟩
+        ⟨x.op, k.outside.known.accepts k.outside.ledger (.inl (by simp [hx]))⟩,
+        fun h => h5 (k.owing.rests g h).op⟩
   · have hn : s.telling ≠ [] := List.ne_nil_of_mem ht
     rcases k.outside.placed.telling op ht with ⟨r, h2⟩ | ⟨h2, hc⟩
     · simp [h2] at hb
@@ -509,7 +515,7 @@ theorem Wakes.waits (k : Wakes s) (g : Good s) {op : Nat} {how : Receive}
       rcases h with h | h | h <;> rw [h] at this <;> simp only [InPhase, idle_iff] at this <;>
         simp_all
     exact ⟨by simp, .inr ⟨rfl, (k.shut hc).resolve_right hp,
-      ⟨x, k.outside.accepts (.inr (g.sound.reports hx))⟩,
+      ⟨x, k.outside.known.accepts k.outside.ledger (.inr (g.sound.reports hx))⟩,
       fun h => hn (k.owing.rests g h).telling⟩⟩
 
 end State
