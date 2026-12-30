@@ -86,7 +86,6 @@ pub enum ServeEnd {
         /// The stop reason, for an [`Error::UnexpectedStop`].
         stop: Option<StopReason>,
         /// The limit, for an [`Error::BudgetExceeded`].
-        #[serde(with = "limit_name")]
         limit: Option<Limit>,
     },
     /// An interrupt stopped it.
@@ -116,31 +115,6 @@ impl ServeEnd {
             _ => {}
         }
         Some(Self::Failed { error: error.to_string(), stop, limit })
-    }
-}
-
-/// A [`Limit`] as the name it displays as.
-mod limit_name {
-    use harness_core::Limit;
-    use serde::Deserialize;
-    use serde::Deserializer;
-    use serde::Serialize;
-    use serde::Serializer;
-
-    pub(super) fn serialize<S: Serializer>(
-        limit: &Option<Limit>,
-        ser: S,
-    ) -> Result<S::Ok, S::Error> {
-        limit.as_ref().map(Limit::to_string).serialize(ser)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Limit>, D::Error> {
-        let named =
-            [Limit::Depth, Limit::LiveAgents, Limit::Tokens, Limit::Turns, Limit::TurnsPerLoop];
-        Ok(Option::<String>::deserialize(de)?.map(|name| {
-            let limit = named.into_iter().find(|limit| limit.to_string() == name);
-            limit.unwrap_or(Limit::Other(name.into()))
-        }))
     }
 }
 
