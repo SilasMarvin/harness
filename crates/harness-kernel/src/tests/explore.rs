@@ -223,6 +223,10 @@ fn waits_beside_a_step() {
     let ended = Input::ModelEnded { op: 2, reply: Some(assistant(&[1])), text: false };
     play(&mut world, [request(2, Request::Step), ended]);
     explore("waits beside a step", &world, menu, 6);
+    let mut world = running(false, vec![user()]);
+    let ended = Input::ModelEnded { op: 2, reply: Some(assistant(&[1])), text: false };
+    play(&mut world, [request(2, Request::Call), ended, DURABLE, Input::CloseInbox]);
+    explore("waits after a call, the inbox closed", &world, menu, 6);
 }
 
 #[test]

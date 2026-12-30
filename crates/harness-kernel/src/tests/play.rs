@@ -71,10 +71,10 @@ pub fn choices(world: &World, menu: &Menu) -> Vec<Input> {
         let op = *op;
         if matches!(world.asked.get(&op).map(|a| &a.want), Some(Want::Op(Request::Context))) {
             next.push(Input::ContextEnded { op, end: ContextEnd::Failed });
+            let end = ContextEnd::Replace(vec![user(), assistant(&[])]);
+            next.push(Input::ContextEnded { op, end });
             if !aborted {
                 next.push(Input::ContextEnded { op, end: ContextEnd::Same });
-                let end = ContextEnd::Replace(vec![user(), assistant(&[])]);
-                next.push(Input::ContextEnded { op, end });
                 next.push(Input::ContextEnded { op, end: ContextEnd::Replace(vec![]) });
             }
         } else {
@@ -103,6 +103,7 @@ pub fn choices(world: &World, menu: &Menu) -> Vec<Input> {
             let mut begin = |request| next.push(Input::Begin { op, request });
             if menu.ops {
                 begin(Request::Push(vec![user()]));
+                begin(Request::Push(vec![]));
                 begin(Request::Call);
                 begin(Request::Context);
                 begin(Request::Checkpoint(vec![user()]));
@@ -191,6 +192,7 @@ fn noise(world: &World) -> Vec<Input> {
         Input::Park { op, dispatch: op, call: 1 },
         Input::Unpark { op, dispatch: op, call: 1 },
         Input::InterruptDelivery { op, delivery: 9, note: None },
+        Input::InterruptDelivery { op, delivery: 1, note: Some(assistant(&[])) },
         Input::Interrupt { op, note: Some(assistant(&[])) },
         Input::Interrupt { op, note: Some(Message { uses: vec![1], ..user() }) },
         Input::ChildrenClosed,

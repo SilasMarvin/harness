@@ -76,6 +76,18 @@ fn a_model_reply_that_breaks_a_rule_fails_the_call_and_is_not_journaled() {
 }
 
 #[test]
+fn a_call_that_would_overflow_the_turns_is_refused() {
+    let messages = vec![user()];
+    let turns = u32::MAX;
+    let last = Checkpoint { messages, turns, reply: false, interrupted: false };
+    let mut state = State::new(false);
+    let journal = vec![Entry::Checkpoint(last)];
+    feed(&mut state, [Input::Resume { op: 1, journal, seed: vec![] }, DURABLE]);
+    let refused = [reply(2, invalid(0, Rule::TurnOverflow))];
+    assert_eq!(step(&mut state, begin(2, Request::Call)), refused);
+}
+
+#[test]
 fn a_seed_that_breaks_a_rule_is_refused_by_its_position() {
     let mut state = State::new(false);
     let seed = vec![assistant(&[1]), tool(&[1]), tool(&[1])];
@@ -97,6 +109,17 @@ fn a_stop_keeps_what_a_call_returned_and_is_what_the_dispatch_reports() {
     let second = result(2, Source::Cancelled);
     assert_eq!(step(&mut state, DURABLE), [Effect::Write(vec![second])]);
     assert_eq!(step(&mut state, DURABLE), [reply(2, Err(Error::Stopped(cause)))]);
+}
+
+#[test]
+fn a_dispatch_with_nothing_to_answer_is_done_whatever_stopped_the_agent() {
+    let mut stopped = running(false, vec![user()]);
+    step(&mut stopped, Input::Stop(Cause::Cancelled));
+    let mut interrupted = running(false, vec![user()]);
+    step(&mut interrupted, Input::Interrupt { op: 2, note: None });
+    for mut state in [stopped, interrupted] {
+        assert_eq!(step(&mut state, begin(3, Request::Dispatch { max: 1 })), [reply(3, DONE)]);
+    }
 }
 
 #[test]
@@ -646,6 +669,19 @@ fn the_first_cut_sample_told_ends_the_telling() {
         (begin(8, Request::Call), vec![report(7)]),
     ];
     expect(&mut state, script);
+}
+
+/// Sample 2, cut by the first interrupt, still runs when all who were to be told of the second are
+/// dropped.
+#[test]
+fn a_sample_an_earlier_interrupt_cut_is_not_to_be_told_of_a_later_one() {
+    let mut state = running(false, vec![user()]);
+    let again = |op| Input::Interrupt { op, note: None };
+    let sample = |op| begin(op, Request::Sample);
+    feed(&mut state, [sample(2), again(3), sample(4), DURABLE]);
+    feed(&mut state, [again(5), sample(6), Input::Drop(6)]);
+    assert_eq!(step(&mut state, DURABLE), [reply(5, Ok(Outcome::Reported))]);
+    assert_eq!(step(&mut state, again(7)), []);
 }
 
 #[test]
