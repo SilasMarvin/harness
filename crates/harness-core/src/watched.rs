@@ -129,8 +129,10 @@ impl Signal {
 ///
 /// Core waits on `signal`, never on a token it gives out. A [`CancellationToken`] wakes whoever
 /// waits on its children while it holds its own lock (`cancel` in tokio-util 0.7.18), so a waker
-/// that panics there poisons that lock: the children not told yet are never cancelled, and any
-/// further use of the token panics.
+/// that drops another of its children there deadlocks, and one that panics poisons that lock: the
+/// children not told yet are never cancelled, and any further use of the token panics. Tokens with
+/// no parent in common would not share a lock, but nothing tells when the last handle of one is
+/// dropped, so a list of them would grow for as long as the call runs.
 #[derive(Default)]
 pub(crate) struct Stop {
     signal: Signal,

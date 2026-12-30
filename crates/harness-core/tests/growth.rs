@@ -9,6 +9,7 @@ use std::alloc::System;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicIsize;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
 
 use async_trait::async_trait;
@@ -32,6 +33,7 @@ use harness_core::ModelParams;
 use harness_core::ModelRequest;
 use harness_core::NoopJournal;
 use harness_core::Outcome;
+use harness_core::Policy;
 use harness_core::Provider;
 use harness_core::ProviderEvent;
 use harness_core::Record;
@@ -217,10 +219,8 @@ impl CustomEvent for Mark {
 
 /// The agent never has a moment without a write to make, and gives up every other sample as its
 /// reply is being written.
-#[test]
-fn samples_leave_nothing_behind_while_the_agent_always_writes() {
-    const ROUNDS: usize = 1_000;
-    let grown = growth_with(Arc::new(Slow), ROUNDS, |marks| {
+fn growth_while_writing(rounds: usize, agent: impl Fn(Arc<dyn Policy>) -> Agent) -> f64 {
+    growth_with(Arc::new(Slow), rounds, |marks| {
         let samples = policy(move |session| {
             let marks = marks.clone();
             async move {
@@ -231,7 +231,7 @@ fn samples_leave_nothing_behind_while_the_agent_always_writes() {
                     }
                 }));
                 let samples = async {
-                    for round in 0..=ROUNDS {
+                    for round in 0..=rounds {
                         let request = ModelRequest {
                             messages: Vec::new(),
                             tools: Vec::new(),
@@ -239,7 +239,7 @@ fn samples_leave_nothing_behind_while_the_agent_always_writes() {
                         };
                         let polls = if round % 2 == 0 { usize::MAX } else { 6 };
                         drop_after(polls, session.sample(request)).await.transpose()?;
-                        if round == 100 || round == ROUNDS {
+                        if round == 100 || round == rounds {
                             marks.lock().unwrap().push(LIVE.load(Relaxed));
                         }
                     }
@@ -252,7 +252,20 @@ fn samples_leave_nothing_behind_while_the_agent_always_writes() {
             }
             .boxed()
         });
-        Agent::new(Arc::new(Streams), samples)
+        agent(samples)
+    })
+}
+
+#[test]
+fn samples_leave_nothing_behind_while_the_agent_always_writes() {
+    let grown = growth_while_writing(1_000, |samples| Agent::new(Arc::new(Streams), samples));
+    assert!(grown < 8.0, "each sample leaves {grown} bytes");
+}
+
+#[test]
+fn tool_uses_of_samples_leave_nothing_behind_while_the_agent_always_writes() {
+    let grown = growth_while_writing(5_000, |samples| {
+        Agent::new(common::provider([]), samples).layer_model(Arc::new(Classifies::default()))
     });
     assert!(grown < 8.0, "each sample leaves {grown} bytes");
 }
@@ -297,4 +310,75 @@ fn detached_agents_that_spawn_the_next_leave_nothing_behind() {
         (LIVE.load(Relaxed) - before) as f64 / ROUNDS as f64
     });
     assert!(grown < 100.0, "each agent leaves {grown} bytes");
+}
+
+/// Answers every call with a tool use that has an id of its own, as a structured answer does.
+#[derive(Default)]
+struct Classifies(AtomicUsize);
+
+#[async_trait]
+impl Middleware<ModelCall> for Classifies {
+    async fn handle(&self, _: ModelCallReq, _: Next<ModelCall>) -> harness_core::Result<Outcome> {
+        let id = format!("toolu_{:024}", self.0.fetch_add(1, Relaxed));
+        let input = serde_json::json!({"label": "ok"});
+        let answer = ToolUse { id, name: "classify".into(), input };
+        let message = Message::new(Role::Assistant, vec![Block::from(answer)]);
+        Ok(Outcome::new(Arc::new(message), StopReason::ToolUse, Usage::default()))
+    }
+}
+
+/// A sample never enters the history, so an agent that samples for as long as it lives holds
+/// nothing of the replies it dropped.
+#[test]
+fn samples_answered_with_a_tool_use_leave_nothing_behind() {
+    const ROUNDS: usize = 5_000;
+    let grown = growth(ROUNDS, |marks| {
+        let samples = policy(move |session| {
+            let marks = marks.clone();
+            async move {
+                let request = ModelRequest {
+                    messages: session.history().to_vec(),
+                    tools: Vec::new(),
+                    params: ModelParams::default(),
+                };
+                session.sample(request.clone()).await?;
+                marks.lock().unwrap().push(LIVE.load(Relaxed));
+                for _ in 0..ROUNDS {
+                    session.sample(request.clone()).await?;
+                }
+                marks.lock().unwrap().push(LIVE.load(Relaxed));
+                Ok(Arc::new(Message::assistant("done")))
+            }
+            .boxed()
+        });
+        Agent::new(common::provider([]), samples).layer_model(Arc::new(Classifies::default()))
+    });
+    assert!(grown < 8.0, "each sample leaves {grown} bytes");
+}
+
+/// Nothing is written for a message that is refused.
+#[test]
+fn refused_tool_uses_leave_nothing_behind() {
+    const ROUNDS: usize = 5_000;
+    let grown = growth(ROUNDS, |marks| {
+        let pushes = policy(move |session| {
+            let marks = marks.clone();
+            async move {
+                for round in 0..=ROUNDS {
+                    let id = format!("toolu_{round:024}");
+                    let call = ToolUse { id, name: "ok".into(), input: serde_json::json!({}) };
+                    let twice = vec![Block::from(call.clone()), Block::from(call)];
+                    let pushed = session.push(Message::new(Role::Assistant, twice)).await;
+                    assert!(pushed.is_err(), "two of its tool uses share an id");
+                    if round == 0 || round == ROUNDS {
+                        marks.lock().unwrap().push(LIVE.load(Relaxed));
+                    }
+                }
+                Ok(Arc::new(Message::assistant("done")))
+            }
+            .boxed()
+        });
+        Agent::new(common::provider([]), pushes)
+    });
+    assert!(grown < 8.0, "each refused message leaves {grown} bytes");
 }

@@ -18,6 +18,7 @@ use crate::ask::request;
 use crate::content::Content;
 use crate::content::text_content;
 use crate::depth::MAX_DEPTH;
+use crate::depth::checked_content;
 use crate::depth::dismantle;
 use crate::depth::fits;
 use crate::depth::to_value;
@@ -282,9 +283,15 @@ impl Cx {
     /// only work derived from it, never the agent or the call. Cancel an agent with
     /// [`cancel`](Self::cancel).
     ///
-    /// Tokio's tasks and the combinators of `futures` wait on it safely. A hand-written waker must
-    /// not panic when a token wakes it: the other tokens of the same call may then never be
-    /// cancelled, and dropping one of those may panic.
+    /// Tokio's tasks and the combinators of `futures` wait on it safely. The tokens given out for
+    /// one call, or for the agent, share a lock that is held while they wake those who wait. So
+    /// what a hand-written waker does when a token wakes it is limited:
+    ///
+    /// - If it polls its task on the spot, that may use the token it waited on, and call into core,
+    ///   for a new token too. It deadlocks if it drops another token of the same call given out
+    ///   before, or uses one in any other way.
+    /// - It must not panic: the other tokens of the call may then never be cancelled, and dropping
+    ///   one of those may panic.
     pub fn cancel_token(&self) -> CancellationToken {
         self.stop.token()
     }
@@ -351,8 +358,9 @@ impl Cx {
 
     /// Send `content` to agent or endpoint `to`, attributed to this agent, and return its id among
     /// the deliveries `to` accepted. Fails with [`Error::Unreachable`] when nothing at `to` accepts
-    /// deliveries.
+    /// deliveries, and with [`Error::Failed`] for content that nests more than 127 levels deep.
     pub fn send(&self, to: AgentId, content: Content) -> Result<DeliveryId> {
+        let content = checked_content(content, "the content")?;
         self.runtime().router.deliver(to, Delivery::new(self.agent_id(), content))
     }
 
@@ -372,23 +380,21 @@ impl Cx {
     /// call and never enters this agent's inbox. Closing this agent's inbox does not affect a
     /// request in flight. Dropping the future withdraws the request, whose answer is then refused.
     ///
-    /// Fails with [`Error::NoReply`] if the recipient stops without replying,
-    /// [`Error::ErrorReply`] if it answers with [`reply_error`](Self::reply_error),
+    /// Fails with [`Error::NoReply`] if the recipient stops without replying or drops the request
+    /// unanswered, [`Error::ErrorReply`] if it answers with [`reply_error`](Self::reply_error),
     /// [`Error::TimedOut`] once `timeout` expires, [`Error::Cancelled`] if this agent is
     /// cancelled, and [`Error::Closed`] if this agent finishes first. A reply that arrives after
     /// the request failed is refused, and its sender's `reply` fails with
     /// [`Error::RequestWithdrawn`]. Fails at once with [`Error::RequestToSelf`] when `to` is this
-    /// agent, and with [`Error::RequestCycle`] when it would close a cycle of waiting agents, as
-    /// that error defines waiting.
+    /// agent, with [`Error::RequestCycle`] when it would close a cycle of waiting agents, as that
+    /// error defines waiting, and with [`Error::Failed`] for content that nests more than 127
+    /// levels deep.
     pub async fn request(
         &self,
         to: AgentId,
         content: Content,
         timeout: Duration,
     ) -> Result<Delivery> {
-        if to == self.agent_id() {
-            return Err(Error::RequestToSelf);
-        }
         let id = self.agent_id();
         let blocks = AGENT_TASK.try_with(|agent| *agent == id).unwrap_or(false);
         let me = Requester::Agent { driver: &self.inner.driver, blocks };
@@ -396,7 +402,9 @@ impl Cx {
     }
 
     /// Answer `to` with `content`. Fails with [`Error::NotARequest`] if its sender did not ask for
-    /// a reply and [`Error::RequestWithdrawn`] if the sender has stopped waiting.
+    /// a reply, [`Error::RequestWithdrawn`] if the sender has stopped waiting, and
+    /// [`Error::Failed`], leaving the request to be answered, for content that nests more than 127
+    /// levels deep.
     pub fn reply(&self, to: &Delivery, content: Content) -> Result<()> {
         reply(self.agent_id(), to, Ok(content))
     }
@@ -406,7 +414,7 @@ impl Cx {
     ///
     /// Replying with the error of work that [`Error::Cancelled`] or [`Error::ShutDown`] stopped
     /// gives the requester an `ErrorReply` holding it; without the reply it fails with
-    /// [`Error::NoReply`] once this agent finishes.
+    /// [`Error::NoReply`] once `to` is dropped or this agent finishes.
     pub fn reply_error(&self, to: &Delivery, error: Error) -> Result<()> {
         reply(self.agent_id(), to, Err(error))
     }
@@ -518,7 +526,9 @@ impl Cx {
     /// As for any tool call, a panic fails the call and sub-agents the tool spawns end with the
     /// call. Fails with [`CancelCause::Cancelled`](crate::CancelCause::Cancelled) as soon as the
     /// agent is cancelled or the call this `Cx` belongs to ends, and that call waits for the
-    /// returned future to finish or be dropped, even when it runs on a task of its own.
+    /// returned future to finish or be dropped, even when it runs on a task of its own. A tool that
+    /// fails with [`ToolError::Cancelled`] while neither has happened, as with the shutdown of
+    /// another harness, fails the call with [`ToolError::Failed`].
     pub async fn invoke_tool(
         &self,
         tools: Arc<ToolSet>,
@@ -567,8 +577,15 @@ impl Cx {
         };
         let req = ToolCallReq { id, name: name.to_string(), input, tools, cx };
         let result = run_tool_chain(&stop, self.inner.facts.tool_chain.clone(), req).await;
+        let stopped = stop.signal().is_fired() || driver.stop_cause().is_some();
         scope.close().await;
-        let result = checked_value(result);
+        let result = match checked_value(result) {
+            // It is what the tool heard of another agent or harness.
+            Err(ToolError::Cancelled(cause)) if !stopped => {
+                Err(ToolError::message(Error::from(cause)))
+            }
+            result => result,
+        };
         completed.finish(&result);
         result
     }

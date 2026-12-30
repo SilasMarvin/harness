@@ -36,7 +36,9 @@
 //! }
 //! ```
 
+use std::mem::Discriminant;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -49,6 +51,7 @@ use crate::driver::Under;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
+use crate::foreign::Shared;
 use crate::harness::LiveReservation;
 use crate::harness::RuntimeShared;
 use crate::lineage::Lineage;
@@ -92,10 +95,13 @@ pub trait Terminal<Op: Operation>: Send + Sync {
 /// The remainder of a middleware chain. Cheap to clone, so a middleware can retry by running a
 /// clone more than once.
 pub struct Next<Op: Operation> {
-    chain: Arc<[Arc<dyn Middleware<Op>>]>,
+    chain: Arc<[Layer<Op>]>,
     index: usize,
-    terminal: Arc<dyn Terminal<Op>>,
+    terminal: Shared<dyn Terminal<Op>>,
 }
+
+/// One layer of a chain.
+pub(crate) type Layer<Op> = Shared<dyn Middleware<Op>>;
 
 impl<Op: Operation> Clone for Next<Op> {
     fn clone(&self) -> Self {
@@ -106,7 +112,11 @@ impl<Op: Operation> Clone for Next<Op> {
 impl<Op: Operation> Next<Op> {
     /// A chain that runs `chain` outermost-first, then `terminal`.
     pub fn new(chain: Arc<[Arc<dyn Middleware<Op>>]>, terminal: Arc<dyn Terminal<Op>>) -> Self {
-        Self { chain, index: 0, terminal }
+        Self::of(chain.iter().cloned().map(Layer::new), terminal)
+    }
+
+    fn of(layers: impl Iterator<Item = Layer<Op>>, terminal: Arc<dyn Terminal<Op>>) -> Self {
+        Self { chain: layers.collect(), index: 0, terminal: Shared::new(terminal) }
     }
 
     /// Run the rest of the chain on `input`.
@@ -123,11 +133,11 @@ impl<Op: Operation> Next<Op> {
 
 /// Runtime-level middleware wraps per-agent middleware.
 pub(crate) fn compose<Op: Operation>(
-    runtime: &[Arc<dyn Middleware<Op>>],
-    agent: &[Arc<dyn Middleware<Op>>],
+    runtime: &[Layer<Op>],
+    agent: &[Layer<Op>],
     terminal: Arc<dyn Terminal<Op>>,
 ) -> Next<Op> {
-    Next::new(runtime.iter().chain(agent).cloned().collect(), terminal)
+    Next::of(runtime.iter().chain(agent).cloned(), terminal)
 }
 
 /// Spawning an agent.
@@ -160,6 +170,8 @@ pub struct SpawnReq {
     pub(crate) under: Option<Under>,
     pub(crate) runtime: Arc<RuntimeShared>,
     pub(crate) live: LiveReservation,
+    /// The kind of error the start itself fails with.
+    pub(crate) failed: Arc<OnceLock<Discriminant<Error>>>,
 }
 
 impl SpawnReq {

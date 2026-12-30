@@ -18,6 +18,7 @@ use crate::content::ToolUse;
 use crate::cx::Cx;
 use crate::depth::checked_message;
 use crate::depth::checked_messages;
+use crate::depth::checked_request;
 use crate::driver::Asked;
 use crate::driver::Body;
 use crate::driver::CallScope;
@@ -29,6 +30,7 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::event::DeliveryDropped;
 use crate::event::DropReason;
+use crate::foreign::Shared;
 use crate::journal::Record;
 use crate::mailbox::Delivery;
 use crate::middleware::ContextUpdate;
@@ -65,7 +67,7 @@ use crate::watched::Stop;
 /// reported.
 pub struct Session {
     cx: Cx,
-    provider: Arc<dyn Provider>,
+    provider: Shared<dyn Provider>,
     params: ModelParams,
     context_chain: Next<ContextUpdate>,
     model_chain: Next<ModelCall>,
@@ -89,7 +91,7 @@ pub struct HistorySnapshot {
 impl Session {
     pub(crate) fn new(
         cx: Cx,
-        provider: Arc<dyn Provider>,
+        provider: Shared<dyn Provider>,
         params: ModelParams,
         context_chain: Next<ContextUpdate>,
         model_chain: Next<ModelCall>,
@@ -383,7 +385,7 @@ impl Session {
     /// tool uses that [`dispatch`](Self::dispatch) has not answered, and with [`Error::Failed`],
     /// appending nothing, for a reply that would leave the history invalid: it is not an assistant
     /// message, two of its tool uses share an id, it holds a tool result, or it nests more than 127
-    /// levels deep.
+    /// levels deep. A request that nests deeper than that fails it before the model is called.
     ///
     /// Dropping the future stops the call. A reply whose write had been asked for is appended
     /// nevertheless, and as nobody has seen its tool uses, they are answered with `cancelled`
@@ -394,6 +396,7 @@ impl Session {
     }
 
     async fn call_model(&self, request: ModelRequest) -> Result<Outcome> {
+        let request = checked_request(request)?;
         let waiting = self.begin(Asked::Call, Vec::new(), Request::Call);
         self.run_model_chain(waiting, request, true).await
     }
@@ -433,13 +436,14 @@ impl Session {
     /// concurrently if wanted, or for a reply that is not part of the history, such as a summary.
     ///
     /// Unlike `call`, it does not require every tool use in `request` to be answered: the
-    /// request need not be the history. It takes only replies that could be appended to one.
+    /// request need not be the history. It takes only requests and replies that `call` would.
     ///
     /// Several samples run together, and any other operation waits for them. An interrupt stops
     /// them all, and each fails with [`Error::Interrupted`] once the interrupt is journaled, which
     /// answers tool uses the history left unanswered. Dropping the future stops the call; one that
     /// has its reply is still journaled and counted.
     pub async fn sample(&self, request: ModelRequest) -> Result<Outcome> {
+        let request = checked_request(request)?;
         let waiting = self.begin(Asked::Sample, Vec::new(), Request::Sample);
         let sampled = self.run_model_chain(waiting, request, false).await;
         self.view.show(self.driver().live());
@@ -462,7 +466,7 @@ impl Session {
         let turn = appends.then(|| self.cx.turn() + 1);
         let (cx, call) = self.cx.for_chain(scope.id(), stop.clone()).for_call();
         self.driver().model_call_started(waiting.op(), call.id(), turn);
-        let req = ModelCallReq { request, provider: self.provider.clone(), turn, cx };
+        let req = ModelCallReq { request, provider: Arc::clone(&self.provider), turn, cx };
         let ended = until_stopped(&stop, self.model_chain.clone().run(req)).await;
         scope.close().await;
         let ended = ended.and_then(|outcome| {
@@ -643,24 +647,14 @@ impl Drop for View {
     }
 }
 
-/// Runs `chain` until `stop` is cancelled. A cancel or an interrupt that `chain` fails with is not
-/// this agent's, which the kernel reports itself, so it is an [`Error::Failed`]: it comes from a
-/// sub-agent the chain joined, or from a token the chain cancelled.
+/// Runs `chain` until `stop` is cancelled. What stops this agent the kernel reports itself.
 async fn until_stopped<T>(stop: &Stop, chain: impl Future<Output = Result<T>>) -> Result<T> {
     let result = tokio::select! {
         biased;
         () = stop.signal().wait() => Err(Error::Cancelled),
         result = chain => result,
     };
-    match result {
-        Err(Error::Cancelled) => Err(Error::Failed(
-            "the call was cancelled, but not by a cancel or an interrupt of its agent".into(),
-        )),
-        Err(Error::Interrupted) => {
-            Err(Error::Failed("the call failed with another agent's interrupt".into()))
-        }
-        result => result,
-    }
+    result.map_err(Error::of_chain)
 }
 
 /// The result of a model call. One a session returns also carries the tools the policy's request

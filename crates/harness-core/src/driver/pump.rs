@@ -245,16 +245,22 @@ impl Driver {
     }
 
     /// The append of `batch` ended with `result`. Subscribers get its events before anyone else
-    /// can learn that it is durable, or see what it changes. With the last of them, the agent's id
-    /// is free.
+    /// can learn that it is durable. What they then ask of the agent shows what the write changed,
+    /// and with its last event it no longer counts as live and its id is free.
     fn written(&self, batch: Batch, result: Result<()>) {
         self.with(|inner, after| {
             let written = match result {
                 Ok(()) => {
+                    let replaced = inner.apply_changes();
+                    // Before the next write takes what it holds from `given`.
+                    if replaced || inner.has_unused_ids() {
+                        inner.forget_ids();
+                    }
                     if batch.starts {
                         inner.listed = true;
                     } else if inner.finishing {
                         inner.listed = false;
+                        drop(inner.reserved.take());
                     }
                     let publish = |after: &mut After| {
                         for event in batch.events {
@@ -266,10 +272,6 @@ impl Driver {
                         after.release(route);
                     } else {
                         publish(after);
-                    }
-                    if inner.apply_changes() {
-                        // Before the next write takes what it holds from `given`.
-                        inner.forget_ids();
                     }
                     Written::Durable
                 }

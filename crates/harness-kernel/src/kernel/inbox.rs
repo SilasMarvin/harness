@@ -21,19 +21,25 @@ impl State {
         self.queued += 1;
         out.push(Effect::Queued(self.queued));
         for wait in drain(&mut self.waits) {
-            tell(out, wait.op, Ok(Outcome::Ready));
+            self.rouse(wait.op, wait.how, out);
         }
     }
 
     pub(super) fn close_inbox(&mut self, out: &mut Vec<Effect>) {
-        self.inbox_closed = true;
-        // They wait, so nothing is queued.
-        self.end_waits(Error::Closed, out);
+        // Once it is closed, waits are there for the report of an interrupt.
+        if !self.inbox_closed {
+            self.inbox_closed = true;
+            // They wait, so nothing is queued.
+            self.end_waits(Error::Closed, out);
+        }
     }
 
     pub(super) fn end_waits(&mut self, error: Error, out: &mut Vec<Effect>) {
         for wait in self.waits.iter() {
             tell(out, wait.op, Err(error));
+        }
+        if self.waits_for_input() {
+            self.wake();
         }
         self.waits = Vec::new();
     }
@@ -59,22 +65,39 @@ impl State {
         }
     }
 
-    /// End the current work, as the policy is about to wait for input. True if `op` learns of an
-    /// interrupt instead: whoever closed the inbox may interrupt the work that is left, and the
-    /// policy is to hear of it before it reads `Closed` as a clean end.
+    /// End the current work, as the policy is about to wait for input, unless an operation is at
+    /// it. True if `op` learns of an interrupt instead, once nothing else changes the history:
+    /// whoever closed the inbox may interrupt the work that is left, and the policy is to hear of
+    /// it before it reads `Closed` as a clean end.
     fn end_work(&mut self, op: Ticket, out: &mut Vec<Effect>) -> bool {
         if self.is_engaged() {
             return false;
         }
-        if !self.inbox_closed || self.interrupt.is_none() {
-            self.rest(out);
-            return false;
+        if self.keeps_interrupt() {
+            self.waits.push(Wait { op, how: Receive::Ready });
+            return true;
         }
-        if !matches!(self.op, Op::None) {
-            return false;
+        self.rest(out);
+        false
+    }
+
+    /// An interrupt is pending that a wait for input reports.
+    pub(super) fn keeps_interrupt(&self) -> bool {
+        self.inbox_closed && self.interrupt.is_some()
+    }
+
+    /// Report the interrupt to the waits that are there for it, once nothing is in progress.
+    pub(super) fn report_to_waits(&mut self) {
+        if !(self.keeps_interrupt() && matches!(self.op, Op::None)) {
+            return;
         }
-        self.report(op, false);
-        true
+        for wait in drain(&mut self.waits) {
+            if self.interrupt.is_some() {
+                self.report(wait.op, false);
+            } else {
+                self.telling.push(wait.op);
+            }
+        }
     }
 
     fn receive_queued(&mut self, op: Ticket, how: Receive, out: &mut Vec<Effect>) {
@@ -82,9 +105,16 @@ impl State {
             if how == Receive::Take {
                 self.take_delivery(op, out);
             } else {
-                tell(out, op, Ok(Outcome::Ready));
+                // The rest is this wait's now, not that of those told before.
+                if how == Receive::Ready {
+                    self.roused = Vec::new();
+                }
+                self.rouse(op, how, out);
             }
         } else if self.inbox_closed {
+            if how == Receive::Ready {
+                self.wake();
+            }
             tell(out, op, Err(Error::Closed));
         } else if how == Receive::Take {
             tell(out, op, Ok(Outcome::Empty));
@@ -93,10 +123,18 @@ impl State {
         }
     }
 
+    /// Tell a wait that a delivery is queued.
+    fn rouse(&mut self, op: Ticket, how: Receive, out: &mut Vec<Effect>) {
+        if self.resting && how == Receive::Ready {
+            self.roused.push(op);
+        }
+        tell(out, op, Ok(Outcome::Ready));
+    }
+
     /// Take the next delivery, which work then serves: the current work, or new work after a rest.
     pub(super) fn take_delivery(&mut self, op: Ticket, out: &mut Vec<Effect>) {
         self.taken += 1;
-        self.resting = false;
+        self.wake();
         tell(out, op, Ok(Outcome::Took(self.taken)));
         for mark in drain(&mut self.marks) {
             if mark.delivery == self.taken {
@@ -111,7 +149,7 @@ impl State {
     pub(super) fn is_engaged(&self) -> bool {
         let working = match self.op {
             Op::None => false,
-            Op::Reporting => !self.telling.is_empty(),
+            Op::Reporting { .. } => !self.telling.is_empty(),
             _ => !self.dropped,
         };
         working || !self.samples.is_empty() || self.is_asked()
@@ -141,5 +179,18 @@ impl State {
         self.resting = true;
         self.served = self.taken;
         self.forget_interrupt(out);
+    }
+
+    /// The policy goes on, with or without a delivery.
+    pub(super) fn wake(&mut self) {
+        self.resting = false;
+        self.roused = Vec::new();
+    }
+
+    /// The future of a wait was dropped. The last one takes the rest with it.
+    pub(super) fn wake_if_none_waits(&mut self) {
+        if self.roused.is_empty() && !self.waits_for_input() {
+            self.wake();
+        }
     }
 }

@@ -53,6 +53,7 @@ impl State {
         holds!(implies(self.phase == Phase::Over, held.is_empty()), "nothing is owed at the end");
         // Those answered already, whose calls or whose record are still in progress.
         held.extend(self.landed);
+        held.extend(&self.roused);
         held.extend(self.thens().filter_map(|then| match then {
             Then::Sampled { op } if self.samples.iter().all(|s| s.op != *op) => Some(*op),
             _ => None,
@@ -120,7 +121,7 @@ impl State {
             Op::Call { .. } => 2,
             Op::Dispatch { .. } => 3,
             Op::Writing { .. } => 4,
-            Op::Reporting => 5,
+            Op::Reporting { .. } => 5,
         };
         let more = [
             self.failed || self.stop.is_some(),
@@ -152,8 +153,8 @@ impl State {
         }
         fields!(
             writing keep_parked phase history stop failed ticket resume queue op dropped landed
-            pending samples calls queued taken inbox_closed waits resting served interrupt marks
-            telling children_closed
+            pending samples calls queued taken inbox_closed waits resting roused served interrupt
+            untold marks telling children_closed
         )
     }
 
@@ -258,7 +259,7 @@ impl State {
                 let ending = match self.op {
                     Op::None => !self.children_closed,
                     Op::Dispatch { .. } | Op::Writing { .. } => self.dropped,
-                    Op::Reporting => true,
+                    Op::Reporting { .. } => true,
                     Op::Context { .. } | Op::Call { .. } => false,
                 };
                 holds!(ending, "the finish waits for something");
@@ -310,7 +311,7 @@ impl State {
         };
         holds!(done == own, "the last write of an operation is that of the one in progress");
         holds!(matches!(self.op, Op::Writing { .. }) == (done == 1), "an operation has one");
-        let reporting = matches!(self.op, Op::Reporting);
+        let reporting = matches!(self.op, Op::Reporting { .. });
         let reports = self.count(|t| matches!(t, Then::Reported { .. }));
         holds!(reports == usize::from(reporting), "a report is in progress");
         holds!(implies(!self.telling.is_empty(), reporting), "a report tells");
@@ -330,6 +331,16 @@ impl State {
         for sample in &self.samples {
             let record = |t: &Then| matches!(t, Then::Sampled { op } if *op == sample.op);
             holds!(self.count(record) == usize::from(sample.ended), "an ended sample is recorded");
+            let running = sample.cut && !sample.ended;
+            holds!(implies(sample.by.is_some(), running), "an interrupt cut a running sample");
+            let known = implies(running && self.can_be_interrupted(), sample.by.is_some());
+            holds!(known, "a cut sample knows its interrupt");
+            // None begins during a report, so the interrupt that is reported cut them all, or one
+            // before it did.
+            let pending = self.interrupt.as_ref().map(|i| i.op);
+            let earlier = sample.by.is_none() || sample.by != pending;
+            let before = (sample.cut || sample.ended) && earlier;
+            holds!(implies(reporting, before), "a sample beside a report is older than it");
         }
         let beside = self.phase == Phase::Running && (free || reporting);
         holds!(implies(!self.samples.is_empty(), beside), "samples run alone");
@@ -363,6 +374,10 @@ impl State {
         holds!(dispatching != self.calls.is_empty(), "a dispatch lasts as long as its calls");
         let ids: Vec<CallId> = self.calls.iter().map(|c| c.id).collect();
         holds!(distinct(&ids), "a call runs once");
+        let halted = self.failed || self.dropped || self.stop.is_some() || self.interrupt.is_some();
+        let in_order = self.history.open().starts_with(&ids);
+        holds!(halted || in_order, "calls start in the order of the open ones");
+        holds!(halted || self.calls.iter().all(|c| !c.cut), "only a halt cuts a call");
         for then in self.thens() {
             if let Then::Call { call, .. } = then {
                 holds!(ids.contains(call), "a write is for a call of the dispatch");
@@ -399,22 +414,53 @@ impl State {
         let queued = marked.iter().all(|d| self.taken < *d && *d <= self.queued);
         holds!(queued, "a marked delivery is queued");
         if !self.waits.is_empty() {
-            let open = self.stop.is_none() && !self.failed && !self.inbox_closed;
-            holds!(self.phase == Phase::Running && open, "a wait can be answered");
-            holds!(self.taken == self.queued, "a wait finds nothing queued");
+            let runs = self.stop.is_none() && !self.failed && self.phase == Phase::Running;
+            holds!(runs, "a wait can be answered");
             holds!(self.waits.iter().all(|w| w.how != Receive::Take), "a take does not wait");
+            if self.inbox_closed {
+                let policys = self.waits.iter().all(|w| w.how == Receive::Ready);
+                holds!(policys && self.interrupt.is_some(), "a wait is there for an interrupt");
+                let settles = match self.op {
+                    Op::None => false,
+                    Op::Reporting { .. } => self.telling.is_empty(),
+                    _ => self.dropped,
+                };
+                let alone = settles && self.samples.is_empty();
+                holds!(alone, "it waits for a dropped operation to settle");
+            } else {
+                holds!(self.taken == self.queued, "a wait finds nothing queued");
+            }
         }
         let engaged = self.is_engaged();
         holds!(implies(self.resting, self.served == self.taken && !engaged), "rest follows work");
-        holds!(implies(!engaged && self.waits_for_input(), self.resting), "waiting is rest");
+        let waits = !self.inbox_closed && self.waits_for_input();
+        holds!(implies(!engaged && waits, self.resting), "waiting is rest");
+        holds!(implies(self.resting, waits || !self.roused.is_empty()), "a wait leads to rest");
+        let due = self.resting && self.taken < self.queued;
+        holds!(implies(!self.roused.is_empty(), due), "a roused policy has a delivery to take");
 
         let held = self.interrupt.iter().chain(self.marks.iter().map(|m| &m.interrupt));
         let notes = held.into_iter().all(|i| check_note(&i.note).is_ok());
         holds!(notes, "a note may be journaled");
-        let none = self.interrupt.is_none() && self.marks.is_empty();
+        let none = self.interrupt.is_none() && self.marks.is_empty() && self.untold.is_empty();
         holds!(self.can_be_interrupted() || none, "an interrupt can be reported");
         let current = !self.resting && self.phase != Phase::New;
         holds!(implies(self.interrupt.is_some(), current), "an interrupt has its work");
+
+        holds!(distinct(&self.untold), "an interrupt is untold once");
+        let left = |i: &Ticket| {
+            let waits = self.is_reporting(*i) && !self.telling.is_empty();
+            waits || self.samples.iter().any(|s| s.by == Some(*i))
+        };
+        holds!(self.untold.iter().all(left), "someone is to be told");
+        let reported = |i: &Ticket| {
+            let pending = self.interrupt.as_ref().is_some_and(|p| p.op == *i);
+            !pending && *i <= self.ticket
+        };
+        holds!(self.untold.iter().all(reported), "an untold interrupt is no longer pending");
+        let telling = !self.telling.is_empty() && self.can_be_interrupted();
+        let now = self.untold.iter().any(|i| self.is_reporting(*i));
+        holds!(implies(telling, now), "nobody was told of what is being reported");
         Ok(())
     }
 
@@ -424,7 +470,7 @@ impl State {
         let due = match self.op {
             Op::None | Op::Context { .. } | Op::Call { .. } => true,
             Op::Dispatch { .. } => writes || self.calls.iter().any(|c| !c.ended),
-            Op::Writing { .. } | Op::Reporting => writes,
+            Op::Writing { .. } | Op::Reporting { .. } => writes,
         };
         holds!(due, "the operation in progress ends");
         Ok(())

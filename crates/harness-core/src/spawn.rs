@@ -6,7 +6,9 @@
 //! `Harness::resume(id, agent)` returns a [`ResumeBuilder`], which continues an agent from its
 //! journal.
 
+use std::mem::discriminant;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 
 use futures::TryStreamExt;
@@ -18,6 +20,8 @@ use crate::agent::AgentHandle;
 use crate::content::Message;
 use crate::cx::Cx;
 use crate::depth::checked_messages;
+use crate::depth::checked_params;
+use crate::driver::Driver;
 use crate::driver::Facts;
 use crate::driver::Launch;
 use crate::driver::ROOT;
@@ -224,6 +228,7 @@ async fn run_spawn(
     let chain = compose(&runtime.spawn_mw, &agent.spawn_mw, runtime.spawn_terminal.clone());
     let (live, live_agent_count) = runtime.reserve_live();
     let parents = parent.under.as_ref().map(|under| (under.driver().clone(), under.stopped()));
+    let failed = Arc::<OnceLock<_>>::default();
     let req = SpawnReq {
         agent,
         seed,
@@ -237,6 +242,10 @@ async fn run_spawn(
         under: parent.under,
         runtime: runtime.clone(),
         live,
+        failed: failed.clone(),
+    };
+    let stop_error = |parent: &Driver| {
+        parent.stop_cause().map_or(Error::Cancelled, |cause| CancelCause::from(cause).into())
     };
     let stopped = async {
         let Some((parent, stopped)) = &parents else {
@@ -244,12 +253,24 @@ async fn run_spawn(
             return Error::ShutDown;
         };
         stopped.signal().wait().await;
-        parent.stop_cause().map_or(Error::Cancelled, |cause| CancelCause::from(cause).into())
+        stop_error(parent)
     };
-    tokio::select! {
+    let error = tokio::select! {
         biased;
-        spawned = chain.run(req) => spawned,
-        error = stopped => Err(error),
+        spawned = chain.run(req) => match spawned {
+            Err(error) if error.ends_agent() => error,
+            spawned => return spawned,
+        },
+        error = stopped => return Err(error),
+    };
+    // What the start failed with, or what ends the new agent, is told as it is.
+    match &parents {
+        _ if failed.get() == Some(&discriminant(&error)) => Err(error),
+        None if runtime.is_shutting_down() => Err(Error::ShutDown),
+        Some((parent, stopped)) if parent.stop_cause().is_some() || stopped.signal().is_fired() => {
+            Err(stop_error(parent))
+        }
+        _ => Err(error.of_chain()),
     }
 }
 
@@ -264,12 +285,15 @@ pub(crate) async fn start(req: SpawnReq) -> Result<AgentHandle> {
         tool_use,
         parent_usage,
         live_agent_count: _,
+        failed: _,
         inbox,
         under,
         runtime,
         live,
     } = req;
-    let tools = Arc::new(ToolSet::new(agent.tools)?);
+    let tools = Arc::new(ToolSet::of(agent.tools)?);
+    let params = checked_params(agent.params, "the agent's model params")
+        .map_err(|e| Error::InvalidSpawn(e.to_string()))?;
     let seed =
         checked_messages(seed, "the seed").map_err(|e| Error::InvalidSpawn(e.to_string()))?;
     let reservation = inbox.unwrap_or_else(|| runtime.reserve_inbox());
@@ -317,14 +341,10 @@ pub(crate) async fn start(req: SpawnReq) -> Result<AgentHandle> {
         compose(&runtime.context_mw, &agent.context_mw, Arc::new(ContextUpdateTerminal));
     let model_chain = compose(&runtime.model_mw, &agent.model_mw, runtime.model_terminal.clone());
     let cx = Cx::for_agent(&driver, &facts);
-    let session = Session::new(cx, agent.provider, agent.params, context_chain, model_chain);
+    let session = Session::new(cx, agent.provider, params, context_chain, model_chain);
     let launch = Launch {
         facts: facts.clone(),
-        start: Start {
-            policy: Guarded::new(agent.policy),
-            session: Guarded::new(session),
-            brought,
-        },
+        start: Start { policy: agent.policy, session: Guarded::new(session), brought },
         spawned,
         keep_parked: agent.keep_parked_calls,
         seed,

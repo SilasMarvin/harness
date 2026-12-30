@@ -12,6 +12,7 @@ use crate::driver::Driver;
 use crate::error::Error;
 use crate::error::Result;
 use crate::executor::Executor;
+use crate::foreign::Shared;
 use crate::harness::LiveAgent;
 use crate::id::AgentId;
 use crate::mailbox::Delivery;
@@ -31,7 +32,7 @@ pub(crate) struct Router {
     routes: RwLock<HashMap<AgentId, Route>>,
     waits: Arc<Waits>,
     /// Runs the runtime's tasks and times its waits.
-    pub(crate) executor: Arc<dyn Executor>,
+    pub(crate) executor: Shared<dyn Executor>,
 }
 
 /// What is registered at an id.
@@ -71,7 +72,7 @@ impl Route {
 }
 
 impl Router {
-    pub(crate) fn new(executor: Arc<dyn Executor>) -> Self {
+    pub(crate) fn new(executor: Shared<dyn Executor>) -> Self {
         Self { routes: RwLock::default(), waits: Arc::default(), executor }
     }
 

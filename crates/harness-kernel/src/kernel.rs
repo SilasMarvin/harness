@@ -85,12 +85,17 @@ pub struct State {
     inbox_closed: bool,
     waits: Vec<Wait>,
 
-    /// The policy has waited for input and not started work since.
+    /// The policy waits for input, or was told of a delivery and has yet to take it.
     resting: bool,
+    /// The waits told last, but for those dropped since.
+    roused: Vec<Ticket>,
     /// The deliveries up to this one were taken by work that has ended.
     served: DeliveryId,
-    /// The interrupt of the current work, until it is reported.
+    /// The interrupt of the current work, until its report is queued.
     interrupt: Option<Interrupt>,
+    /// The interrupts whose report was queued and of which nobody has been told, while someone who
+    /// is to be told is left.
+    untold: Vec<Ticket>,
     /// Interrupts of deliveries not yet taken.
     marks: Vec<Mark>,
     /// Who waits for the [`Op::Reporting`] in progress.
@@ -120,8 +125,10 @@ enum Op {
     Writing {
         op: Ticket,
     },
-    /// The report of an interrupt is queued or in flight.
-    Reporting,
+    /// The report of this interrupt is queued or in flight.
+    Reporting {
+        interrupt: Ticket,
+    },
 }
 
 /// A resume whose tools are recovering results. Nothing of it is journaled.
@@ -148,6 +155,8 @@ struct Sample {
     op: Ticket,
     /// It was told to stop, as it is once.
     cut: bool,
+    /// The interrupt it was told to stop for.
+    by: Option<Ticket>,
     /// Its chain has ended, and its record is queued or in flight.
     ended: bool,
 }
@@ -270,8 +279,10 @@ impl State {
             inbox_closed: false,
             waits: Vec::new(),
             resting: false,
+            roused: Vec::new(),
             served: 0,
             interrupt: None,
+            untold: Vec::new(),
             marks: Vec::new(),
             telling: Vec::new(),
             children_closed: false,
@@ -331,7 +342,7 @@ impl State {
             Input::Recovered(call) => self.recovered(call),
             Input::Begin { op, request } => {
                 if self.phase == Phase::Running {
-                    self.resting = false;
+                    self.wake();
                     self.pending.push(Pending { op, request, dropped: false });
                 } else {
                     tell(out, op, Err(Error::Closed));
@@ -350,7 +361,11 @@ impl State {
             Input::Interrupt { op, note } => {
                 if let Err(rule) = check_note(&note) {
                     tell(out, op, invalid(rule));
-                } else if self.resting || self.phase == Phase::New || !self.can_be_interrupted() {
+                } else if self.resting
+                    || self.phase == Phase::New
+                    || !self.can_be_interrupted()
+                    || !self.untold.is_empty()
+                {
                     tell(out, op, Ok(Outcome::Ignored));
                 } else {
                     self.interrupt_work(Interrupt { op, note }, out);

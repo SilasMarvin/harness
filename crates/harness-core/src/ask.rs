@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::poll_fn;
+use std::ops::Deref;
 use std::sync::Arc;
 use std::task::Poll;
 use std::task::Waker;
@@ -12,6 +13,7 @@ use parking_lot::Mutex;
 use uuid::Uuid;
 
 use crate::content::Content;
+use crate::depth::checked_content;
 use crate::driver::Driver;
 use crate::error::Error;
 use crate::error::Result;
@@ -100,6 +102,29 @@ impl Ask {
     }
 }
 
+/// The right to answer a request to `to`, which the clones of the delivery that carries it share.
+/// Once nobody has it the request fails.
+#[derive(Debug)]
+pub(crate) struct Question {
+    pub(crate) ask: Arc<Ask>,
+    pub(crate) to: AgentId,
+}
+
+impl Deref for Question {
+    type Target = Arc<Ask>;
+
+    fn deref(&self) -> &Arc<Ask> {
+        &self.ask
+    }
+}
+
+impl Drop for Question {
+    fn drop(&mut self) {
+        // It may be answered or withdrawn already.
+        let _ = self.ask.answer(Err(Error::NoReply(self.to)));
+    }
+}
+
 /// Withdraws a request whose call is dropped.
 struct Withdraw(Arc<Ask>);
 
@@ -126,10 +151,14 @@ pub(crate) async fn request(
     content: Content,
     timeout: Duration,
 ) -> Result<Delivery> {
+    let content = checked_content(content, "the content")?;
     let (me, agent, blocks) = match requester {
         Requester::Agent { driver, blocks } => (driver.id, Some(driver), blocks),
         Requester::Endpoint(id) => (id, None, false),
     };
+    if agent.is_some() && me == to {
+        return Err(Error::RequestToSelf);
+    }
     if agent.is_some_and(|agent| agent.over.is_fired()) {
         return Err(Error::Closed);
     }
@@ -137,7 +166,7 @@ pub(crate) async fn request(
     let wait = if blocks { Some(router.wait(me, to)?) } else { None };
     let ask = Ask::new(wait);
     let _withdraw = Withdraw(ask.clone());
-    route.deliver(Delivery::request(me, content, ask.clone()))?;
+    route.deliver(Delivery::request(me, content, Question { ask: ask.clone(), to }))?;
     let ended = async {
         let Some(agent) = agent else { return std::future::pending().await };
         // The agent's finish stops it too.
@@ -162,6 +191,10 @@ pub(crate) async fn request(
 /// Answer `to` from `me`: its request returns the content, or fails with [`Error::ErrorReply`]
 /// holding the error.
 pub(crate) fn reply(me: AgentId, to: &Delivery, answer: Result<Content>) -> Result<()> {
+    let answer = match answer {
+        Ok(content) => Ok(checked_content(content, "the reply")?),
+        error => error,
+    };
     let ask = to.ask().ok_or(Error::NotARequest)?;
     ask.answer(match answer {
         Ok(content) => Ok(Delivery::reply(me, content, ask.correlation)),
@@ -266,7 +299,8 @@ mod tests {
         let waits = Arc::new(Waits::default());
         let [asker, answerer] = [AgentId::new(), AgentId::new()];
         let ask = Ask::new(Some(waits.wait(asker, answerer).unwrap()));
-        let to = Delivery::request(asker, text_content("q"), ask.clone());
+        let question = Question { ask: ask.clone(), to: answerer };
+        let to = Delivery::request(asker, text_content("q"), question);
         reply(answerer, &to, Ok(text_content("a"))).unwrap();
         waits.wait(answerer, asker).expect("the asker has its answer");
         let second = reply(answerer, &to, Ok(text_content("b")));

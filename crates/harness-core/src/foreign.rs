@@ -10,6 +10,7 @@ use std::ops::Deref;
 use std::ops::DerefMut;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
+use std::sync::Arc;
 use std::task::Poll;
 
 use crate::error::Error;
@@ -62,12 +63,22 @@ pub(crate) async fn run_until<F: Future>(
     }
 }
 
-/// A user's value, whose drop is contained.
+/// A user's value, whose drop is contained. Core keeps every one it holds in one of these: a
+/// second panic while the first unwinds, as from two values of one collection or struct, would end
+/// the process.
+#[derive(Clone)]
 pub(crate) struct Guarded<T>(Option<T>);
+
+/// A user's shared value.
+pub(crate) type Shared<T> = Guarded<Arc<T>>;
 
 impl<T> Guarded<T> {
     pub(crate) fn new(value: T) -> Self {
         Self(Some(value))
+    }
+
+    pub(crate) fn into_inner(mut self) -> T {
+        self.0.take().expect("only its drop takes it")
     }
 }
 

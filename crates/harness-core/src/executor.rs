@@ -18,7 +18,11 @@ pub trait Executor: Send + Sync {
     fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()>;
 }
 
-/// Runs tasks on the Tokio runtime of the calling thread, and timers on its clock.
+/// Runs tasks on the Tokio runtime of the calling thread, and timers on its clock. Both of its
+/// methods panic on a thread that is in no Tokio runtime, so poll the futures of a harness that
+/// uses it in one: spawning, resuming, abandoning, requesting and
+/// [`Cx::record`](crate::Cx::record) start a task or a timer where they are polled, and
+/// [`Cx::sleep`](crate::Cx::sleep) where it is called.
 pub struct TokioExecutor;
 
 impl Executor for TokioExecutor {

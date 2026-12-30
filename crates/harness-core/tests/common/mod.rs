@@ -58,6 +58,7 @@ use harness_core::middleware::ContextUpdate;
 use harness_core::middleware::ContextUpdateReq;
 use harness_core::middleware::Middleware;
 use harness_core::middleware::Next;
+use harness_core::middleware::Operation;
 use harness_core::render_text;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -243,6 +244,53 @@ pub fn waiting() -> Arc<dyn Policy> {
         async move { session.recv().await.map(|_| Arc::new(Message::assistant("received"))) }
             .boxed()
     })
+}
+
+/// Run test `name` of the calling file in a process of its own, since what it guards against ends
+/// the process. Returns whether this is that process, which is to run the test.
+pub fn in_own_process(name: &str) -> bool {
+    const CHILD: &str = "HARNESS_CORE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    let last: Vec<&str> = error.lines().rev().take(3).collect();
+    assert!(output.status.success(), "{}: {last:?}", output.status);
+    false
+}
+
+/// Fails every operation it wraps with a clone of its error.
+pub struct FailsWith(pub Error);
+
+#[async_trait]
+impl<Op: Operation<Error = Error>> Middleware<Op> for FailsWith {
+    async fn handle(&self, _: Op::In, _: Next<Op>) -> harness_core::Result<Op::Out> {
+        Err(self.0.clone())
+    }
+}
+
+/// A task that whoever wakes it polls.
+struct Inline(Mutex<Option<BoxFuture<'static, ()>>>);
+
+impl Wake for Inline {
+    fn wake(self: Arc<Self>) {
+        let mut future = self.0.lock().unwrap();
+        let waker = Waker::from(self.clone());
+        let polled = future.as_mut().map(|f| f.poll_unpin(&mut Context::from_waker(&waker)));
+        if polled.is_some_and(|poll| poll.is_ready()) {
+            *future = None;
+        }
+    }
+}
+
+/// Run `task`, and poll it on the spot whenever it is woken.
+pub fn run_inline(task: impl Future<Output = ()> + Send + 'static) {
+    Arc::new(Inline(Mutex::new(Some(task.boxed())))).wake();
 }
 
 /// Holds whoever reaches it until it is opened.

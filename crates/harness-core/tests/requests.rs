@@ -7,6 +7,9 @@ use std::sync::Mutex;
 use std::task::Poll;
 use std::time::Duration;
 
+use common::Fault;
+use common::FaultyJournal;
+use common::Gate;
 use common::policy;
 use common::provider;
 use futures::FutureExt;
@@ -14,12 +17,14 @@ use futures::future::BoxFuture;
 use futures::poll;
 use harness_core::Agent;
 use harness_core::Error;
+use harness_core::Event;
 use harness_core::Executor;
 use harness_core::Harness;
 use harness_core::Message;
 use harness_core::TokioExecutor;
 use harness_core::text_content;
 use harness_testing::MemoryJournal;
+use harness_testing::Step;
 
 fn harness() -> Harness {
     Harness::builder(Arc::new(MemoryJournal::new())).build()
@@ -209,4 +214,57 @@ async fn a_request_that_outlives_its_agent_ends_with_it() {
     let ended = tokio::time::timeout(Duration::from_secs(5), received).await.unwrap().unwrap();
     assert!(matches!(ended, Err(Error::Closed)), "{ended:?}");
     assert!(request.is_withdrawn());
+}
+
+/// Nobody is left who could answer it, though the recipient runs on.
+#[tokio::test]
+async fn a_request_dropped_unanswered_fails_at_once() {
+    let harness = harness();
+    let (asker, recipient) = (harness.endpoint(), harness.endpoint());
+    for into_content in [false, true] {
+        let mut request = asker.request(recipient.id(), text_content("q"), Duration::MAX).boxed();
+        assert!(poll!(&mut request).is_pending());
+        let asked = recipient.recv().await.unwrap();
+        let clone = asked.clone();
+        drop(asked);
+        assert!(poll!(&mut request).is_pending(), "a clone may still answer it");
+        assert!(!clone.is_withdrawn());
+        match into_content {
+            true => assert_eq!(clone.into_content(), text_content("q")),
+            false => drop(clone),
+        }
+        let Poll::Ready(answer) = poll!(&mut request) else { panic!("it still waits") };
+        assert!(matches!(answer, Err(Error::NoReply(id)) if id == recipient.id()), "{answer:?}");
+    }
+}
+
+/// So the requester may resume the agent once it learns of it.
+#[tokio::test]
+async fn a_request_an_agent_never_took_fails_once_the_agent_is_over() {
+    let memory = Arc::new(MemoryJournal::new());
+    let gate = Gate::new();
+    let held = gate.clone();
+    let journal = FaultyJournal::new(&memory, move |_, events| {
+        matches!(&*events[0], Event::AgentFinished(_)).then(|| Fault::Hold(held.clone()))
+    });
+    let harness = Harness::builder(journal).build();
+    let returns = policy(|session| {
+        async move {
+            session.cx().wait_for_delivery().await?;
+            Ok(Arc::new(Message::assistant("done")))
+        }
+        .boxed()
+    });
+    let handle = harness.spawn(Agent::new(provider([]), returns)).execute().await.unwrap();
+    let asker = harness.endpoint();
+    let mut request = asker.request(handle.id(), text_content("q"), Duration::MAX).boxed();
+    assert!(poll!(&mut request).is_pending());
+    gate.reached().await;
+    assert!(poll!(&mut request).is_pending(), "its finish is still being journaled");
+    gate.open();
+    assert!(matches!(request.await, Err(Error::NoReply(_))));
+    // For the finish of the resumed agent.
+    gate.open();
+    let resumed = harness.resume(handle.id(), common::looping([Step::text("again")])).prompt("go");
+    assert_eq!(resumed.execute().await.unwrap().join().await.unwrap().text(), "again");
 }
