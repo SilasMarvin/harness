@@ -53,8 +53,10 @@ pub struct Running {
     pub dispatch: u64,
     pub call: u64,
     pub aborted: bool,
-    /// It parked, or an earlier run left it parked, and it has not asked to go on.
+    /// It parked, or an earlier run left it parked, and it has not gone on.
     pub parked: bool,
+    /// It parked in this run, and has not gone on.
+    waiting: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -78,7 +80,7 @@ pub struct World {
     /// Calls that returned a result not yet durable.
     owed: Vec<(u64, u64)>,
     pub recovering: Vec<u64>,
-    /// The spawn of a resume is durable.
+    /// The write of a resume is durable.
     claimed: bool,
     /// The journal refused the spawn.
     refused: bool,
@@ -247,8 +249,11 @@ impl World {
 
     fn set_parked(&mut self, dispatch: u64, call: u64, parked: bool) {
         for running in &mut self.calls {
-            if (running.dispatch, running.call, running.aborted) == (dispatch, call, false) {
+            let same = (running.dispatch, running.call, running.aborted) == (dispatch, call, false);
+            // To go on means nothing without a park.
+            if same && (parked || running.waiting) {
                 running.parked = parked;
+                running.waiting = parked;
             }
         }
     }
@@ -496,8 +501,10 @@ impl World {
                     ensure!(alone, "{items:?} after a failed write");
                 }
                 if self.resumed && !self.claimed {
-                    let spawn = matches!(items[..], [Item { entry: Entry::Spawned { .. }, .. }]);
-                    ensure!(spawn, "{items:?} before the spawn was durable");
+                    ensure!(!self.failed && self.stop.is_none(), "a write of a resume that ended");
+                    let spawn = Entry::Spawned { resumed: true };
+                    ensure!(items[0].entry == spawn, "{items:?} before the spawn");
+                    ensure!(self.recovering.is_empty(), "a write before every recovery ended");
                 }
                 self.check_items(items)?;
                 for item in items {
@@ -526,7 +533,8 @@ impl World {
                 ensure!(*n == self.delivered, "delivery {n}, not {}", self.delivered);
             }
             Effect::Recover(call) => {
-                ensure!(self.claimed && self.stop.is_none(), "a recovery out of place");
+                let early = self.resumed && !self.claimed && self.writing.is_none();
+                ensure!(early && self.stop.is_none(), "a recovery out of place");
                 let now = view(&self.journal);
                 ensure!(now.open.contains(call), "recovering {call}, which is not open");
                 ensure!(!(self.keep && now.parked.contains(call)), "recovering a parked call");
@@ -575,7 +583,7 @@ impl World {
                 ensure!(self.owed.iter().all(|o| o.1 != *call), "{call} started again");
                 let (dispatch, call) = (*dispatch, *call);
                 let parked = view(&self.journal).parked.contains(&call);
-                self.calls.push(Running { dispatch, call, aborted: false, parked });
+                self.calls.push(Running { dispatch, call, aborted: false, parked, waiting: false });
             }
             Effect::AbortCall { dispatch, call, cause } => {
                 self.check_cause(*cause)?;
@@ -725,6 +733,9 @@ impl World {
                 ensure!(written || reply.is_err(), "a record that is not durable");
             }
             (_, Err(Error::Stopped(cause))) => {
+                let unwritten = self.writing.is_none() && self.journal.len() == self.found;
+                let start = matches!(asked.want, Want::Start(_));
+                ensure!(!start || unwritten, "a start stopped after its write");
                 ensure!(self.stop == Some(cause), "stopped for {cause:?}, not {:?}", self.stop);
             }
             (Want::Op(request), Err(Error::Interrupted)) => {
@@ -973,14 +984,18 @@ impl World {
             if let Some(cause) = stop {
                 ending.feed(Input::Stop(cause))?;
             }
-            // A start completes whatever stops it, and its policy then runs and returns.
+            // A start being journaled completes whatever stops it, and its policy then runs and
+            // returns.
             ending.settle(kind)?;
             if ending.running() {
                 ending.feed(Input::Returned)?;
                 ending.settle(kind)?;
             }
             ensure!(!started || ending.over, "stopped for {stop:?}, it never ends");
-            if ending.over && !ending.failed && !ending.refused {
+            if ending.resumed && !ending.claimed {
+                let same = ending.journal.len() == ending.found;
+                ensure!(same, "a resume that ended early wrote something");
+            } else if ending.over && !ending.failed && !ending.refused {
                 let last = ending.journal.last();
                 ensure!(matches!(last, Some(Entry::Finished { .. })), "its last entry is {last:?}");
             }

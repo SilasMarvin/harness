@@ -2,7 +2,6 @@
 
 use super::Phase;
 use super::Resume;
-use super::Stage;
 use super::State;
 use super::Then;
 use super::agent;
@@ -62,9 +61,10 @@ impl State {
             Ok((history, resume)) => {
                 self.phase = Phase::Starting;
                 self.history = history;
+                for call in resume.recovering.iter() {
+                    out.push(Effect::Recover(*call));
+                }
                 self.resume = Some(resume);
-                let items = one(agent(Entry::Spawned { resumed: true }));
-                self.enqueue(items, Then::Claimed { op });
             }
             Err(broken) => tell(out, op, Err(Error::Invalid(broken))),
         }
@@ -91,22 +91,8 @@ impl State {
             return Err(Invalid { at: 0, rule });
         }
         check_all(&answered, &seed)?;
-        let stage = Stage::Claiming;
-        let resume = Resume { op, seed, stage, answer, recovering: Vec::new() };
-        Ok((history, resume))
-    }
-
-    /// The spawn is durable, so nobody else has moved the agent on. Recover the results of the
-    /// calls to answer, unless the agent is stopped.
-    pub(super) fn claimed(&mut self, out: &mut Vec<Effect>) {
-        let Some(resume) = &mut self.resume else { return };
-        resume.stage = Stage::Recovering;
-        if self.stop.is_none() {
-            for call in resume.answer.iter() {
-                out.push(Effect::Recover(*call));
-            }
-            resume.recovering = resume.answer.clone();
-        }
+        let recovering = answer.clone();
+        Ok((history, Resume { op, seed, answer, recovering }))
     }
 
     pub(super) fn recovered(&mut self, call: CallId) {
@@ -115,31 +101,25 @@ impl State {
         }
     }
 
-    /// Once nothing is recovering, answer the calls and append the seed.
-    pub(super) fn finish_resume(&mut self, out: &mut Vec<Effect>) {
+    /// Once nothing is recovering, write the spawn, the results and the seed as one, so that the
+    /// journal takes the whole resume or none of it.
+    pub(super) fn finish_resume(&mut self) {
         let Some(mut resume) = self.resume.take() else { return };
-        if resume.stage != Stage::Recovering || !resume.recovering.is_empty() {
+        if !resume.recovering.is_empty() {
             self.resume = Some(resume);
             return;
         }
-        let mut items = Vec::new();
+        let mut items = one(agent(Entry::Spawned { resumed: true }));
         if !resume.answer.is_empty() {
             let answer = drain(&mut resume.answer);
             items.push(Item { entry: results(answer), source: Source::Recovered });
         }
         give(&mut items, resume.op, drain(&mut resume.seed));
-        if items.is_empty() {
-            self.run(resume.op, out);
-        } else {
-            resume.stage = Stage::Appending;
-            self.enqueue(items, Then::Resumed { op: resume.op });
-            self.resume = Some(resume);
-        }
+        self.enqueue(items, Then::Resumed { op: resume.op });
     }
 
     pub(super) fn run(&mut self, op: Ticket, out: &mut Vec<Effect>) {
         self.phase = Phase::Running;
-        self.resume = None;
         tell(out, op, Ok(Outcome::Completed));
     }
 }

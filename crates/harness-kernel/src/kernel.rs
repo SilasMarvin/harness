@@ -124,27 +124,15 @@ enum Op {
     Reporting,
 }
 
-/// A resume that has not completed.
+/// A resume whose tools are recovering results. Nothing of it is journaled.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Resume {
     op: Ticket,
     seed: Vec<Message>,
-    stage: Stage,
     /// The calls to answer.
     answer: Vec<CallId>,
     /// Those of them whose tool is still recovering.
     recovering: Vec<CallId>,
-}
-
-/// How far a resume has come.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Stage {
-    /// Its spawn is being journaled.
-    Claiming,
-    /// Tools are recovering results.
-    Recovering,
-    /// The results and the seed are being journaled.
-    Appending,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -215,11 +203,7 @@ enum Then {
     Spawned {
         op: Ticket,
     },
-    /// A resumed agent's spawn.
-    Claimed {
-        op: Ticket,
-    },
-    /// The end of a resume.
+    /// A resumed agent's spawn, and all else the resume appends.
     Resumed {
         op: Ticket,
     },

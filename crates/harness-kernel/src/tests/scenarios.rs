@@ -217,33 +217,50 @@ fn a_spawn_that_may_be_durable_is_finished_and_a_taken_id_is_not() {
     }
 }
 
+/// Resumes an agent whose model asked for call 1, which its tool is recovering.
 fn resuming() -> State {
     let mut state = State::new(false);
     let journal = vec![Entry::Message { message: assistant(&[1]), reply: true }];
     let resume = Input::Resume { op: 1, journal, seed: vec![user()] };
-    let claim = Item { entry: Entry::Spawned { resumed: true }, source: Source::Agent };
-    assert_eq!(step(&mut state, resume), [Effect::Write(vec![claim])]);
+    assert_eq!(step(&mut state, resume), [Effect::Recover(1)]);
     state
 }
 
 #[test]
-fn a_resume_whose_spawn_is_not_durable_writes_nothing_more() {
-    for (written, error) in [(Written::Refused, Error::Stale), (Written::Failed, Error::Journal)] {
-        let told = step(&mut resuming(), Input::Written(written));
-        assert_eq!(told, [reply(1, Err(error)), Effect::Over { journaled: false }]);
+fn a_resume_is_one_write_and_without_it_the_journal_stays_as_it_was() {
+    let seed = Entry::Message { message: user(), reply: false };
+    let whole = [
+        Item { entry: Entry::Spawned { resumed: true }, source: Source::Agent },
+        result(1, Source::Recovered),
+        Item { entry: seed, source: Source::Given(1) },
+    ];
+    for (written, told) in [
+        (Written::Durable, vec![reply(1, DONE)]),
+        (Written::Refused, vec![reply(1, Err(Error::Stale)), Effect::Over { journaled: false }]),
+        (Written::Failed, vec![reply(1, Err(Error::Journal)), Effect::Over { journaled: false }]),
+    ] {
+        let mut state = resuming();
+        assert_eq!(step(&mut state, Input::Recovered(1)), [Effect::Write(whole.to_vec())]);
+        assert_eq!(step(&mut state, Input::Written(written)), told);
     }
 }
 
 #[test]
-fn a_stop_ends_a_recovery_that_hangs_and_the_agent_still_starts_and_finishes() {
-    let mut state = resuming();
-    assert_eq!(step(&mut state, DURABLE), [Effect::Recover(1)]);
+fn a_stop_ends_a_resume_that_recovers_and_not_one_being_written() {
     let cause = Cause::ShutDown;
-    let seed = Entry::Message { message: user(), reply: false };
-    let answers =
-        vec![result(1, Source::Recovered), Item { entry: seed, source: Source::Given(1) }];
-    let told = [Effect::Stopped(cause), Effect::StopRecovery, Effect::Write(answers)];
+    let mut state = resuming();
+    let told = [
+        Effect::Stopped(cause),
+        Effect::StopRecovery,
+        reply(1, Err(Error::Stopped(cause))),
+        Effect::Over { journaled: false },
+    ];
     assert_eq!(step(&mut state, Input::Stop(cause)), told);
+    assert_eq!(step(&mut state, Input::Recovered(1)), []);
+
+    let mut state = resuming();
+    step(&mut state, Input::Recovered(1));
+    assert_eq!(step(&mut state, Input::Stop(cause)), [Effect::Stopped(cause)]);
     assert_eq!(step(&mut state, DURABLE), [reply(1, DONE)]);
     assert_eq!(step(&mut state, begin(2, Request::Call)), [reply(2, Err(Error::Stopped(cause)))]);
     step(&mut state, Input::Returned);

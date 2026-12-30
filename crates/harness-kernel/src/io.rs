@@ -213,7 +213,8 @@ pub enum Effect {
     Refused(Error),
     /// The delivery is queued, under this number.
     Queued(DeliveryId),
-    /// Ask the call's tool to recover its result, and answer with [`Input::Recovered`].
+    /// Ask the call's tool to recover its result, and answer with [`Input::Recovered`]. Another
+    /// runtime may be resuming the agent too, so this must only read the journal.
     Recover(CallId),
     /// Drop every [`Effect::Recover`] still running. Their answers no longer matter.
     StopRecovery,

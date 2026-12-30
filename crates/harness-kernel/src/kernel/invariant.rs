@@ -3,7 +3,6 @@
 
 use super::Op;
 use super::Phase;
-use super::Stage;
 use super::State;
 use super::Then;
 use super::after_all;
@@ -75,11 +74,12 @@ impl State {
         owed.extend(self.resume.iter().map(|r| r.op));
         for then in self.thens() {
             match then {
-                Then::Spawned { op } | Then::Recorded { op } => owed.push(*op),
+                Then::Spawned { op } | Then::Resumed { op } | Then::Recorded { op } => {
+                    owed.push(*op)
+                }
                 Then::Call { tell, .. } => owed.extend(*tell),
                 Then::Reported { interrupt } => owed.push(*interrupt),
-                // Counted by the resume, the operation or the sample.
-                Then::Claimed { .. } | Then::Resumed { .. } => {}
+                // Counted by the operation or the sample.
                 Then::Done { .. } | Then::Sampled { .. } | Then::Finished => {}
             }
         }
@@ -226,8 +226,7 @@ impl State {
         let uninterrupted = self.interrupt.is_none() && self.marks.is_empty();
         let thens: Vec<&Then> = self.thens().collect();
         let ends = |then: &&Then| {
-            matches!(then, Then::Spawned { .. } | Then::Claimed { .. } | Then::Resumed { .. })
-                || matches!(then, Then::Finished)
+            matches!(then, Then::Spawned { .. } | Then::Resumed { .. } | Then::Finished)
         };
         holds!(implies(self.resume.is_some(), self.phase == Phase::Starting), "only a start");
         let closed = matches!(self.phase, Phase::Finishing | Phase::Closing | Phase::Over);
@@ -281,31 +280,19 @@ impl State {
 
     fn start_holds(&self, thens: &[&Then]) -> Holds {
         let Some(resume) = &self.resume else {
-            holds!(matches!(thens, [Then::Spawned { .. }]), "a spawn is being journaled");
+            let start = matches!(thens, [Then::Spawned { .. } | Then::Resumed { .. }]);
+            holds!(start, "a start is being journaled");
             return Ok(());
         };
         let left = &resume.recovering;
-        match (resume.stage, thens) {
-            (Stage::Claiming, [Then::Claimed { op }])
-            | (Stage::Appending, [Then::Resumed { op }]) => {
-                holds!(*op == resume.op && left.is_empty(), "nothing recovers during a write");
-            }
-            (Stage::Recovering, []) => {
-                holds!(!left.is_empty(), "something recovers");
-                holds!(left.iter().all(|c| resume.answer.contains(c)), "a call to answer recovers");
-                holds!(self.stop.is_none(), "a stop ends the recovery");
-            }
-            _ => return Err("the stage of a resume is that of its write"),
-        }
-        if resume.stage != Stage::Appending {
-            let mut items = Vec::new();
-            if !resume.answer.is_empty() {
-                let entry = results(resume.answer.clone());
-                items.push(Item { entry, source: Source::Recovered });
-            }
-            give(&mut items, resume.op, resume.seed.clone());
-            holds!(after_all(&self.history, &items).is_ok(), "what a resume appends is allowed");
-        }
+        holds!(thens.is_empty(), "a resume journals nothing while it recovers");
+        holds!(!left.is_empty(), "something recovers");
+        holds!(left.iter().all(|c| resume.answer.contains(c)), "a call to answer recovers");
+        holds!(self.stop.is_none(), "a stop ends the recovery");
+        let entry = results(resume.answer.clone());
+        let mut items = vec![Item { entry, source: Source::Recovered }];
+        give(&mut items, resume.op, resume.seed.clone());
+        holds!(after_all(&self.history, &items).is_ok(), "what a resume appends is allowed");
         Ok(())
     }
 
