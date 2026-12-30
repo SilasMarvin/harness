@@ -822,6 +822,7 @@ impl Checker<'_> {
             messages.values().filter(move |message| {
                 message.is_open(at)
                     && message.phase == self.w.seen[at].phase
+                    && !self.polled_late(message.begun, message.ended)
                     && message.request.as_ref().is_some_and(|r| r.blocks)
             })
         };

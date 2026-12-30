@@ -1,0 +1,76 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Service": {
+          "batch": false
+        }
+      },
+      "replies": [
+        {
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Spawn": {
+                    "agent": 1,
+                    "lifetime": "detached"
+                  }
+                },
+                {
+                  "Hostile": {
+                    "act": {
+                      "Request": {
+                        "to": {
+                          "Agent": 1
+                        }
+                      }
+                    },
+                    "after": 100
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "policy": {
+        "Collaborative": {
+          "finish": false
+        }
+      },
+      "replies": [
+        {
+          "calls": [
+            {}
+          ]
+        },
+        {
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Request": {
+                    "to": "Parent"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ]
+}
