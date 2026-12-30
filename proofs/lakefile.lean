@@ -14,3 +14,9 @@ require aeneas from ".lake/aeneas/backends/lean"
 /-- The history rules, and the proofs that the kernel keeps them. -/
 @[default_target] lean_lib History where
   globs := #[.submodules `History]
+
+/-- The state machine, and the proofs that it keeps its promises. -/
+@[default_target] lean_lib Machine where
+  globs := #[.submodules `Machine]
+  -- One line of a proof often handles the cases of many actions, and none needs all of it.
+  leanOptions := #[⟨`linter.unusedSimpArgs, false⟩, ⟨`weak.linter.unusedTactic, false⟩]

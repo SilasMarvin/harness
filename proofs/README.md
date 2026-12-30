@@ -2,8 +2,8 @@
 
 [Aeneas](https://github.com/AeneasVerif/aeneas) translates `crates/harness-kernel` to Lean, and the
 proofs here are about that translation. They cover the history rules, `rules.rs` and `ids.rs`: which
-entries may follow which, and what a journal replays to. The state machine, `step`, is translated
-but nothing is proved about it.
+entries may follow which, and what a journal replays to. They also cover the state machine, `step`,
+for any inputs in any order.
 
 ```sh
 mise run prove            # check that the translation is current, and the proofs
@@ -11,6 +11,8 @@ mise run prove --update   # after a change to the kernel: rewrite the translatio
 ```
 
 ## What is proved
+
+### The history rules
 
 The rules are stated in [`History/Rules.lean`](History/Rules.lean), over plain lists and numbers and
 without reference to the code. [`History/Theorems.lean`](History/Theorems.lean) relates them to the
@@ -38,6 +40,22 @@ What the theorems do not say:
 - The rules do not look at an interrupt's `note`, nor at where `Spawned` and `Finished` come.
 - Which `Rule` a refused entry is reported with is not related to that rule's docs.
 
+### The state machine
+
+[`Machine/Theorems.lean`](Machine/Theorems.lean) states the theorems about runs. A run starts from
+`State::new` and gives `step` any inputs whatsoever, one after the other. The theorems name only the
+inputs given and the effects returned, which [`Machine/Io.lean`](Machine/Io.lean) and
+[`Machine/Trace.lean`](Machine/Trace.lean) describe over plain lists and numbers.
+
+| | Theorems |
+|---|---|
+| `State::new` and `step` return: no panic, overflow or endless loop | `new_total`, `step_total` |
+
+The code has one more limit here: a list holds at most `usize::MAX` items. The theorems are about
+runs whose inputs are together no larger than a 32nd of that. The size counts each input, each
+message and journal entry in one, and each call that these ask for. On a 64-bit machine no driver
+reaches it.
+
 ## What is assumed
 
 - Lean's kernel is sound, with its three standard axioms: `propext`, `Classical.choice` and
@@ -63,12 +81,19 @@ What the theorems do not say:
 | `History/Examples.lean` | Small legal and illegal journals, to check the rules by |
 | `History/Model.lean`, `History/Exact.lean` | The kernel's history over plain lists, and the proof that it keeps the rules |
 | `History/Loops.lean`, `History/Refine.lean`, `History/Replay.lean` | The proof that each translated function returns what the model does |
+| `Machine/Io.lean`, `Machine/Trace.lean` | The inputs and effects of a run, and what a log of them says |
+| `Machine/View.lean` | How a value of the translated types reads as one of the model's |
+| `Machine/Theorems.lean` | The theorems about the code |
+| `Machine/Model.lean` | The state machine over plain lists, with a log of what passed |
+| `Machine/Act.lean`, `Machine/Walk/` | The small actions a step is made of, and the proof that each step is a sequence of them |
+| `Machine/Sound.lean`, `Machine/Keep/` | The invariant of the model, and the proof that each action keeps it |
+| `Machine/Load.lean`, `Machine/Known.lean`, `Machine/Size.lean`, `Machine/Room.lean` | How long the lists of a state can get |
+| `Machine/Refine/` | The proof that each translated function returns what the model does |
 | `Check.lean` | The exported theorems, and the check of what they rest on |
 
-A change to the Rust code that keeps its behaviour needs changes in `Refine` and `Replay` only.
-`Refine.append_step`, `replace_step` and `apply` say that a step keeps what a history means, and
-`Loops.loop_iter` proves what a `for` loop over a slice returns; both are for proofs about more of
-the kernel.
+A change to the Rust code that keeps its behaviour needs changes in the files named `Refine` and in
+`Replay` only. To prove more about `step`, show that every action in `Act.lean` keeps it, and carry
+it over to the code with `Run.model`.
 
 The tools' versions and checksums are in [`mise/tasks/prove`](../mise/tasks/prove). To move to a new
 Aeneas release, change them there, take `lean-toolchain` and the Mathlib revision from the release's

@@ -1,0 +1,520 @@
+import Machine.Model
+import Machine.Trace
+
+/-!
+# The steps a step is made of
+
+Every function of the model is a sequence of the actions below, each with what the code has checked
+before it (`Machine.Walk` proves this). So a property of all runs needs proof for each action only.
+
+`Act i n m s held s' held'`: while the kernel handles input `i`,
+    `s` becomes `s'`. `held` is a ticket
+that is in no field of the state: one that `i` brought, or that an action took from where it waited
+and the next one will answer or put elsewhere. `n` and `m` bound what the action adds to the
+state and the log: see `Machine.Load`.
+-/
+
+namespace Machine
+
+open History
+
+/-- A write of a start. -/
+def Then.isStart : Then → Bool
+  | .spawned _ | .resumed _ => true
+  | _ => false
+
+/-- The write that ends an operation in progress. -/
+def Then.isEnd : Then → Bool
+  | .done _ _ _ | .reported _ => true
+  | _ => false
+
+/-- The write appends a record, and no call or operation in progress waits for it. -/
+def Then.isRecord : Then → Bool
+  | .sampled _ | .recorded _ => true
+  | _ => false
+
+/-- The write is about this call. -/
+def Then.isFor (id : Nat) : Then → Bool
+  | .call other _ => other = id
+  | _ => false
+
+namespace State
+
+/-- What the writes not yet acknowledged are for, oldest first. -/
+def thens (s : State) : List Then := (s.writing.map (·.next)).toList ++ s.queue.map (·.next)
+
+/-! ### Closed forms -/
+
+theorem report_some {s : State} {interrupt : Interrupt} (h : s.interrupt = some interrupt)
+    (op : Nat) (text : Bool) : s.report op text = { s with
+      interrupt := none
+      op := .reporting
+      landed := none
+      telling := s.telling ++ [op]
+      queue := s.queue ++ [⟨s.reportItems interrupt op text, .reported interrupt.op⟩] } := by
+  simp [report, h, enqueue]
+
+/-- What `removeSample` finds. -/
+theorem found_isSome (op : Nat) (samples : List Sample) (found : Option Bool) :
+    (samples.foldl (fun found x => if x.op = op then some x.cut else found) found).isSome =
+      (found.isSome || samples.any (·.op = op)) := by
+  induction samples generalizing found with
+  | nil => simp
+  | cons x xs ih => by_cases hx : x.op = op <;> simp [ih, hx]
+
+theorem endSample_eq (s : State) (op : Nat) (reply : Reply) : s.endSample op reply = { s with
+    samples := s.samples.filter (·.op ≠ op)
+    log := s.log ++ if s.samples.any (·.op = op) then [.effect (.reply op reply)] else [] } := by
+  simp only [endSample, removeSample, found_isSome, tell, say, Option.isSome_none, Bool.false_or]
+  split <;> simp
+
+/-- A pending operation once `op` is dropped. -/
+def _root_.Machine.Pending.drop (op : Nat) (p : Pending) : Pending :=
+  if p.op = op then { p with dropped := true } else p
+
+theorem dropWaiting_eq {s : State} {op : Nat} (h1 : ∀ x ∈ s.samples, x.op ≠ op)
+    (h2 : op ∉ s.telling) : s.dropWaiting op =
+      (s.waits.any (·.op = op) || s.pending.any (fun p => p.op = op ∧ ¬ p.dropped),
+        { s with
+          waits := s.waits.filter (·.op ≠ op)
+          pending := (s.pending.map (Pending.drop op)).filter
+            fun p => !p.dropped || isDispatch p.request }) := by
+  have hs : s.samples.filter (·.op ≠ op) = s.samples :=
+    List.filter_eq_self.mpr (by simpa using h1)
+  have ha : s.samples.any (·.op = op) = false := by simpa using h1
+  simp only [dropWaiting, removeSample, found_isSome, ha, h2, hs]
+  simp
+  rfl
+
+theorem abortCalls_eq (s : State) (cause : Cause) : s.abortCalls cause = { s with
+    calls := match s.op with
+      | .dispatch _ _ => s.calls.map fun c => { c with cut := c.cut || !c.ended }
+      | _ => s.calls
+    log := s.log ++ match s.op with
+      | .dispatch op _ => (s.calls.filter fun c => !c.cut && !c.ended).map fun c =>
+          .effect (.abortCall op c.id cause)
+      | _ => [] } := by
+  unfold abortCalls
+  split <;> simp_all [sayAll]
+
+/-- The calls once a write for call `id` is acknowledged or lost. -/
+def lessWrite (calls : List Call) (id : Nat) : List Call :=
+  (calls.map fun c => if c.id = id then { c with writes := c.writes - 1 } else c).filter
+    fun c => !c.ended || decide (c.writes > 0)
+
+theorem mem_lessWrite {calls : List Call} {id : Nat} {c : Call} : c ∈ lessWrite calls id ↔
+    ∃ d ∈ calls, c = (if d.id = id then { d with writes := d.writes - 1 } else d) ∧
+      (c.ended = false ∨ 0 < c.writes) := by
+  simp only [lessWrite, List.mem_filter, List.mem_map, Bool.or_eq_true, Bool.not_eq_true',
+    decide_eq_true_eq]
+  constructor
+  · rintro ⟨⟨d, hd, rfl⟩, h⟩; exact ⟨d, hd, rfl, h⟩
+  · rintro ⟨d, hd, rfl, h⟩; exact ⟨⟨d, hd, rfl⟩, h⟩
+
+@[simp] theorem lessWrite_nil (id : Nat) : lessWrite [] id = [] := rfl
+
+theorem unwritten_eq (s : State) (next : Then) : s.unwritten next = { s with
+    op := match next with
+      | .done _ _ _ | .reported _ => .none
+      | _ => s.op
+    dropped := match next with
+      | .done _ _ _ => false
+      | _ => s.dropped
+    samples := match next with
+      | .sampled op => s.samples.filter (·.op ≠ op)
+      | _ => s.samples
+    telling := match next with
+      | .reported _ => []
+      | _ => s.telling
+    calls := match next with
+      | .call id _ => lessWrite s.calls id
+      | _ => s.calls
+    log := s.log ++ match next with
+      | .done op _ _ => if s.dropped then [] else [.effect (.reply op (.error .journal))]
+      | .sampled op =>
+        if s.samples.any (·.op = op) then [.effect (.reply op (.error .journal))] else []
+      | .recorded op => [.effect (.reply op (.error .journal))]
+      | .call _ op => op.toList.map fun op => .effect (.reply op (.error .journal))
+      | .reported op => .effect (.reply op (.ok .ignored)) ::
+          s.telling.map fun op => .effect (.reply op (.error .journal))
+      | _ => [] } := by
+  cases next <;>
+    simp [unwritten, endOp, endSample_eq, tell, say, sayAll, endReport, wroteForCall, forgetCalls,
+      lessWrite]
+  rename_i id op
+  cases op <;> simp [tellSome, tell, say]
+
+/-- The ticket of the operation in progress. -/
+def _root_.Machine.Op.ticket : Op → Option Nat
+  | .context op _ | .call op _ | .dispatch op _ | .writing op => some op
+  | .none | .reporting => none
+
+/-- The state once the write in flight is durable. -/
+def landWrite (s : State) (after : St) : State := { s with history := after, writing := none }
+
+/-- The policy returned, and all it waited for is dropped. -/
+def leave (s : State) : State :=
+  { s with
+    phase := .finishing
+    landed := none
+    inboxClosed := true
+    waits := []
+    pending := []
+    samples := []
+    telling := []
+    op := match s.op with
+      | .context _ _ | .call _ _ => .none
+      | op => op
+    dropped := match s.op with
+      | .dispatch _ _ | .writing _ => true
+      | _ => false
+    log := s.log ++ ((s.waits.map fun w => .effect (.reply w.op (.error .closed))) ++
+      (s.pending.filter (!·.dropped)).map (fun p => .effect (.reply p.op (.error .dropped))) ++
+      s.samples.map (fun x => .effect (.reply x.op (.error .dropped))) ++
+      s.telling.map (fun op => .effect (.reply op (.error .dropped))) ++
+      if s.dropped then [] else s.op.ticket.toList.map fun op =>
+          .effect (.reply op (.error .dropped))) }
+
+/-- Nothing has been done with the input yet. -/
+def Fresh (s : State) (i : Input) : Prop := s.log.getLast? = some (.input i)
+
+/-- Nothing beside the operation in progress stands in the way of an operation. -/
+def Free (s : State) (request : Request) : Prop :=
+  s.op = .none ∧ (s.samples = [] ∨ request = .sample)
+
+end State
+
+open State
+
+/-- A ticket in hand, with the messages it brought. -/
+structure Held where
+  op : Nat
+  messages : List Msg
+
+/-- What a pending operation holds. -/
+def Pending.held (p : Pending) : Held where
+  op := p.op
+  messages := match p.request with
+    | .push messages | .checkpoint messages => messages
+    | _ => []
+
+/-- What the operation with ticket `held.op` may write, given the messages in hand. The third index:
+it is a model reply. -/
+inductive Checked (s : State) (held : Held) : List Item → Bool → Prop
+  | push {after : St} : held.messages ≠ [] → checkAll s.history held.messages = .ok after →
+    Checked s held (give held.op held.messages) false
+  | checkpoint {after : St} : s.history.next (s.carryOn held.messages) = .ok after →
+    Checked s held [⟨s.carryOn held.messages, .given held.op⟩] false
+  | reply {m : Msg} {after : St} : m ∈ held.messages →
+    s.history.next (.message m true) = .ok after →
+    Checked s held [⟨.message m true, .given held.op⟩] true
+
+/-- The write for `next` was lost, and `t` is `s` without it: the journal failed it, or the kernel
+found that it breaks a rule. -/
+inductive Lost (i : Input) (s : State) (next : Then) : State → Prop
+  | journal {after : St} : i = .written .failed ∨ i = .written .refused → s.Fresh i →
+    s.writing = some ⟨after, next⟩ → Lost i s next { s with writing := none }
+  | illegal {items : List Item} {rest : List Write} {r : Rule} : s.writing = none →
+    s.queue = ⟨items, next⟩ :: rest → afterAll s.history items = .error r →
+    Lost i s next { s with queue := rest }
+
+inductive Act (i : Input) : Nat → Nat → State → Option Held → State → Option Held → Prop
+  -- Answers
+  | tell {s : State} {h : Held} (r : Reply) : r ≠ .ok .reported →
+    Act i 0 0 s (some h) (s.tell h.op r) none
+  | refused {s : State} (e : Error) : Act i 1 0 s none (s.say (.refused e)) none
+  -- Starts
+  | spawn {s : State} {h : Held} {after : St} : s.phase = .new → s.stop = none →
+    checkAll s.history h.messages = .ok after →
+    Act i 0 0 s (some h) (({ s with phase := .starting } : State).enqueue
+      (agent (.spawned false) :: give h.op h.messages) (.spawned h.op)) none
+  | resume {s : State} {h : Held} {journal : List Entry} {history : St} {r : Resume} :
+    i = .resume h.op journal h.messages → .input i ∈ s.log → s.phase = .new → s.stop = none →
+    s.planResume h.op journal h.messages = .ok (history, r) →
+    Act i 0 history.opened.length s (some h)
+      (({ s with phase := .starting, history := history, resume := some r } : State).sayAll
+        (r.recovering.map .recover)) none
+  | recovered {s : State} {r : Resume} (call : Nat) : s.resume = some r →
+    Act i 0 0 s none
+      { s with resume := some { r with recovering := St.without r.recovering call } } none
+  | resumeWrite {s : State} {r : Resume} : s.resume = some r → r.recovering = [] →
+    Act i 0 0 s none
+      (({ s with resume := none } : State).enqueue (resumeItems r) (.resumed r.op)) none
+  -- The inbox
+  | deliver {s : State} : s.inboxClosed = false → s.queued ≠ maxDelivery →
+    Act i 1 0 s none ((({ s with queued := s.queued + 1, waits := [] } : State).say
+      (.queued (s.queued + 1))).sayAll (s.waits.map fun w => .reply w.op (.ok .ready))) none
+  | closeInbox {s : State} : Act i 0 0 s none s.closeInbox none
+  | wait {s : State} {h : Held} (how : Receive) : s.phase = .running → s.failed = false →
+    s.stop = none → ¬ s.taken < s.queued → s.inboxClosed = false → how ≠ .take →
+    Act i 0 0 s (some h) { s with waits := s.waits ++ [⟨h.op, how⟩] } none
+  | rest {s : State} {h : Option Held} : s.phase = .running → s.isEngaged = false →
+    Act i 0 0 s h s.rest h
+  | takeDelivery {s : State} {h : Held} : s.phase = .running → s.taken < s.queued →
+    Act i 0 0 s (some h) (({ s with taken := s.taken + 1, resting := false } : State).tell h.op
+      (.ok (.took (s.taken + 1)))) none
+  -- Interrupts
+  | interrupt {s : State} {h : Held} {note : Option Msg} : s.interrupt = none →
+    s.canBeInterrupted = true → s.resting = false → s.phase ≠ .new → checkNote note = .ok () →
+    h.messages = note.toList →
+    Act i 0 0 s (some h) { s with interrupt := some ⟨h.op, note⟩ } none
+  | mark {s : State} {h : Held} {delivery : Nat} {note : Option Msg} : s.canBeInterrupted = true →
+    s.taken < delivery → delivery ≤ s.queued → (∀ m ∈ s.marks, m.delivery ≠ delivery) →
+    checkNote note = .ok () → h.messages = note.toList →
+    Act i 0 0 s (some h) { s with marks := s.marks ++ [⟨delivery, ⟨h.op, note⟩⟩] } none
+  | markHit {s : State} {m : Mark} {before after : List Mark} : s.marks = before ++ m :: after →
+    s.phase = .running → m.delivery = s.taken → s.resting = false → s.interrupt = none →
+    Act i 0 0 s none { s with marks := before ++ after, interrupt := some m.interrupt } none
+  | markMiss {s : State} {m : Mark} {before after : List Mark} : s.marks = before ++ m :: after →
+    s.phase = .running → s.interrupt.isSome →
+    Act i 0 0 s none
+      (({ s with marks := before ++ after } : State).tell m.interrupt.op (.ok .ignored)) none
+  | forgetInterrupts {s : State} : Act i 0 0 s none s.forgetInterrupts none
+  -- Stops
+  | stop {s : State} {cause : Cause} : i = .stop cause → s.stop = none → s.phase ≠ .closing →
+    s.phase ≠ .over →
+    Act i 1 0 s none (({ s with stop := some cause } : State).say (.stopped cause)) none
+  | abortOp {s : State} (cause : Cause) : Act i 0 0 s none (s.abortOp cause) none
+  | abortSamples {s : State} (cause : Cause) : Act i 0 0 s none (s.abortSamples cause) none
+  | abortCalls {s : State} (cause : Cause) : Act i 0 0 s none (s.abortCalls cause) none
+  | endWaits {s : State} (e : Error) : Act i 0 0 s none (s.endWaits e) none
+  | stopResume {s : State} {r : Resume} {cause : Cause} : s.resume = some r → s.stop = some cause →
+    Act i 1 0 s none ((((({ s with resume := none } : State).say .stopRecovery).tell r.op
+      (.error (.stopped cause)))).over false) none
+  -- Operations
+  | ask {s : State} {op : Nat} {request : Request} : i = .begin op request → s.phase = .running →
+    Act i 0 0 s (some (Pending.held ⟨op, request, false⟩))
+      { s with resting := false, pending := s.pending ++ [⟨op, request, false⟩] } none
+  /-- The oldest pending operation begins. -/
+  | next {s : State} {p : Pending} {rest : List Pending} : s.pending = p :: rest →
+    p.dropped = false → s.Free p.request →
+    Act i 0 0 s none { s with pending := rest, landed := none } (some p.held)
+  | nextDropped {s : State} {p : Pending} {rest : List Pending} : s.pending = p :: rest →
+    p.dropped = true → s.Free p.request → s.failed = false →
+    Act i 0 0 s none (({ s with pending := rest } : State).abandon p.op) none
+  | nextForgotten {s : State} {p : Pending} {rest : List Pending} : s.pending = p :: rest →
+    p.dropped = true → s.Free p.request → s.failed = true →
+    Act i 0 0 s none { s with pending := rest } none
+  | startContext {s : State} {h : Held} : s.phase = .running → s.failed = false → s.stop = none →
+      s.interrupt = none →
+    s.Free .context → s.landed = none → s.history.opened = [] →
+    Act i 0 0 s (some h) (({ s with op := .context h.op false } : State).say (.run h.op)) none
+  | startCall {s : State} {h : Held} : s.phase = .running → s.failed = false → s.stop = none →
+      s.interrupt = none →
+    s.Free .call → s.landed = none → s.history.opened = [] → s.history.turns ≠ maxTurns →
+    Act i 0 0 s (some h) (({ s with op := .call h.op false } : State).say (.run h.op)) none
+  | startSample {s : State} {h : Held} : s.phase = .running → s.failed = false → s.stop = none →
+      s.interrupt = none →
+    s.Free .sample → s.landed = none → Act i 0 0 s (some h) (s.startSample h.op) none
+  | startDispatch {s : State} {h : Held} (max : Nat) : s.phase = .running → s.failed = false →
+    s.Free (.dispatch max) → s.landed = none → s.history.opened ≠ [] →
+    Act i 0 0 s (some h) { s with op := .dispatch h.op max } none
+  /-- The chain in progress ended. -/
+  | chainEnded {s : State} {op : Nat} {cut : Bool} (messages : List Msg) :
+    s.op = .context op cut ∨ s.op = .call op cut → s.dropped = false →
+    (∀ m ∈ messages, (∃ ms, i = .contextEnded op (.replace ms) ∧ m ∈ ms) ∨
+      ∃ text, i = .modelEnded op (some m) text) →
+    Act i 2 0 s none { s with op := .none } (some ⟨op, messages⟩)
+  | writeLast {s : State} {h : Held} {items : List Item} {landed : Bool} : s.phase = .running →
+      s.failed = false →
+    s.op = .none → s.samples = [] → s.landed = none → Checked s h items landed →
+    Act i 0 0 s (some h) (s.writeLast h.op items (.ok .completed) landed) none
+  | report {s : State} {h : Held} {interrupt : Interrupt} (text : Bool) : s.phase = .running →
+    s.failed = false → s.stop = none → s.op = .none → s.dropped = false →
+    s.interrupt = some interrupt →
+    (text = true → s.history.opened = [] ∧ s.history.turns ≠ maxTurns) →
+    Act i 0 0 s (some h) { s with
+      interrupt := none
+      op := .reporting
+      landed := none
+      telling := s.telling ++ [h.op]
+      queue := s.queue ++ [⟨s.reportItems interrupt h.op text, .reported interrupt.op⟩] } none
+  -- Samples
+  | takeSample {s : State} {x : Sample} (messages : List Msg) : x ∈ s.samples → x.ended = false →
+    (∀ m ∈ messages, ∃ text, i = .modelEnded x.op (some m) text) →
+    Act i 2 0 s none { s with samples := s.samples.filter (·.op ≠ x.op) } (some ⟨x.op, messages⟩)
+  | tellSample {s : State} {h : Held} : s.phase = .running → s.failed = false → s.stop = none →
+      s.op = .reporting →
+    Act i 0 0 s (some h) { s with telling := s.telling ++ [h.op] } none
+  | recordSample {s : State} {h : Held} : s.phase = .running → s.failed = false →
+    s.stop = none → s.op = .none → s.landed = none → s.interrupt = none →
+    Act i 1 0 s (some h) (({ s with samples := s.samples ++ [⟨h.op, false, true⟩] } : State).enqueue
+      [⟨.record, .given h.op⟩] (.sampled h.op)) none
+  -- Drops
+  | dropSample {s : State} {op : Nat} : i = .drop op ∨ i = .returned →
+      (∃ x ∈ s.samples, x.op = op) →
+    Act i 2 0 s none { s with samples := s.samples.filter (·.op ≠ op) } (some ⟨op, []⟩)
+  | dropTold {s : State} {op : Nat} : op ∈ s.telling →
+    Act i 2 0 s none { s with telling := St.without s.telling op } (some ⟨op, []⟩)
+  | dropWaiting {s : State} {op : Nat} : (∀ x ∈ s.samples, x.op ≠ op) → op ∉ s.telling →
+    Act i 3 0 s none { s with
+      waits := s.waits.filter (·.op ≠ op)
+      pending := (s.pending.map (Pending.drop op)).filter
+        fun p => !p.dropped || isDispatch p.request }
+      (if s.waits.any (·.op = op) || s.pending.any (fun p => p.op = op ∧ ¬ p.dropped) then
+        some ⟨op, []⟩ else none)
+  | dropRunning {s : State} {op : Nat} : (∃ max, s.op = .dispatch op max) ∨ s.op = .writing op →
+    s.dropped = false → Act i 3 0 s none { s with dropped := true } (some ⟨op, []⟩)
+  | dropLanded {s : State} {op : Nat} : s.op = .none → s.landed = some op →
+    Act i 3 0 s none (s.abandon op) none
+  -- Calls
+  | startOne {s : State} {op max id : Nat} : s.op = .dispatch op max → s.halted = false →
+    id ∈ s.history.opened → id ∉ s.calls.map (·.id) →
+    Act i 0 0 s none (({ s with
+      calls := s.calls ++ [⟨id, false, false, decide (id ∈ s.history.parked), false, 0⟩] } :
+      State).say (.startCall op id)) none
+  | callEnded {s : State} {dispatch id max : Nat} {how : CallEnd} {call : Call}
+    {before after : List Call} : i = .callEnded dispatch id how →
+    s.op = .dispatch dispatch max → s.calls = before ++ call :: after → call.id = id →
+    call.ended = false →
+    s.callSource call dispatch how = none ∨ s.failed = true →
+    Act i 2 0 s none
+      ({ s with calls := before ++ { call with ended := true } :: after } : State).forgetCalls none
+  | callReturned {s : State} {dispatch id max : Nat} {how : CallEnd} {source : Source}
+    {call : Call}
+    {before after : List Call} : i = .callEnded dispatch id how →
+    s.op = .dispatch dispatch max → s.calls = before ++ call :: after → call.id = id →
+    call.ended = false →
+    s.callSource call dispatch how = some source → s.failed = false →
+    Act i 5 0 s none (({ s with
+      calls := before ++ { call with ended := true, writes := call.writes + 1 } :: after } :
+      State).enqueue [⟨results [id], source⟩] (.call id none)).forgetCalls none
+  | park {s : State} {h : Held} {dispatch id max : Nat} {call : Call}
+    {before after : List Call} :
+    s.keepParked = true → s.op = .dispatch dispatch max → s.calls = before ++ call :: after →
+    call.id = id → call.ended = false →
+    call.cut = false → call.waiting = false → call.parked = false →
+    Act i 0 0 s (some h) (({ s with calls := before ++
+      { call with waiting := true, parked := true, writes := call.writes + 1 } :: after } :
+      State).enqueue [agent (.parked id)] (.call id (some h.op))) none
+  | parkAgain {s : State} {h : Held} {dispatch id max : Nat} {call : Call}
+    {before after : List Call} :
+    s.keepParked = true → s.op = .dispatch dispatch max → s.calls = before ++ call :: after →
+    call.id = id → call.ended = false →
+    call.cut = false → call.waiting = false → call.parked = true →
+    Act i 0 0 s (some h) (({ s with calls := before ++ { call with waiting := true } :: after } :
+      State).tell h.op (.ok .completed)) none
+  | unpark {s : State} {h : Held} {dispatch id max : Nat} {call : Call}
+    {before after : List Call} :
+    s.op = .dispatch dispatch max → s.calls = before ++ call :: after → call.id = id →
+    call.ended = false →
+    call.cut = false → call.waiting = true →
+    Act i 0 0 s (some h) (({ s with calls := before ++
+      { call with waiting := false, parked := false, writes := call.writes + 1 } :: after } :
+      State).enqueue [agent (.unparked id)] (.call id (some h.op))) none
+  /-- The calls of the dispatch are done, and its reply is due. -/
+  | dispatched {s : State} {op max : Nat} : s.op = .dispatch op max → s.calls = [] →
+    s.dropped = false → Act i 0 0 s none { s with op := .none } (some ⟨op, []⟩)
+  | dispatchedUnheard {s : State} {op max : Nat} : s.op = .dispatch op max → s.calls = [] →
+    s.dropped = true → s.failed = true ∨ s.answers = [] →
+    Act i 0 0 s none { s with op := .none, dropped := false } none
+  | answerOpen {s : State} {op max : Nat} (r : Reply) : s.op = .dispatch op max → s.calls = [] →
+    s.failed = false → s.stop.isSome ∨ s.dropped = true → s.answers ≠ [] → r ≠ .ok .reported →
+    Act i 0 0 s none (s.writeLast op s.answers r false) none
+  -- Records
+  | record {s : State} {h : Held} : s.phase = .running ∨ s.phase = .finishing → s.failed = false →
+    Act i 0 0 s (some h) (s.enqueue [⟨.record, .given h.op⟩] (.recorded h.op)) none
+  -- Writes
+  | write {s : State} {w : Write} {rest : List Write} {after : St} : s.writing = none →
+    s.queue = w :: rest → afterAll s.history w.items = .ok after →
+    Act i 0 0 s none (({ s with writing := some ⟨after, w.next⟩, queue := rest } : State).say
+      (.write w.items)) none
+  | started {s : State} {after : St} {op : Nat} {next : Then} : i = .written .durable → s.Fresh i →
+    s.writing = some ⟨after, next⟩ → next = .spawned op ∨ next = .resumed op →
+    Act i 2 after.opened.length s none { s.landWrite after with phase := .running } (some ⟨op, []⟩)
+  | done {s : State} {after : St} {op : Nat} {r : Reply} {landed : Bool} : i = .written .durable →
+      s.Fresh i →
+    s.writing = some ⟨after, .done op r landed⟩ →
+    Act i 0 after.opened.length s none (s.landWrite after |>.endOp op r) none
+  | landed {s : State} {after : St} {op : Nat} {r : Reply} : i = .written .durable → s.Fresh i →
+    s.writing = some ⟨after, .done op r true⟩ → after.opened ≠ [] → s.dropped = false →
+    Act i 0 after.opened.length s none
+      { (s.landWrite after).endOp op r with landed := some op } none
+  | landedUnheard {s : State} {after : St} {op : Nat} {r : Reply} : i = .written .durable →
+      s.Fresh i →
+    s.writing = some ⟨after, .done op r true⟩ → after.opened ≠ [] → s.dropped = true →
+    Act i 2 after.opened.length s none ((s.landWrite after).abandon op) none
+  | sampled {s : State} {after : St} {op : Nat} : i = .written .durable → s.Fresh i →
+    s.writing = some ⟨after, .sampled op⟩ →
+    Act i 0 after.opened.length s none ((s.landWrite after).endSample op (.ok .completed)) none
+  | recorded {s : State} {after : St} {op : Nat} : i = .written .durable → s.Fresh i →
+    s.writing = some ⟨after, .recorded op⟩ →
+    Act i 0 after.opened.length s none ((s.landWrite after).tell op (.ok .completed)) none
+  | called {s : State} {after : St} {call : Nat} {op : Option Nat} : i = .written .durable →
+      s.Fresh i →
+    s.writing = some ⟨after, .call call op⟩ →
+    Act i 0 after.opened.length s none { s with
+      history := after
+      writing := none
+      calls := lessWrite s.calls call
+      log := s.log ++ op.toList.map fun op => .effect (.reply op (.ok .completed)) } none
+  | reported {s : State} {after : St} {op : Nat} : i = .written .durable → s.Fresh i →
+    s.writing = some ⟨after, .reported op⟩ →
+    Act i 0 after.opened.length s none
+      (((s.landWrite after).tell op (.ok .reported)).endReport .interrupted) none
+  | finished {s : State} {after : St} : i = .written .durable → s.Fresh i →
+    s.writing = some ⟨after, .finished⟩ → Act i 0 after.opened.length s none
+        ((s.landWrite after).over true) none
+  -- Failed writes
+  | lost {s t : State} {next : Then} : Lost i s next t → next.isStart = false → next ≠ .finished →
+    Act i 0 0 s none (({ t with failed := true } : State).unwritten next) none
+  | lostQueued {s : State} {w : Write} {rest : List Write} : s.failed = true → s.writing = none →
+    s.queue = w :: rest →
+    Act i 0 0 s none (({ s with queue := rest } : State).unwritten w.next) none
+  | spawnLost {s t : State} {op : Nat} : Lost i s (.spawned op) t →
+    Act i 0 0 s none (({ t with failed := true, phase := .closing } : State).tell op
+      (.error .journal)) none
+  | resumeLost {s t : State} {op : Nat} : Lost i s (.resumed op) t →
+    Act i 1 0 s none ((({ t with failed := true } : State).tell op (.error .journal)).over false)
+      none
+  | refusedStart {s : State} {after : St} {op : Nat} {next : Then} (e : Error) :
+    i = .written .refused → s.Fresh i → s.writing = some ⟨after, next⟩ →
+    next = .spawned op ∨ next = .resumed op →
+    Act i 1 0 s none ((({ s with writing := none } : State).tell op (.error e)).over false) none
+  | finishLost {s t : State} : Lost i s .finished t →
+    Act i 0 0 s none (({ t with failed := true } : State).over false) none
+  -- The end
+  | childrenClosed {s : State} : s.phase = .finishing →
+    Act i 0 0 s none { s with childrenClosed := true } none
+  | returned {s : State} : i = .returned → s.phase = .running → Act i 1 0 s none s.leave none
+  | closeChildren {s : State} : i = .returned → s.phase = .finishing →
+    Act i 1 0 s none (s.say (.closeChildren (s.stop.getD .parentFinished))) none
+  | finish {s : State} : s.phase = .finishing → s.childrenClosed = true → s.op = .none →
+    Act i 2 0 s none s.finish none
+  | finishAgain {s : State} : s.phase = .closing → s.failed = true → s.writing = none →
+    s.queue = [] → Act i 2 0 s none s.finish none
+
+/-- Write what an action does as an update of the state's fields. -/
+macro "forms" : tactic => `(tactic| simp only [tell, say, sayAll, enqueue, endOp, writeLast,
+  forgetInterrupt, forgetInterrupts, abortOp, abortSamples, abortCalls_eq, over, landWrite,
+  endReport, abandon, finish, leave, closeInbox, endWaits, rest, startSample, Free,
+  forgetCalls, endSample_eq, unwritten_eq, thens] at *)
+
+/-- Take the action `a` apart, one goal for each kind, with what it does as an update. -/
+macro "acts " a:ident : tactic => `(tactic|
+  (cases $a:ident <;> (try cases ‹Lost _ _ _ _›) <;> (try forms)))
+
+/-- A sequence of actions. -/
+inductive Acts (i : Input) : Nat → Nat → State → Option Held → State → Option Held → Prop
+  | refl {s : State} {h : Option Held} : Acts i 0 0 s h s h
+  | snoc {n m n' m' : Nat} {s t u : State} {h k l : Option Held} :
+    Acts i n m s h t k → Act i n' m' t k u l → Acts i (n + n') (m + m') s h u l
+  | weaken {n m n' m' : Nat} {s t : State} {h k : Option Held} :
+    Acts i n m s h t k → n ≤ n' → m ≤ m' → Acts i n' m' s h t k
+
+theorem Act.one {i : Input} {n m : Nat} {s t : State} {h k : Option Held} (a : Act i n m s h t k) :
+    Acts i n m s h t k := by simpa using Acts.refl.snoc a
+
+theorem Acts.trans {i : Input} {n m n' m' : Nat} {s t u : State} {h k l : Option Held}
+    (a : Acts i n m s h t k) (b : Acts i n' m' t k u l) : Acts i (n + n') (m + m') s h u l := by
+  induction b with
+  | refl => exact a
+  | snoc _ c ih => simpa [Nat.add_assoc] using (ih a).snoc c
+  | weaken _ h1 h2 ih => exact (ih a).weaken (by omega) (by omega)
+
+/-- Free actions before others. -/
+theorem Acts.then {i : Input} {n m : Nat} {s t u : State} {h k l : Option Held}
+    (a : Acts i 0 0 s h t k) (b : Acts i n m t k u l) : Acts i n m s h u l := by
+  simpa using a.trans b
+
+end Machine

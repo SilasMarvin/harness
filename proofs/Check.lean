@@ -1,5 +1,6 @@
 import Generated.Kernel
 import History.Theorems
+import Machine.Theorems
 
 /-!
 What the theorems rest on. `mise run prove` runs this file after the build. It fails if a theorem
@@ -11,6 +12,7 @@ open Lean Elab Command
 
 /-- The theorems the README states. -/
 def exported : List Name := [
+  -- The history rules.
   -- 1. Every function returns.
   ``History.check_total, ``History.apply_total, ``History.restore_total, ``History.replay_total,
   -- 2. The rules are exact.
@@ -26,7 +28,10 @@ def exported : List Name := [
   -- 5. Consequences.
   ``History.reached_valid, ``History.one_result, ``History.result_has_use,
   ``History.only_tools_between, ``History.reply_after_answers, ``History.Valid.one_result,
-  ``History.Valid.only_tools_between, ``History.no_turns_of_empty]
+  ``History.Valid.only_tools_between, ``History.no_turns_of_empty,
+  -- The state machine.
+  -- 1. `step` always returns.
+  ``Machine.new_total, ``Machine.step_total]
 
 def standard : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
@@ -47,7 +52,7 @@ def axiomsOf (env : Environment) (cs : List Name) : List Name :=
 run_cmd do
   let env ← getEnv
   let modules := (env.header.moduleNames.zip env.header.moduleData).toList
-  let ours := (modules.filter fun m => [`Generated, `History].contains m.1.getRoot).flatMap
+  let ours := (modules.filter fun m => [`Generated, `History, `Machine].contains m.1.getRoot).flatMap
     fun m => m.2.constNames.toList
   for c in exported do
     unless env.find? c matches some (.thmInfo _) do throwError "{c} is not a theorem"
