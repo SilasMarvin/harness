@@ -122,7 +122,7 @@ impl Checker<'_> {
                         if !m.message.tool_uses().is_empty())
                 })
         });
-        let replied = replied.map(|(at, _)| at).last();
+        let replied = replied.map(|(at, _)| at).max();
         let (mut open, mut over) = (Vec::new(), None);
         for (i, what) in self.between(life.from, begun) {
             match what {

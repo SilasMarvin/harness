@@ -194,6 +194,14 @@ impl Checker<'_> {
         }
     }
 
+    /// Whether a tool of `life` itself failed with `cancelled` before `at`.
+    fn says_cancelled(&self, life: &Life, at: usize) -> bool {
+        self.between(life.from, at).any(|(_, what)| {
+            matches!(what, What::ToolEnded { agent, result: Some(Err(text)), .. }
+                if *agent == life.agent && text == "cancelled")
+        })
+    }
+
     /// A parked call that has not returned stays open unless its agent is cancelled or interrupted,
     /// or drops its work.
     fn parked_calls(&self, life: &Life, found: &mut Found) {
@@ -225,7 +233,10 @@ impl Checker<'_> {
                                 || self.drops_since_reply(life, at);
                             if text.starts_with("unknown outcome: ") {
                                 wrong("answered", format!("{} got `{text}`", result.id));
-                            } else if text == "cancelled" && !stopped {
+                            } else if text == "cancelled"
+                                && !stopped
+                                && !self.says_cancelled(life, at)
+                            {
                                 wrong("answered", format!("nothing stopped {}", result.id));
                             }
                         }

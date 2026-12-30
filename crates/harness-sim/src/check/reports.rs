@@ -404,11 +404,7 @@ impl Checker<'_> {
             return;
         }
         let name = self.name(life.agent);
-        // A run of a call that stops while it is parked and stays open is not reported to end.
-        // Another run of it starts once that it is parked is journaled, or none does. It stays
-        // parked for that run too, which is left in the same way.
-        let mut parked = BTreeSet::new();
-        let mut left: BTreeMap<&str, usize> = BTreeMap::new();
+        // A call that is parked as its agent finishes stays open, and is not reported to end.
         let stays = life.finish.map(|finish| self.kept_parked(life.agent, finish));
         let mut models: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
         let mut tools: BTreeMap<&str, (usize, usize, bool)> = BTreeMap::new();
@@ -417,18 +413,12 @@ impl Checker<'_> {
                 Event::ModelCallStarted(started) => models.entry(started.call).or_default().0 += 1,
                 Event::ModelCallCompleted(ended) => models.entry(ended.call).or_default().1 += 1,
                 Event::ModelCallFailed(ended) => models.entry(ended.call).or_default().1 += 1,
-                Event::ToolCallParked(event) => _ = parked.insert(&*event.tool_use),
-                Event::ToolCallUnparked(event) => _ = parked.remove(&*event.tool_use),
                 Event::ToolCallStarted(started) => {
-                    if parked.contains(&*started.tool_use) {
-                        *left.entry(&started.tool_use).or_default() += 1;
-                    }
                     let tool = tools.entry(&started.tool_use).or_default();
                     tool.0 += 1;
                     tool.2 |= started.origin != ToolCallOrigin::Model;
                 }
                 Event::ToolCallCompleted(ended) => {
-                    parked.remove(&*ended.tool_use);
                     let tool = tools.entry(&ended.tool_use).or_default();
                     tool.1 += 1;
                 }
@@ -446,8 +436,7 @@ impl Checker<'_> {
             // A call stopped before it starts is only reported to end, and one whose result cannot
             // be journaled only to start.
             let failed = !invoked && life.failure.is_some();
-            let left = left.get(id).copied().unwrap_or(0)
-                + usize::from(stays.as_ref().is_some_and(|stays| stays.contains(id)));
+            let left = usize::from(stays.as_ref().is_some_and(|stays| stays.contains(id)));
             if ends < starts && !failed && starts - ends > left || invoked && ends > starts {
                 let detail =
                     format!("{name}: tool call {id} starts {starts} times and ends {ends}");
