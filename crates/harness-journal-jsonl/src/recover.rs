@@ -5,13 +5,15 @@
 //! can damage only the last append's lines, by cutting them short or by leaving a hole that reads
 //! as zeros, which JSON text never contains. Damage of that shape is dropped, with the rest of
 //! its append. Any other damage, and any damage a later append follows, is to acknowledged
-//! records, and fails the open.
+//! records, and fails the open. A file that starts with a hole may be of another kind, so its
+//! damage is dropped only if the hole is of whole pages and a record of the same append follows.
 
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufRead;
 use std::io::BufReader;
 use std::io::Read;
+use std::io::Seek;
 use std::path::Path;
 
 use harness_core::AgentId;
@@ -66,6 +68,9 @@ fn alone() -> (u64, u64) {
 /// How every line this journal writes starts.
 const START: &[u8] = b"{\"seq\":";
 
+/// A system writes files back in pages of this size or a multiple of it, and leaves out whole ones.
+const PAGE: u64 = 4096;
+
 /// Whether `line` starts as a record does, or was cut before that shows.
 fn starts_like_a_record(line: &[u8]) -> bool {
     let shown = line.len().min(START.len());
@@ -90,20 +95,29 @@ pub(crate) fn recover(file: &File, path: &Path) -> Result<Recovered, Error> {
     };
     let mut reader = BufReader::with_capacity(1 << 16, file);
     // Checked before reading a line, which in a file of another kind can be the whole file.
-    match reader.fill_buf()?.first().copied() {
+    let first = reader.fill_buf()?.first().copied();
+    let starts_with_hole = match first {
         None => return Ok(found),
-        Some(0) if all_zeros(&mut reader)? => {
-            found.torn = true;
-            return Ok(found);
-        }
-        Some(b'{') => {}
-        Some(_) => {
-            return Err(Error::Journal(format!(
-                "{}: not a journal: line 1 is not a record",
-                path.display()
-            )));
-        }
+        Some(0) => match leading_zeros(&mut reader)? {
+            None => {
+                found.torn = true;
+                return Ok(found);
+            }
+            Some(zeros) => {
+                reader.rewind()?;
+                zeros.is_multiple_of(PAGE)
+            }
+        },
+        Some(_) => false,
+    };
+    if !starts_with_hole && first != Some(b'{') {
+        return Err(Error::Journal(format!(
+            "{}: not a journal: line 1 is not a record",
+            path.display()
+        )));
     }
+    // Whether a record shows that the file is a journal.
+    let mut is_journal = !starts_with_hole;
 
     let mut batch: Option<Batch> = None;
     let mut offset = 0;
@@ -124,7 +138,8 @@ pub(crate) fn recover(file: &File, path: &Path) -> Result<Recovered, Error> {
             Ok(header) => header,
             Err(e) => {
                 let cut = !ended && e.is_eof() && starts_like_a_record(body);
-                let hole = body.contains(&0) && (line_no > 1 || starts_like_a_record(body));
+                let hole = body.contains(&0)
+                    && (line_no > 1 || starts_with_hole || starts_like_a_record(body));
                 if cut || hole {
                     found.torn = true;
                     continue;
@@ -139,6 +154,7 @@ pub(crate) fn recover(file: &File, path: &Path) -> Result<Recovered, Error> {
         if found.torn {
             let first = seq.checked_sub(place - 1);
             if place > 1 && first.is_some() && first == found.next_seq {
+                is_journal = true;
                 continue;
             }
             return Err(corrupt("a later append follows damaged records".into()));
@@ -178,17 +194,29 @@ pub(crate) fn recover(file: &File, path: &Path) -> Result<Recovered, Error> {
             found.unterminated = !ended;
         }
     }
+    if !is_journal {
+        return Err(Error::Journal(format!(
+            "{}: no line is a record: either this is not a journal, or a crash damaged its first \
+             append and it holds no acknowledged record; if so, delete it",
+            path.display()
+        )));
+    }
     found.torn |= batch.is_some();
     Ok(found)
 }
 
-fn all_zeros(reader: &mut impl Read) -> std::io::Result<bool> {
+/// How many zeros come before the first other byte; `None` if there is no other byte.
+fn leading_zeros(reader: &mut impl Read) -> std::io::Result<Option<u64>> {
     let mut chunk = vec![0; 1 << 16];
+    let mut zeros = 0;
     loop {
-        match reader.read(&mut chunk)? {
-            0 => return Ok(true),
-            n if chunk[..n].iter().any(|byte| *byte != 0) => return Ok(false),
-            _ => {}
+        let read = reader.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(None);
+        }
+        match chunk[..read].iter().position(|byte| *byte != 0) {
+            Some(before) => return Ok(Some(zeros + before as u64)),
+            None => zeros += read as u64,
         }
     }
 }
