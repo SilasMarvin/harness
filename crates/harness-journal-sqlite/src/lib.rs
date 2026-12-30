@@ -44,6 +44,9 @@
 //! longer than its `busy_timeout` for the lock fails with [`Error::Journal`] instead, which says
 //! nothing about whether another journal has the agent.
 //!
+//! Journals write in turn, however much one of them has to write: the next to have the database's
+//! write lock holds an advisory lock on the file `<database>-turns` until it has it.
+//!
 //! A journal records the agents it holds in the database under an owner id, and holds an
 //! exclusive advisory lock on the owner file `<database>-owners/<id>.lock`. An agent is held while
 //! its owner's file is locked, so the operating system releases a crashed process's agents. A
@@ -51,7 +54,7 @@
 //! journal that has spawned an agent keeps one file open, however many agents it runs. On Unix an
 //! owner file is removed when its journal drops, or when a claim finds that its journal crashed;
 //! elsewhere it stays, one empty file per journal that spawned. Where the platform does not
-//! support file locks, appending an `AgentSpawned` fails, so no agent can be spawned.
+//! support file locks, opening a journal fails.
 //!
 //! # Reading and following
 //!
@@ -124,6 +127,52 @@ struct Owners {
     /// Which file was there when the journal opened.
     file: FileId,
     held: Mutex<Option<Owner>>,
+    turns: Turns,
+}
+
+/// Lets the journals that share a database write in turn. SQLite's write lock goes to whoever asks
+/// first once it is free, and a journal with much to write asks at once, so it could keep it from
+/// one that looks again only now and then for longer than its `busy_timeout`.
+struct Turns {
+    /// Locked by the journal that is to have the write lock next, until it has it. This decides
+    /// only whose turn it is: the write lock alone keeps writes apart.
+    file: File,
+    busy_timeout: Duration,
+}
+
+/// How long a journal that waits to write sleeps before it looks again.
+const LOOK_AGAIN: Duration = Duration::from_millis(1);
+
+impl Turns {
+    /// Begin a transaction that holds the write lock, once it is this journal's turn. Fails when
+    /// that takes longer than `busy_timeout`.
+    fn begin<'a>(&self, db: &'a Connection) -> Result<rusqlite::Transaction<'a>, Error> {
+        let started = std::time::Instant::now();
+        let mut next = false;
+        // Waiting is done here, since SQLite looks again only every 100 ms after a while.
+        db.busy_timeout(Duration::ZERO).map_err(error)?;
+        let tx = loop {
+            next = next
+                || match self.file.try_lock() {
+                    Ok(()) => true,
+                    Err(std::fs::TryLockError::WouldBlock) => false,
+                    Err(std::fs::TryLockError::Error(e)) => break Err(error(e)),
+                };
+            let late = started.elapsed() >= self.busy_timeout;
+            if next || late {
+                match rusqlite::Transaction::new_unchecked(db, TransactionBehavior::Immediate) {
+                    Err(e) if !late && e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {}
+                    tx => break tx.map_err(error),
+                }
+            }
+            std::thread::sleep(LOOK_AGAIN);
+        };
+        if next {
+            self.file.unlock().map_err(error)?;
+        }
+        db.busy_timeout(self.busy_timeout).map_err(error)?;
+        tx
+    }
 }
 
 /// An owner id and the locked file that keeps it alive.
@@ -405,14 +454,14 @@ fn publish(inner: &Inner, value: Result<Option<u64>, Error>) {
 
 async fn run<T: Send + 'static>(
     inner: Arc<Inner>,
-    f: impl FnOnce(&Inner, &mut Connection) -> Result<T, Error> + Send + 'static,
+    f: impl FnOnce(&Inner, &Connection) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
     tokio::task::spawn_blocking(move || {
-        let mut db = inner.db.lock();
+        let db = inner.db.lock();
         if !db.is_autocommit() {
             return Err(error("connection has an unfinished transaction; reopen the journal"));
         }
-        let result = f(&inner, &mut db);
+        let result = f(&inner, &db);
         if !db.is_autocommit() {
             return Err(error("transaction cleanup failed; reopen the journal"));
         }
@@ -472,14 +521,19 @@ impl SqliteJournal {
             let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let mut db = Connection::open_with_flags(&path, flags).map_err(error)?;
+            let db = Connection::open_with_flags(&path, flags).map_err(error)?;
             // Owner files are found by path, so every way of naming the database, through a link
             // or relative to any directory, must find the same ones.
             let path = std::fs::canonicalize(&path).map_err(error)?;
             db.busy_timeout(busy_timeout).map_err(error)?;
             use_wal(&db, busy_timeout)?;
             db.pragma_update(None, "synchronous", "FULL").map_err(error)?;
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+            let file = file_id(&path).map_err(error)?;
+            let mut turns = path.clone().into_os_string();
+            turns.push("-turns");
+            let turns = File::options().create(true).truncate(false).write(true).open(turns);
+            let turns = Turns { file: turns.map_err(error)?, busy_timeout };
+            let tx = turns.begin(&db)?;
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS harness_records (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT CHECK(seq > 0 AND seq < 9223372036854775807),
@@ -497,8 +551,7 @@ impl SqliteJournal {
             .map_err(error)?;
             tx.commit().map_err(error)?;
             let (head, _) = watch::channel(Ok(head_of(&db)?));
-            let file = file_id(&path).map_err(error)?;
-            let owners = Owners { path, file, held: Mutex::new(None) };
+            let owners = Owners { path, file, held: Mutex::new(None), turns };
             Ok::<_, Error>((Arc::new(Inner { db: Mutex::new(db), head }), Arc::new(owners)))
         })
         .await
@@ -520,7 +573,7 @@ impl SqliteJournal {
     pub async fn remove_agent(&self, agent: AgentId) -> Result<u64, Error> {
         let owners = self.owners.clone();
         run(self.inner.clone(), move |_, db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+            let tx = owners.turns.begin(db)?;
             owners.check_not_running(&tx, agent)?;
             match last_event(&tx, agent)?.as_deref() {
                 None => return Err(Error::NotJournaled(agent)),
@@ -549,27 +602,27 @@ impl SqliteJournal {
     /// Every other record is kept, its `AgentSpawned`, `AgentFinished`, `ModelCallCompleted` and
     /// custom events included, so [`history`](harness_core::history),
     /// [`is_open`](harness_core::is_open) and `load_resume` return the same for the agent before
-    /// and after, and a policy still reads back what it recorded. The user messages each run was
-    /// started with, those after an `AgentSpawned` and before anything the agent did, are kept
-    /// too: a policy that reads its records, as `harness-policies`' `Service` does, tells from
-    /// them that a run was given input.
+    /// and after, and a policy still reads back what it recorded.
     ///
     /// A reply journaled before model calls were journaled has no `ModelCallCompleted`: its usage
     /// is only on its `MessageAppended`. Removing such replies lowers what
     /// [`usage`](harness_core::usage) reads for the agent.
     pub async fn remove_superseded(&self, agent: AgentId) -> Result<u64, Error> {
+        let owners = self.owners.clone();
         run(self.inner.clone(), move |_, db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
-            let superseded = superseded(&tx, agent).map_err(error)?;
-            {
-                let mut delete =
-                    tx.prepare("DELETE FROM harness_records WHERE seq = ?1").map_err(error)?;
-                for seq in &superseded {
-                    delete.execute([seq]).map_err(error)?;
-                }
-            }
+            let tx = owners.turns.begin(db)?;
+            let removed = tx
+                .execute(
+                    "DELETE FROM harness_records WHERE agent = ?1
+                    AND json_extract(event, '$.event')
+                        IN ('message_appended', 'interrupted', 'context_checkpoint')
+                    AND seq < (SELECT MAX(seq) FROM harness_records WHERE agent = ?1
+                        AND json_extract(event, '$.event') = 'context_checkpoint')",
+                    [agent.to_string()],
+                )
+                .map_err(error)?;
             tx.commit().map_err(error)?;
-            Ok(superseded.len() as u64)
+            Ok(removed as u64)
         })
         .await
     }
@@ -630,40 +683,6 @@ async fn decode(rows: Vec<Row>, path: &Path) -> Result<Vec<Result<Record, Error>
         Err(e) => Err(error(format!("{}: record {seq}: {e}", path.display()))),
     };
     tokio::task::spawn_blocking(move || rows.into_iter().map(decode).collect()).await.map_err(error)
-}
-
-/// The sequences of the records of `agent` that [`SqliteJournal::remove_superseded`] removes.
-fn superseded(tx: &rusqlite::Transaction<'_>, agent: AgentId) -> rusqlite::Result<Vec<u64>> {
-    let mut query = tx.prepare(
-        "SELECT seq, json_extract(event, '$.event'), json_extract(event, '$.message.role')
-        FROM harness_records WHERE agent = ?1
-        AND seq < (SELECT MAX(seq) FROM harness_records WHERE agent = ?1
-            AND json_extract(event, '$.event') = 'context_checkpoint')
-        ORDER BY seq",
-    )?;
-    let mut rows = query.query([agent.to_string()])?;
-    let mut superseded = Vec::new();
-    // Whether every record since the latest `AgentSpawned` is one the spawn itself journaled.
-    let mut starting = false;
-    while let Some(row) = rows.next()? {
-        let (tag, role): (String, Option<String>) = (row.get(1)?, row.get(2)?);
-        let remove = match (tag.as_str(), role.as_deref()) {
-            ("message_appended", Some("user")) => !starting,
-            ("message_appended", Some("assistant")) => {
-                starting = false;
-                true
-            }
-            ("message_appended" | "interrupted" | "context_checkpoint", _) => true,
-            (tag, _) => {
-                starting = tag == "agent_spawned";
-                false
-            }
-        };
-        if remove {
-            superseded.push(row.get(0)?);
-        }
-    }
-    Ok(superseded)
 }
 
 async fn poll(weak: Weak<Inner>, interval: Duration) {
@@ -727,7 +746,7 @@ impl Journal for SqliteJournal {
         let owners = self.owners.clone();
         run(self.inner.clone(), move |inner, db| {
             owners.check_in_place()?;
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+            let tx = owners.turns.begin(db)?;
             for (agent, resumed, after) in claims {
                 let newest = newest_seq(&tx, agent)?;
                 if !resumed && newest.is_some() {
@@ -843,8 +862,9 @@ impl ConsumerCursors for SqliteJournal {
     async fn advance_cursor(&self, name: &str, next_seq: u64) -> Result<u64, Error> {
         valid_name(name)?;
         let name = name.to_owned();
+        let owners = self.owners.clone();
         run(self.inner.clone(), move |_, db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+            let tx = owners.turns.begin(db)?;
             let limit = head_of(&tx)?.map_or(0, |n| n + 1);
             if next_seq > limit {
                 return Err(error("cursor exceeds committed head plus one"));
@@ -884,7 +904,7 @@ mod tests {
         run(journal.inner.clone(), move |_, db| {
             let agent = AgentId::new().to_string();
             let other = AgentId::new().to_string();
-            let tx = db.transaction().unwrap();
+            let tx = db.unchecked_transaction().unwrap();
             for _ in 0..records {
                 for agent in [&agent, &other] {
                     tx.execute(

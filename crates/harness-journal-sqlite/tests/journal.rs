@@ -1117,7 +1117,7 @@ async fn remove_superseded_keeps_what_resume_and_policies_read() {
     };
     let before = read().await;
     let removed = db.remove_superseded(agent).await.unwrap();
-    assert_eq!(removed, 4, "two messages, an interrupt and a checkpoint");
+    assert_eq!(removed, 5, "three messages, an interrupt and a checkpoint");
     let after = read().await;
     assert_eq!(after.history, before.history);
     assert_eq!(after.resume, before.resume);
@@ -1127,15 +1127,7 @@ async fn remove_superseded_keeps_what_resume_and_policies_read() {
     let left: Vec<Record> = db.load(agent).try_collect().await.unwrap();
     assert_eq!(
         tags(&left),
-        [
-            "agent_spawned",
-            "message_appended",
-            "custom",
-            "context_checkpoint",
-            "message_appended",
-            "message_appended"
-        ],
-        "the message the run started with is kept"
+        ["agent_spawned", "custom", "context_checkpoint", "message_appended", "message_appended"]
     );
     assert_eq!(db.remove_superseded(agent).await.unwrap(), 0);
     assert_eq!(db.remove_superseded(plain).await.unwrap(), 0, "no checkpoint");
