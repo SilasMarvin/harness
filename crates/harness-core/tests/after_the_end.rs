@@ -238,6 +238,31 @@ async fn what_was_sent_to_a_spawn_that_failed_is_dropped_before_its_finish() {
     assert_eq!(tags(&mut events).await, ["delivery_dropped", "agent_finished"]);
 }
 
+/// Such a delivery is of no run of the agent.
+#[tokio::test]
+async fn a_resume_that_failed_publishes_only_what_it_dropped() {
+    let (memory, gate) = (Arc::new(MemoryJournal::new()), Gate::new());
+    let hold = gate.clone();
+    let holds = move |append, _: &[Arc<Event>]| (append == 3).then(|| Fault::Hold(hold.clone()));
+    let harness = Harness::builder(FaultyJournal::new(&memory, holds)).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(16).unwrap());
+    let ends = || Agent::new(provider([]), policy(|_| async { done() }.boxed()));
+    let handle = harness.spawn(ends()).execute().await.unwrap();
+    handle.join().await.unwrap();
+    let resumed = harness.resume(handle.id(), ends()).execute();
+    let fails = async {
+        gate.reached().await;
+        harness.endpoint().send(handle.id(), text_content("never read")).unwrap();
+        memory.fail_after(0);
+        gate.open();
+    };
+    let resumed = futures::join!(resumed, fails).0;
+    assert!(matches!(resumed.err(), Some(Error::Journal(_))));
+    harness.shutdown().await;
+    let published = tags(&mut events).await;
+    assert_eq!(published, ["agent_spawned", "agent_finished", "delivery_dropped"]);
+}
+
 #[tokio::test]
 async fn an_agent_that_has_finished_emits_nothing() {
     for fails in [false, true] {
