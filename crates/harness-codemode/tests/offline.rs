@@ -6,7 +6,6 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use std::time::Instant;
 
 use anyhow::Result;
 use anyhow::anyhow;
@@ -202,9 +201,13 @@ impl Policy for RunOnce {
             .ok_or_else(|| Error::Failed("missing results".into()))?)
     }
 }
+/// Longer than anything here takes unless it is stuck.
+const GUARD: Duration = Duration::from_secs(60);
+
 fn fixture_limits() -> VmLimits {
     VmLimits {
-        max_fuel: 500_000_000,
+        // However fast the machine, a program that never ends runs into its deadline first.
+        max_fuel: u64::MAX >> 1,
         max_qjs_memory: 8 * 1024 * 1024,
         max_wasm_memory: 32 * 1024 * 1024,
         max_bridge_bytes: 64 * 1024,
@@ -257,7 +260,6 @@ async fn offline_runtime_fixtures() -> Result<()> {
         Case { name:"guest_output_bound",source:"return 'x'.repeat(17000);".into(),error:true,options:json!({}) },
         Case { name:"native_output_bound",source:"return await tools.large({});".into(),error:true,options:json!({}) },
         Case { name:"completed_effect_survives_failure",source:"await tools.echo({text:'completed'}); throw Error('later failure');".into(),error:true,options:json!({}) },
-        Case { name:"host_deadline",source:"await tools.slow({});".into(),error:true,options:json!({"timeout_ms":100}) },
         Case { name:"call_count_bound",source:"for(let i=0;i<33;i++) await tools.echo({text:'x'});".into(),error:true,options:json!({}) },
         Case { name:"input_bound",source:" ".repeat(65537),error:true,options:json!({}) },
         Case { name:"stack_bound",source:"function f(){return f()+1;} return f();".into(),error:true,options:json!({}) },
@@ -287,7 +289,6 @@ async fn offline_runtime_fixtures() -> Result<()> {
         Case{name:"heap_exhaustion",source:"return 'x'.repeat(30e6).length;".into(),error:true,options:json!({})},
         Case{name:"unhandled_rejection",source:"Promise.reject(Error('floating rejection')); return 3;".into(),error:true,options:json!({})},
         Case{name:"null_value",source:"return (await tools.null({})) === null;".into(),error:false,options:json!({})},
-        Case{name:"timeout_keeps_output",source:"text('before'); console.log('logged'); await tools.slow({});".into(),error:true,options:json!({"timeout_ms":100})},
         Case{name:"exit_in_to_json",source:"text('kept'); return {toJSON(){ exit(); }};".into(),error:false,options:json!({})},
         Case{name:"exit_after_caught_exit_in_to_json",source:"return {toJSON(){ try{exit()}catch{}; return 'after'; }};".into(),error:false,options:json!({})},
         Case{name:"exit_in_error_getter",source:"const e=new Error('x'); Object.defineProperty(e,'message',{get(){exit()}}); throw e;".into(),error:false,options:json!({})},
@@ -314,10 +315,33 @@ async fn offline_runtime_fixtures() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let command = format!("cd '{}' && printf 'wasm-shell-ok'", dir.path().display());
     run_case(vm.clone(),Case {name:"explicit_bash",source:format!("const r=await tools.bash({{command:{}}}); if(typeof r!=='object') throw Error('bash did not return an object'); return r;",serde_json::to_string(&command)?),error:false,options:json!({})}).await?;
-    cancellation(vm.clone()).await?;
     let count = Arc::strong_count(&vm);
     ensure!(count == 1, "VM escaped a case: {count}");
     Ok(())
+}
+
+/// The clock moves only once everything waits, so a program reaches its tool call before its
+/// deadline however slow the machine is.
+#[tokio::test(start_paused = true)]
+async fn a_run_waiting_on_a_tool_call_can_be_stopped() -> Result<()> {
+    let vm = Arc::new(Vm::new(fixture_limits())?);
+    for case in [
+        Case {
+            name: "host_deadline",
+            source: "await tools.slow({});".into(),
+            error: true,
+            options: json!({"timeout_ms":100}),
+        },
+        Case {
+            name: "timeout_keeps_output",
+            source: "text('before'); console.log('logged'); await tools.slow({});".into(),
+            error: true,
+            options: json!({"timeout_ms":100}),
+        },
+    ] {
+        run_case(vm.clone(), case).await?;
+    }
+    cancellation(vm).await
 }
 fn setup(
     vm: Arc<Vm>,
@@ -366,10 +390,9 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
     let mut input = case.options;
     input["source"] = json!(case.source);
     let (harness, agent, provider, journal) = setup(vm, input, trace.clone());
-    let started = Instant::now();
     let handle = harness.spawn(agent).prompt("offline code fixture").execute().await?;
     let id = handle.id().to_string();
-    let joined = tokio::time::timeout(Duration::from_secs(5), handle.join()).await?;
+    let joined = tokio::time::timeout(GUARD, handle.join()).await?;
     harness.shutdown().await;
     let message =
         joined.map_err(|error| anyhow!("{}: unexpected agent failure {error}", case.name))?;
@@ -446,8 +469,8 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
         "private_helper_state" => ensure!(text=="[\"undefined\",\"undefined\",\"undefined\",\"undefined\"]","helper state leaked"),
         "helper_intrinsic_isolation" => ensure!(text == "==> text 1/2 <==\nkept\n==> text 2/2 <==\n{\"value\":7,\"tags\":[\"a\",\"b\"]}","intrinsic mutation corrupted canonical output: {text}"),
         "text_promise_rejected" => ensure!(text.contains("Await Promise"),"Promise silently emitted as empty object"),
-        "stalled_promise" => ensure!(text.contains("cannot settle") && started.elapsed()<Duration::from_millis(500),"stalled Promise was not diagnosed"),
-        "microtask_loop_bound" => ensure!(started.elapsed()<Duration::from_millis(500),"microtasks stalled runtime"),
+        "stalled_promise" => ensure!(text.contains("cannot settle"),"stalled Promise was not diagnosed"),
+        "microtask_loop_bound" => ensure!(text.contains("the program ran past its 100 ms timeout") || text.contains("Promise jobs"),"microtasks were not bounded: {text}"),
         "floating_continuation_discarded" => ensure!(!text.contains("lost continuation") && text.contains("discarded queued Promise continuations"),"floating continuation ran or disappeared silently"),
         "getter_continuation_discarded" => ensure!(!text.contains("getter continuation") && text.contains("discarded queued Promise continuations"), "getter-created queued work disappeared silently"),
         "getter_late_rejection" | "to_json_late_rejection" => {
@@ -490,7 +513,7 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
         "nested_returned_image" => ensure!(text.contains("holds a NativeImage") && !result.content.iter().any(|b| matches!(b, Block::Image(_))), "an image inside a return value was accepted: {text}"),
         "call_count_bound" => ensure!(text.contains("as many tool calls as it may (32)"), "the call limit was not named: {text}"),
         "output_order" => ensure!(result.content.len()==3 && result.content[0].as_text().is_some() && matches!(result.content[1], Block::Image(_)) && result.content[2].as_text().is_some(), "output reordered"),
-        "cpu_deadline" | "host_deadline" => ensure!(started.elapsed()<Duration::from_millis(500) && text.contains("the program ran past its 100 ms timeout"),"timeout did not interrupt tool work: {text}"),
+        "cpu_deadline" | "host_deadline" => ensure!(text.contains("the program ran past its 100 ms timeout"),"timeout did not interrupt tool work: {text}"),
         "serial_await_middleware" => ensure!(
             text == "[\"one\",\"two\"]"
                 && calls.iter().filter(|c| c["name"] == "echo").count() == 4,
@@ -535,11 +558,11 @@ async fn cancellation(vm: Arc<Vm>) -> Result<()> {
     let (harness, agent, _, _) =
         setup(vm, json!({"source":"return await tools.slow({});"}), trace.clone());
     let handle = harness.spawn(agent).prompt("cancel fixture").execute().await?;
-    tokio::time::timeout(Duration::from_secs(3), trace.slow_entered.notified()).await?;
-    // The guest scheduler waits for a completion while the Rust invocation is suspended.
+    tokio::time::timeout(GUARD, trace.slow_entered.notified()).await?;
+    // With the clock paused, this returns once the guest too waits for the call.
     tokio::time::sleep(Duration::from_millis(20)).await;
     handle.cancel();
-    let result = tokio::time::timeout(Duration::from_secs(2), handle.join()).await?;
+    let result = tokio::time::timeout(GUARD, handle.join()).await?;
     ensure!(matches!(result, Err(Error::Cancelled)), "unexpected cancel: {:?}", result.err());
     let snapshot = handle.snapshot();
     ensure!(
@@ -556,27 +579,22 @@ async fn cancellation(vm: Arc<Vm>) -> Result<()> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn cpu_loop_cancellation_keeps_a_single_worker_responsive() -> Result<()> {
-    let vm = Arc::new(Vm::new(fixture_limits())?);
+    // A program that did not yield would run out of fuel before anything else ran.
+    let vm = Arc::new(Vm::new(VmLimits { max_fuel: 500_000_000, ..fixture_limits() })?);
     let trace = Arc::new(Trace::default());
-    let (harness, agent, _, _) =
-        setup(vm, json!({"source":"while(true){}","timeout_ms":2000}), trace.clone());
+    let source = "await tools.echo({text:'x'}); while(true){}";
+    let (harness, agent, _, _) = setup(vm, json!({"source":source}), trace.clone());
     let handle = harness.spawn(agent).prompt("CPU cancellation").execute().await?;
-    let started = Instant::now();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    ensure!(
-        started.elapsed() < Duration::from_millis(500),
-        "CPU loop stalled the only Tokio worker"
-    );
-    ensure!(
-        trace.calls.lock().unwrap().iter().any(|call| call["name"] == "code"),
-        "code never entered"
-    );
+    while trace.effects.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    // Lets the program get from the call into its loop.
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
     handle.cancel();
     ensure!(
-        matches!(
-            tokio::time::timeout(Duration::from_secs(1), handle.join()).await?,
-            Err(Error::Cancelled)
-        ),
+        matches!(tokio::time::timeout(GUARD, handle.join()).await?, Err(Error::Cancelled)),
         "CPU cancel did not settle"
     );
     ensure!(
@@ -642,13 +660,10 @@ async fn runtime_shutdown_during_a_tool_call_stops_it_with_the_shutdown_cause() 
     let (harness, agent, _, _) =
         setup(vm, json!({"source":"return await tools.slow({});"}), trace.clone());
     let handle = harness.spawn(agent).prompt("shutdown fixture").execute().await?;
-    tokio::time::timeout(Duration::from_secs(3), trace.slow_entered.notified()).await?;
-    tokio::time::timeout(Duration::from_secs(2), harness.shutdown()).await?;
+    tokio::time::timeout(GUARD, trace.slow_entered.notified()).await?;
+    tokio::time::timeout(GUARD, harness.shutdown()).await?;
     ensure!(
-        matches!(
-            tokio::time::timeout(Duration::from_secs(1), handle.join()).await?,
-            Err(Error::ShutDown)
-        ),
+        matches!(tokio::time::timeout(GUARD, handle.join()).await?, Err(Error::ShutDown)),
         "runtime shutdown lost its cause"
     );
     ensure!(trace.active.load(Ordering::SeqCst) == 0, "shutdown left host work running");
@@ -839,6 +854,39 @@ async fn deep_recursion_fails_the_run_with_a_short_error() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_program_that_uses_up_its_fuel_fails() -> Result<()> {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let limits = VmLimits { max_fuel: 100_000_000, ..fixture_limits() };
+    let code = common::code_tool(Arc::new(Vm::new(limits)?), vec![]).build()?;
+    let error = code.invoke(json!({"source":"while(true){}"}), Cx::for_test(&harness)).await;
+    let error = error.unwrap_err().to_string();
+    ensure!(error.contains("all fuel consumed"), "unexpected failure: {error}");
+    harness.shutdown().await;
+    Ok(())
+}
+
+/// The program calls into the host with the WebAssembly stack nearly used up, where the host
+/// needs room of its own.
+#[tokio::test]
+async fn a_large_webassembly_stack_leaves_room_for_the_host() -> Result<()> {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let nested = "[".repeat(100) + &"]".repeat(100);
+    let source = format!(
+        "let deep = 0; const f = n => {{ try {{ return f(n + 1); }} catch (e) {{ \
+         if (deep++ === 0) text({nested}); throw e; }} }}; try {{ f(0); }} catch {{}} return deep > 0;"
+    );
+    for max_wasm_stack in [2 << 20, 8 << 20] {
+        let limits =
+            VmLimits { max_wasm_stack, max_qjs_stack: VmLimits::MAX_QJS_STACK, ..fixture_limits() };
+        let code = common::code_tool(Arc::new(Vm::new(limits)?), vec![]).build()?;
+        let out = code.invoke(json!({"source": source}), Cx::for_test(&harness)).await?;
+        ensure!(common::body(&out).contains("true"), "{}", common::body(&out));
+    }
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn invalid_inputs_are_reported_as_such() -> Result<()> {
     let code = common::code_tool(Arc::new(Vm::new(fixture_limits())?), vec![]).build()?;
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -853,6 +901,99 @@ async fn invalid_inputs_are_reported_as_such() -> Result<()> {
         ensure!(error.contains("invalid arguments") && error.contains(expected), "{error}");
     }
     harness.shutdown().await;
+    Ok(())
+}
+
+/// An array nested `levels` deep.
+fn nested(levels: usize) -> Value {
+    (1..levels).fold(json!([]), |inner, _| Value::Array(vec![inner]))
+}
+
+/// Succeeds, or fails, with JSON nested as deep as its input says.
+struct Nests;
+#[async_trait]
+impl DynTool for Nests {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "nests".into(),
+            description: "Nests.".into(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn invoke(&self, input: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        let value = ToolValue::Json(nested(input["levels"].as_u64().unwrap_or(1) as usize));
+        if input["fail"] == true { Err(ToolError::Failed(value)) } else { Ok(value) }
+    }
+}
+
+/// 127 levels is the most `serde_json` parses.
+#[tokio::test]
+async fn json_nested_too_deep_is_an_error_the_program_can_catch() -> Result<()> {
+    let code = common::code_tool(Arc::new(Vm::new(fixture_limits())?), vec![Arc::new(Nests)]);
+    let code = code.build()?;
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let nest = "const nest = n => { let v = []; for (let i = 1; i < n; i++) v = [v]; return v; };";
+    for (levels, source, expected) in [
+        (127, "return typeof await tools.nests({levels: N});", "object"),
+        (
+            128,
+            "return typeof await tools.nests({levels: N});",
+            "result nests more than 127 levels deep",
+        ),
+        (
+            128,
+            "return await tools.nests({levels: N, fail: true});",
+            "failure value nests more than 127",
+        ),
+        (126, "return typeof await tools.nests({deep: nest(N)});", "object"),
+        (127, "return typeof await tools.nests({deep: nest(N)});", "arguments are not valid JSON"),
+        (5000, "return typeof await tools.nests({deep: nest(N)});", "call stack exhausted"),
+        // The guest makes text of what it outputs, so the host parses a string.
+        (128, "text(nest(N));", "[[[["),
+        (128, "return nest(N);", "[[[["),
+        (128, "image(nest(N));", "output is not valid JSON"),
+    ] {
+        let source = format!("{nest}\n{}", source.replace('N', &levels.to_string()));
+        let result = code.invoke(json!({"source": source}), Cx::for_test(&harness)).await;
+        let text = match &result {
+            Ok(value) => common::body(value),
+            Err(error) => error.to_string(),
+        };
+        ensure!(text.contains(expected), "{levels} levels: {source}: {text}");
+    }
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[test]
+fn a_schema_nested_too_deep_is_refused() -> Result<()> {
+    struct Deep(&'static str);
+    #[async_trait]
+    impl DynTool for Deep {
+        fn spec(&self) -> ToolSpec {
+            let levels = if self.0 == "input" { 1_000_000 } else { 1 };
+            let input_schema = json!({"type": "object", "default": null});
+            let mut spec = ToolSpec { name: "deep".into(), description: "".into(), input_schema };
+            spec.input_schema["default"] = nested(levels);
+            spec
+        }
+        fn output_schema(&self) -> Value {
+            nested(if self.0 == "output" { 1_000_000 } else { 1 })
+        }
+        async fn invoke(&self, _: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
+            Err(ToolError::message("never called"))
+        }
+    }
+    let vm = Arc::new(Vm::new(fixture_limits())?);
+    for which in ["input", "output"] {
+        let error = common::code_tool(vm.clone(), vec![Arc::new(Deep(which))]).build().err();
+        let error = error.expect("refused").to_string();
+        let expected = format!("tool `deep` has an {which} schema that nests more than 127");
+        ensure!(error.starts_with(&expected), "{error}");
+    }
     Ok(())
 }
 

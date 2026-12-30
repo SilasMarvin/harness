@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Duration;
 
+use futures::FutureExt as _;
+use futures::future::FusedFuture as _;
 use harness_core::CancelCause;
 use harness_core::Cx;
 use harness_core::Tool;
@@ -74,8 +74,15 @@ pub struct BashOutput {
 }
 
 /// The `bash` tool. Runs each command with `bash -c`, unconfined, with the host process's
-/// authority. On Unix, timeout or cancellation kills the process group; other platforms kill
-/// only the child. Background jobs surviving normal shell exit are left running.
+/// authority.
+///
+/// On Unix the shell leads its own session, so a program that would prompt on the terminal fails
+/// instead, and timeout, cancellation or dropping the call kills its process group. A process that
+/// leaves the group, as `setsid` or `set -m` make one do, survives that. Other platforms kill only
+/// the shell.
+///
+/// A call returns when the shell exits. Background jobs are left running, with nothing reading
+/// what they write to the call's output.
 pub struct BashTool {
     cwd: PathBuf,
     options: BashOptions,
@@ -169,7 +176,7 @@ impl Tool for BashTool {
                 millis(self.options.max_timeout)
             )));
         }
-        run_bash_with_options(&command, timeout, cx.cancel_token(), self).await
+        run(&command, timeout, cx.cancel_token(), self).await
     }
 }
 
@@ -179,27 +186,11 @@ enum Outcome {
     Cancelled,
 }
 
-/// How long readers may keep draining after the main process exits. Background processes that
-/// inherited the pipes can hold them open indefinitely, so EOF is not waited for beyond this.
-const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(200);
+/// How long to wait for what may never come: the end of output that a background process holds
+/// open, or the death of a killed process that the kernel or another user's authority keeps alive.
+const GRACE: Duration = Duration::from_millis(200);
 
-#[cfg(all(test, unix))]
-async fn run_bash(
-    command: &str,
-    timeout: Duration,
-    cancel: CancellationToken,
-) -> Result<BashOutput, ToolError> {
-    let cwd = std::env::current_dir().map_err(ToolError::message)?;
-    run_bash_with_options(
-        command,
-        timeout,
-        cancel,
-        &BashTool::new(cwd, BashOptions::default()).map_err(ToolError::message)?,
-    )
-    .await
-}
-
-async fn run_bash_with_options(
+async fn run(
     command: &str,
     timeout: Duration,
     cancel: CancellationToken,
@@ -213,86 +204,86 @@ async fn run_bash_with_options(
     cmd.current_dir(&tool.cwd)
         .env_clear()
         .envs(&tool.environment)
-        .arg("-c")
+        // `--` keeps a command that starts with `-` from being read as an option.
+        .args(["-c", "--"])
         .arg(command)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // A dedicated process group lets timeout and cancel kill background jobs along with bash.
+    // A session of its own is also a process group of its own.
     #[cfg(unix)]
-    cmd.process_group(0);
+    // SAFETY: `setsid` is async-signal-safe and touches no memory.
+    unsafe {
+        cmd.pre_exec(|| match libc::setsid() {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
     let mut child = cmd.spawn().map_err(|e| execution_failed(format!("spawn bash: {e}")))?;
     let mut group = ProcessGroup::of(&child);
 
+    let limit = tool.options.max_output_bytes;
     let stdout =
         child.stdout.take().ok_or_else(|| execution_failed("bash child missing piped stdout"))?;
     let stderr =
         child.stderr.take().ok_or_else(|| execution_failed("bash child missing piped stderr"))?;
-    let stdout_capture = Arc::new(Mutex::new(Capture::default()));
-    let stderr_capture = Arc::new(Mutex::new(Capture::default()));
-    let mut readers = tokio::task::JoinSet::new();
-    readers.spawn(read_capped(stdout, stdout_capture.clone(), tool.options.max_output_bytes));
-    readers.spawn(read_capped(stderr, stderr_capture.clone(), tool.options.max_output_bytes));
+    let (mut stdout, mut stderr) = (Capture::new(stdout, limit), Capture::new(stderr, limit));
 
-    let outcome = tokio::select! {
-        wait = child.wait() => match wait {
-            Ok(status) => {
+    let outcome = {
+        let reading =
+            async { tokio::join!(stdout.read_to_end(), stderr.read_to_end()) }.map(drop).fuse();
+        tokio::pin!(reading);
+        // An exit that is already there wins over a deadline or a cancel seen at the same time.
+        let outcome = tokio::select! {
+            biased;
+            status = child.wait() => {
+                let status = status.map_err(|e| execution_failed(format!("wait bash: {e}")))?;
                 group.release();
                 Outcome::Exited(status.code().unwrap_or(-1))
             }
-            Err(e) => return Err(execution_failed(format!("wait bash: {e}"))),
-        },
-        _ = tokio::time::sleep_until(deadline) => Outcome::TimedOut,
-        _ = cancel.cancelled() => Outcome::Cancelled,
-    };
-
-    let outcome = match outcome {
-        Outcome::Exited(code) => {
-            let drain_until = deadline.min(tokio::time::Instant::now() + EXIT_DRAIN_GRACE);
-            tokio::select! {
-                _ = drain(&mut readers) => {}
-                _ = tokio::time::sleep_until(drain_until) => {}
-                _ = cancel.cancelled() => return Err(cancelled()),
+            _ = cancel.cancelled() => Outcome::Cancelled,
+            _ = tokio::time::sleep_until(deadline) => Outcome::TimedOut,
+            // Reads for as long as the others are pending.
+            Some(()) = (&mut reading).map(|()| None) => unreachable!("reading ends no call"),
+        };
+        let rest = async {
+            if !reading.is_terminated() {
+                reading.await;
             }
-            Outcome::Exited(code)
-        }
-        Outcome::TimedOut | Outcome::Cancelled => {
-            group.kill();
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            group.release();
-            if let Outcome::Cancelled = outcome {
-                return Err(cancelled());
+        };
+        match outcome {
+            Outcome::Exited(_) => {
+                let until = deadline.min(tokio::time::Instant::now() + GRACE);
+                tokio::select! {
+                    _ = rest => {}
+                    _ = tokio::time::sleep_until(until) => {}
+                    _ = cancel.cancelled() => {}
+                }
             }
-            // Killing the group closes every pipe it held; a process that left the group can
-            // still hold one, so draining stays bounded.
-            let _ = tokio::time::timeout(EXIT_DRAIN_GRACE, drain(&mut readers)).await;
-            Outcome::TimedOut
+            Outcome::TimedOut | Outcome::Cancelled => {
+                group.kill();
+                let _ = child.start_kill();
+                let dead = async {
+                    if child.wait().await.is_ok() {
+                        group.release();
+                    }
+                };
+                let _ = tokio::time::timeout(GRACE, async { tokio::join!(dead, rest) }).await;
+            }
         }
+        outcome
     };
-    readers.abort_all();
-
     let (exit_code, timed_out) = match outcome {
         Outcome::Exited(code) => (code, false),
         Outcome::TimedOut => (-1, true),
-        Outcome::Cancelled => unreachable!("returned above"),
+        Outcome::Cancelled => return Err(ToolError::Cancelled(CancelCause::Cancelled)),
     };
-    let (stdout_text, stdout_truncated) = take_capture(&stdout_capture, "stdout")?;
-    let (stderr_text, stderr_truncated) = take_capture(&stderr_capture, "stderr")?;
-
-    Ok(BashOutput {
-        exit_code,
-        timed_out,
-        stdout: stdout_text,
-        stderr: stderr_text,
-        stdout_truncated,
-        stderr_truncated,
-    })
-}
-
-fn cancelled() -> ToolError {
-    ToolError::Cancelled(CancelCause::Cancelled)
+    stdout.read_ready();
+    stderr.read_ready();
+    let (stdout, stdout_truncated) = stdout.finish("stdout")?;
+    let (stderr, stderr_truncated) = stderr.finish("stderr")?;
+    Ok(BashOutput { exit_code, timed_out, stdout, stderr, stdout_truncated, stderr_truncated })
 }
 
 /// The process group bash leads. Dropping it while held kills the whole group, so abandoning a
@@ -341,275 +332,322 @@ impl Drop for ProcessGroup {
     }
 }
 
-async fn drain(readers: &mut tokio::task::JoinSet<()>) {
-    while readers.join_next().await.is_some() {}
-}
-
-#[derive(Default)]
-struct Capture {
+/// One output stream of the shell and the first `limit` bytes it gave.
+struct Capture<R> {
+    pipe: R,
+    limit: usize,
     bytes: Vec<u8>,
     truncated: bool,
     error: Option<std::io::Error>,
 }
 
-fn take_capture(capture: &Mutex<Capture>, stream: &str) -> Result<(String, bool), ToolError> {
-    let mut capture = capture.lock().expect("capture lock poisoned");
-    if let Some(e) = capture.error.take() {
-        return Err(execution_failed(format!("read {stream}: {e}")));
+impl<R> Capture<R> {
+    fn new(pipe: R, limit: usize) -> Self {
+        Self { pipe, limit, bytes: Vec::new(), truncated: false, error: None }
     }
-    let truncated = capture.truncated;
-    Ok((decode_stream(std::mem::take(&mut capture.bytes), truncated), truncated))
-}
 
-/// Reads into `capture` as data arrives so partial output survives the reader being aborted.
-async fn read_capped<R>(mut reader: R, capture: Arc<Mutex<Capture>>, max_bytes: usize)
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let mut chunk = [0u8; 8192];
-    loop {
-        let n = match reader.read(&mut chunk).await {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) => {
-                capture.lock().expect("capture lock poisoned").error = Some(e);
-                break;
+    fn keep(&mut self, read: &[u8]) {
+        let room = self.limit - self.bytes.len();
+        self.truncated |= read.len() > room;
+        self.bytes.extend_from_slice(&read[..read.len().min(room)]);
+    }
+
+    /// Reads until the stream ends. What was read is kept when this is dropped before then.
+    async fn read_to_end(&mut self)
+    where
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match self.pipe.read(&mut chunk).await {
+                Ok(0) => break,
+                // Past the limit, keep reading so the child never blocks on a full pipe.
+                Ok(n) => self.keep(&chunk[..n]),
+                Err(e) => {
+                    self.error = Some(e);
+                    break;
+                }
             }
-        };
-        let mut capture = capture.lock().expect("capture lock poisoned");
-        // Past the cap, keep reading and discarding so the child never blocks on a full pipe.
-        let room = max_bytes.saturating_sub(capture.bytes.len());
-        if n > room {
-            capture.truncated = true;
         }
-        capture.bytes.extend_from_slice(&chunk[..n.min(room)]);
+    }
+
+    /// Reads what is in the pipe now, which holds all a process that has exited wrote and
+    /// `read_to_end` had no time to read.
+    #[cfg(unix)]
+    fn read_ready(&mut self)
+    where
+        R: std::os::fd::AsFd,
+    {
+        use std::io::Read as _;
+
+        // The copy shares the pipe's non-blocking mode.
+        let Ok(pipe) = self.pipe.as_fd().try_clone_to_owned() else { return };
+        let mut pipe = std::fs::File::from(pipe);
+        let mut chunk = [0u8; 8192];
+        // A background process may write faster than this reads.
+        while !self.truncated {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => self.keep(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn read_ready(&mut self) {}
+
+    /// The captured text, and whether it is cut.
+    fn finish(self, stream: &str) -> Result<(String, bool), ToolError> {
+        match self.error {
+            Some(e) => Err(execution_failed(format!("read {stream}: {e}"))),
+            None => Ok((decode(&self.bytes, self.truncated), self.truncated)),
+        }
     }
 }
 
-fn decode_stream(bytes: Vec<u8>, truncated: bool) -> String {
-    let mut s = String::from_utf8_lossy(&bytes).into_owned();
-    if truncated {
-        s.push_str(STREAM_TRUNCATED_SUFFIX);
+/// `bytes` as text. A truncated stream loses the character its limit cut and gets a notice.
+fn decode(bytes: &[u8], truncated: bool) -> String {
+    if !truncated {
+        return String::from_utf8_lossy(bytes).into_owned();
     }
-    s
+    let mut text = String::new();
+    let mut chunks = bytes.utf8_chunks().peekable();
+    while let Some(chunk) = chunks.next() {
+        text.push_str(chunk.valid());
+        let invalid = chunk.invalid();
+        let cut = chunks.peek().is_none()
+            && std::str::from_utf8(invalid).is_err_and(|e| e.error_len().is_none());
+        if !invalid.is_empty() && !cut {
+            text.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    text + STREAM_TRUNCATED_SUFFIX
 }
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::time::Instant;
+    use std::path::Path;
 
-    use tokio_util::sync::CancellationToken;
+    use hegel::generators as gs;
 
     use super::*;
 
-    async fn call_with_cancel(
-        args: Value,
+    /// Longer than any test waits unless what it tests is broken.
+    const NEVER: Duration = Duration::from_secs(60);
+
+    fn tool() -> BashTool {
+        BashTool::new(std::env::temp_dir(), BashOptions::default()).unwrap()
+    }
+
+    async fn call_with(
+        command: &str,
+        timeout: Duration,
         cancel: CancellationToken,
     ) -> Result<BashOutput, ToolError> {
-        let BashInput { command, timeout_ms } =
-            serde_json::from_value(args).map_err(invalid_arguments)?;
-        let timeout = timeout_ms.map_or(DEFAULT_TIMEOUT, Duration::from_millis);
-        if timeout.is_zero() || timeout > MAX_TIMEOUT {
-            return Err(invalid_arguments(format!(
-                "timeout_ms must be in 1..={}, got {timeout:?}",
-                millis(MAX_TIMEOUT)
-            )));
+        tokio::time::timeout(NEVER, run(command, timeout, cancel, &tool()))
+            .await
+            .expect("the call returns")
+    }
+
+    async fn call(command: &str) -> BashOutput {
+        call_with(command, 2 * NEVER, CancellationToken::new()).await.expect("bash")
+    }
+
+    /// The process id a command writes to `path`, once it is there.
+    async fn written_pid(path: &Path) -> libc::pid_t {
+        loop {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            if let Some(pid) = text.strip_suffix('\n') {
+                return pid.parse().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        run_bash(&command, timeout, cancel).await
     }
 
-    async fn call(args: Value) -> Result<BashOutput, ToolError> {
-        call_with_cancel(args, CancellationToken::new()).await
+    /// Whether `pid` runs. A zombie nothing has reaped does not.
+    fn runs(pid: libc::pid_t) -> bool {
+        let state = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps");
+        let state = String::from_utf8(state.stdout).unwrap();
+        !state.trim().is_empty() && !state.trim().starts_with('Z')
     }
 
-    fn structured(out: BashOutput) -> Value {
-        serde_json::to_value(out).unwrap()
+    async fn dies(pid: libc::pid_t) {
+        tokio::time::timeout(NEVER, async {
+            while runs(pid) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("process {pid} survived"));
     }
 
-    #[tokio::test]
-    async fn captures_stdout_and_zero_exit() {
-        let out = call(json!({ "command": "echo hello" })).await.expect("bash");
-        let v = structured(out);
-        assert_eq!(v["exit_code"], 0);
-        assert_eq!(v["stdout"], "hello\n");
-        assert_eq!(v["stderr"], "");
-        assert_eq!(v["timed_out"], false);
-        assert_eq!(v["stdout_truncated"], false);
-        assert_eq!(v["stderr_truncated"], false);
-    }
-
-    #[tokio::test]
-    async fn surfaces_non_zero_exit_code() {
-        let out = call(json!({ "command": "exit 7" })).await.expect("bash");
-        let v = structured(out);
-        assert_eq!(v["exit_code"], 7);
-        assert_eq!(v["timed_out"], false);
+    fn kill(pid: &str) {
+        // SAFETY: `kill` has no memory-safety preconditions.
+        unsafe { libc::kill(pid.trim().parse().unwrap(), libc::SIGKILL) };
     }
 
     #[tokio::test]
-    async fn separates_stdout_and_stderr() {
-        let out = call(json!({ "command": "echo out; echo err 1>&2" })).await.expect("bash");
-        let v = structured(out);
-        assert_eq!(v["stdout"], "out\n");
-        assert_eq!(v["stderr"], "err\n");
+    async fn captures_each_stream_and_the_exit_status() {
+        let out = call("echo out; echo err >&2; exit 7").await;
+        assert_eq!((out.exit_code, out.timed_out), (7, false));
+        assert_eq!((out.stdout.as_str(), out.stdout_truncated), ("out\n", false));
+        assert_eq!((out.stderr.as_str(), out.stderr_truncated), ("err\n", false));
+    }
+
+    #[tokio::test]
+    async fn a_command_may_start_with_a_dash() {
+        let out = call("-x; echo ran").await;
+        assert_eq!((out.exit_code, out.stdout.as_str()), (0, "ran\n"));
     }
 
     #[tokio::test]
     async fn truncates_oversized_stdout() {
-        let out = call(json!({
-            "command": format!("yes x | head -c {}", MAX_STREAM_BYTES + 10_000)
-        }))
-        .await
-        .expect("bash");
-        let v = structured(out);
-        assert_eq!(v["stdout_truncated"], true);
-        let stdout = v["stdout"].as_str().expect("stdout str");
-        assert!(stdout.ends_with(STREAM_TRUNCATED_SUFFIX));
-        assert!(stdout.len() <= MAX_STREAM_BYTES + STREAM_TRUNCATED_SUFFIX.len());
+        let out = call(&format!("yes x | head -c {}", MAX_STREAM_BYTES + 10_000)).await;
+        assert!(out.stdout_truncated);
+        let kept = out.stdout.strip_suffix(STREAM_TRUNCATED_SUFFIX).unwrap();
+        assert_eq!(kept, "x\n".repeat(MAX_STREAM_BYTES / 2));
+    }
+
+    #[hegel::test(test_cases = 500)]
+    fn a_cut_stream_keeps_every_whole_character(tc: hegel::TestCase) {
+        let text = tc.draw(gs::text().alphabet("aé€😀\n").max_size(20));
+        let limit = tc.draw(gs::integers::<usize>().min_value(0).max_value(text.len()));
+        let mut capture = Capture::new((), limit);
+        for chunk in text.as_bytes().chunks(3) {
+            capture.keep(chunk);
+        }
+        let (kept, truncated) = capture.finish("stdout").unwrap();
+        assert_eq!(truncated, limit < text.len());
+        let whole = &text[..text.floor_char_boundary(limit)];
+        let notice = if truncated { STREAM_TRUNCATED_SUFFIX } else { "" };
+        assert_eq!(kept, format!("{whole}{notice}"));
+    }
+
+    #[test]
+    fn bytes_that_are_not_text_are_replaced() {
+        assert_eq!(decode(b"a\xffb\xe2\x82", false), "a\u{fffd}b\u{fffd}");
+        assert_eq!(
+            decode(b"a\xffb\xff", true),
+            format!("a\u{fffd}b\u{fffd}{STREAM_TRUNCATED_SUFFIX}")
+        );
     }
 
     #[tokio::test]
-    async fn timeout_kills_child_and_marks_timed_out() {
-        let start = Instant::now();
-        let out = call(json!({ "command": "sleep 10", "timeout_ms": 200 })).await.expect("bash");
-        let elapsed = start.elapsed();
-        let v = structured(out);
-        assert_eq!(v["timed_out"], true);
-        assert_eq!(v["exit_code"], -1);
-        assert!(elapsed < Duration::from_secs(3), "timeout enforcement: elapsed {elapsed:?}");
-    }
-
-    #[tokio::test]
-    async fn cancellation_returns_cancelled_error() {
-        let cancel = CancellationToken::new();
-        let trigger = cancel.clone();
-        let fut = tokio::spawn(async move {
-            call_with_cancel(json!({ "command": "sleep 10", "timeout_ms": 60000 }), cancel).await
-        });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        trigger.cancel();
-
-        let err = fut.await.expect("join").expect_err("cancellation must error");
-        match err {
-            ToolError::Cancelled(CancelCause::Cancelled) => {}
-            other => panic!("expected Cancelled, got {other:?}"),
+    async fn timeout_kills_the_shell_and_its_background_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        // The job holds the call's output open.
+        let command = format!("sleep 600 & echo $! > {}; echo hi; wait", pidfile.display());
+        let out = call_with(&command, Duration::from_millis(500), CancellationToken::new()).await;
+        let out = out.expect("bash");
+        assert_eq!((out.exit_code, out.timed_out), (-1, true));
+        // Whether the shell got this far within its timeout is up to the machine.
+        if let Ok(pid) = std::fs::read_to_string(&pidfile).unwrap_or_default().trim().parse() {
+            dies(pid).await;
         }
     }
 
     #[tokio::test]
-    async fn timeout_kills_background_jobs_holding_pipes() {
-        let start = Instant::now();
-        let out = call(json!({ "command": "sleep 4 & echo hi; wait", "timeout_ms": 500 }))
-            .await
-            .expect("bash");
-        let elapsed = start.elapsed();
-        let v = structured(out);
-        assert_eq!(v["timed_out"], true);
-        assert_eq!(v["stdout"], "hi\n");
-        assert!(elapsed < Duration::from_millis(1500), "elapsed {elapsed:?}");
+    async fn cancelling_kills_the_shell_and_its_background_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let command = format!("sleep 600 & echo $! > {}; wait", pidfile.display());
+        let cancel = CancellationToken::new();
+        let (result, pid) = tokio::join!(call_with(&command, 2 * NEVER, cancel.clone()), async {
+            let pid = written_pid(&pidfile).await;
+            cancel.cancel();
+            pid
+        });
+        let error = result.expect_err("cancelled");
+        assert!(matches!(error, ToolError::Cancelled(CancelCause::Cancelled)), "{error:?}");
+        dies(pid).await;
     }
 
     #[tokio::test]
-    async fn short_timeout_with_background_sleep_returns_promptly() {
-        let start = Instant::now();
+    async fn dropping_the_call_kills_the_shell_and_its_background_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let command = format!("sleep 600 & echo $! > {}; wait", pidfile.display());
+        let pid = tokio::select! {
+            _ = call(&command) => panic!("the shell waits for its job"),
+            pid = written_pid(&pidfile) => pid,
+        };
+        dies(pid).await;
+    }
+
+    #[tokio::test]
+    async fn returns_when_the_shell_exits_while_a_background_job_holds_its_output() {
+        let out = call("sleep 600 & echo $!").await;
+        assert_eq!((out.exit_code, out.timed_out), (0, false));
+        kill(&out.stdout);
+    }
+
+    #[tokio::test]
+    async fn a_process_that_left_the_group_does_not_hold_up_a_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        // With `set -m`, a background job gets a process group of its own.
+        let command = format!("set -m; sleep 600 & echo $! > {}; wait", pidfile.display());
+        let cancel = CancellationToken::new();
+        let (result, pid) = tokio::join!(call_with(&command, 2 * NEVER, cancel.clone()), async {
+            let pid = written_pid(&pidfile).await;
+            cancel.cancel();
+            pid
+        });
+        assert!(result.is_err());
+        kill(&pid.to_string());
+    }
+
+    /// The runtime's only thread is held until the shell is gone and its deadline has passed, so
+    /// the call sees the exit, the deadline and the output all at once.
+    #[tokio::test]
+    async fn a_shell_that_exited_reports_its_status_and_all_it_wrote() {
+        let deadline = Duration::from_millis(1);
+        // Repeated, as a call that polled these in random order would often get it right.
+        for _ in 0..12 {
+            let dir = tempfile::tempdir().unwrap();
+            let pidfile = dir.path().join("pid");
+            // Little enough to fit in the smallest pipe, which nothing reads yet.
+            let command = format!("echo out; echo err >&2; echo $$ > {}", pidfile.display());
+            let (out, ()) =
+                tokio::join!(call_with(&command, deadline, CancellationToken::new()), async {
+                    let pid = loop {
+                        let text = std::fs::read_to_string(&pidfile).unwrap_or_default();
+                        match text.strip_suffix('\n') {
+                            Some(pid) => break pid.parse().unwrap(),
+                            None => std::thread::sleep(Duration::from_millis(1)),
+                        }
+                    };
+                    // SAFETY: `info` is a valid place for the result, whose bytes may all be zero.
+                    let waited = unsafe {
+                        let mut info: libc::siginfo_t = std::mem::zeroed();
+                        libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT)
+                    };
+                    assert_eq!(waited, 0);
+                    std::thread::sleep(2 * deadline);
+                });
+            let out = out.expect("bash");
+            assert_eq!((out.exit_code, out.timed_out), (0, false));
+            assert_eq!((out.stdout.as_str(), out.stderr.as_str()), ("out\n", "err\n"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_shell_leads_its_own_session() {
         let out =
-            call(json!({ "command": "sleep 4 & echo hi", "timeout_ms": 500 })).await.expect("bash");
-        let elapsed = start.elapsed();
-        let v = structured(out);
-        assert_eq!(v["stdout"], "hi\n");
-        assert!(elapsed < Duration::from_millis(1500), "elapsed {elapsed:?}");
-    }
-
-    #[tokio::test]
-    async fn cancellation_with_background_job_returns_promptly() {
-        let cancel = CancellationToken::new();
-        let trigger = cancel.clone();
-        let start = Instant::now();
-        let fut = tokio::spawn(async move {
-            call_with_cancel(json!({ "command": "sleep 4 & sleep 4", "timeout_ms": 60000 }), cancel)
-                .await
-        });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        trigger.cancel();
-
-        let err = fut.await.expect("join").expect_err("cancellation must error");
-        assert!(matches!(err, ToolError::Cancelled(CancelCause::Cancelled)), "got {err:?}");
-        assert!(start.elapsed() < Duration::from_millis(1500), "elapsed {:?}", start.elapsed());
-    }
-
-    #[tokio::test]
-    async fn exit_with_lingering_background_child_returns_promptly() {
-        let start = Instant::now();
-        let out = call(json!({ "command": "sleep 4 & echo done", "timeout_ms": 60000 }))
-            .await
-            .expect("bash");
-        let elapsed = start.elapsed();
-        let v = structured(out);
-        assert_eq!(v["exit_code"], 0);
-        assert_eq!(v["timed_out"], false);
-        assert_eq!(v["stdout"], "done\n");
-        assert!(elapsed < Duration::from_millis(1500), "elapsed {elapsed:?}");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn aborting_the_call_kills_background_jobs() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let pidfile = dir.path().join("bg.pid");
-        let command = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
-        let task =
-            tokio::spawn(
-                async move { call(json!({ "command": command, "timeout_ms": 60000 })).await },
-            );
-
-        let pid = loop {
-            if let Some(pid) = std::fs::read_to_string(&pidfile)
-                .ok()
-                .and_then(|s| s.trim().parse::<libc::pid_t>().ok())
-            {
-                break pid;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-        task.abort();
-        let _ = task.await;
-
-        let alive = || {
-            // SAFETY: signal 0 only checks that the process exists.
-            unsafe { libc::kill(pid, 0) == 0 }
-        };
-        let start = Instant::now();
-        while alive() && start.elapsed() < Duration::from_secs(2) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(!alive(), "background job {pid} survived the aborted call");
-    }
-
-    #[tokio::test]
-    async fn missing_command_invalid_arguments() {
-        let err = call(json!({})).await.expect_err("missing command");
-        assert!(err.to_string().starts_with("invalid arguments:"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn timeout_above_cap_invalid_arguments() {
-        let err = call(json!({
-            "command": "echo hi",
-            "timeout_ms": millis(MAX_TIMEOUT) + 1,
-        }))
-        .await
-        .expect_err("timeout above cap");
-        assert!(err.to_string().starts_with("invalid arguments:"), "{err}");
+            call("read -r _ _ _ _ _ session _ < /proc/$$/stat; echo $((session == $$))").await;
+        assert_eq!(out.stdout, "1\n");
     }
 
     #[tokio::test]
     async fn stdin_is_closed() {
-        // `cat` reads from stdin; with stdin=null it sees EOF immediately
-        // and exits 0 with no output, rather than blocking forever.
-        let out = call(json!({ "command": "cat", "timeout_ms": 2000 })).await.expect("bash");
-        let v = structured(out);
-        assert_eq!(v["exit_code"], 0);
-        assert_eq!(v["stdout"], "");
-        assert_eq!(v["timed_out"], false);
+        let out = call("cat").await;
+        assert_eq!((out.exit_code, out.stdout.as_str()), (0, ""));
     }
 }

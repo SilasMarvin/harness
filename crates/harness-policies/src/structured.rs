@@ -149,34 +149,104 @@ impl<T: DeserializeOwned + 'static> Policy for StructuredOutput<T> {
 }
 
 /// `text` without surrounding whitespace and, if it is wrapped in one Markdown code fence, without
-/// the fence and its info string.
+/// the fence and its info string. A model may put the JSON on the fence's own line, where nothing
+/// but the JSON itself tells where the info string ends.
 fn unfenced(text: &str) -> &str {
     let text = text.trim();
-    let Some(body) = text.strip_prefix("```").and_then(|t| t.strip_suffix("```")) else {
+    let Some(body) = ['`', '~'].into_iter().find_map(|mark| fenced(text, mark)) else {
         return text;
     };
-    let (info, inner) = match body.split_once('\n') {
-        Some(split) => split,
-        None => body.split_once(char::is_whitespace).unwrap_or(("", body)),
-    };
-    if info.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-') {
-        inner.trim()
-    } else {
-        body.trim()
-    }
+    let below = body.split_once('\n').filter(|(info, _)| !info.contains(['{', '[']));
+    let candidates = [
+        Some(body),
+        below.map(|(_, rest)| rest),
+        body.split_once(char::is_whitespace).map(|(_, rest)| rest),
+        body.find(['{', '[', '"']).map(|start| &body[start..]),
+    ];
+    let mut candidates = candidates.into_iter().flatten().map(str::trim);
+    let json = candidates.find(|json| serde_json::from_str::<serde::de::IgnoredAny>(json).is_ok());
+    json.or(below.map(|(_, rest)| rest.trim())).unwrap_or(body)
+}
+
+/// What is between an opening and a closing fence of at least three `mark`s, if that is all of
+/// `text`.
+fn fenced(text: &str, mark: char) -> Option<&str> {
+    let fence: String = [mark; 3].iter().collect();
+    let body = text.strip_prefix(&fence)?.strip_suffix(&fence)?;
+    Some(body.trim_matches(mark).trim())
 }
 
 #[cfg(test)]
 mod tests {
+    use hegel::Generator as _;
+    use hegel::generators as gs;
+    use serde_json::Value;
+    use serde_json::json;
+
     use super::*;
 
     #[test]
     fn a_fence_and_its_info_string_are_removed() {
-        assert_eq!(unfenced(" {\"a\": 1} "), "{\"a\": 1}");
-        assert_eq!(unfenced("```json\n{\"a\": 1}\n```"), "{\"a\": 1}");
-        assert_eq!(unfenced("```\n[1]\n```"), "[1]");
-        assert_eq!(unfenced("text ```x``` more"), "text ```x``` more");
-        assert_eq!(unfenced("```json {\"a\": 1}```"), "{\"a\": 1}");
-        assert_eq!(unfenced("```{\"a\": 1}```"), "{\"a\": 1}");
+        for (text, json) in [
+            (" {\"a\": 1} ", "{\"a\": 1}"),
+            ("```json\n{\"a\": 1}\n```", "{\"a\": 1}"),
+            ("```\n[1]\n```", "[1]"),
+            ("```json {\"a\": 1}```", "{\"a\": 1}"),
+            ("```json{\"a\": 1}```", "{\"a\": 1}"),
+            ("```{\"a\": 1}```", "{\"a\": 1}"),
+            ("```json {\n\"a\": 1\n}\n```", "{\n\"a\": 1\n}"),
+            ("```json title=\"a.json\"\n[1]\n```", "[1]"),
+            ("````json\n\"```\"\n````", "\"```\""),
+            ("~~~json\ntrue\n~~~", "true"),
+            // A reply that is no JSON is what the error describes.
+            ("text ```x``` more", "text ```x``` more"),
+            ("```json\n{\"a\": \n```", "{\"a\":"),
+            // The last line of an unfinished value is not the reply.
+            ("```json [1,\n2```", "json [1,\n2"),
+            ("```", "```"),
+            ("``````", ""),
+        ] {
+            assert_eq!(unfenced(text), json, "{text:?}");
+        }
+    }
+
+    fn json_value() -> impl gs::Generator<Value> {
+        let leaf = hegel::one_of!(
+            gs::sampled_from(vec![json!(null), json!(true), json!(-1.5e3)]),
+            gs::integers::<i64>().map(Value::from),
+            gs::text().alphabet("ab1`~{}[]\"\\\n é").max_size(8).map(Value::from),
+        );
+        gs::recursive(leaf, |inner| {
+            let key = gs::text().alphabet("ab`\n").max_size(3);
+            hegel::one_of!(
+                gs::vecs(inner.clone()).max_size(4).map(Value::from),
+                gs::vecs(hegel::tuples!(key, inner))
+                    .max_size(4)
+                    .map(|fields| Value::Object(fields.into_iter().collect())),
+            )
+        })
+    }
+
+    #[hegel::test(test_cases = 1000)]
+    fn a_fenced_value_reads_as_itself(tc: hegel::TestCase) {
+        let value = tc.draw_silent(json_value());
+        let json = if tc.draw(gs::booleans()) {
+            serde_json::to_string_pretty(&value).unwrap()
+        } else {
+            value.to_string()
+        };
+        let fence = tc.draw(gs::sampled_from(vec!["", "```", "`````", "~~~"]));
+        let text = if fence.is_empty() {
+            json
+        } else {
+            let info = tc.draw(gs::sampled_from(vec!["", "json", "json5", "c++"]));
+            // Next to a number or a word, an info string has no end.
+            let ends = info.is_empty() || json.starts_with(['{', '[', '"']);
+            let gaps = if ends { vec!["\n", "\r\n", " ", ""] } else { vec!["\n", "\r\n", " "] };
+            let gap = tc.draw(gs::sampled_from(gaps));
+            let end = tc.draw(gs::sampled_from(vec!["\n", ""]));
+            format!("{fence}{info}{gap}{json}{end}{fence}")
+        };
+        assert_eq!(StructuredOutput::<Value>::parse(&text).unwrap(), value, "{text}");
     }
 }
