@@ -1168,6 +1168,12 @@ impl Checker<'_> {
                 None
             }
             _ if refused_reply && self.broken(agent).is_none() => None,
+            Error::Failed(why)
+                if why.starts_with("invalid context checkpoint: ")
+                    && self.grew_under_checkpoint(life, at) =>
+            {
+                None
+            }
             Error::UnansweredToolUses(_) if is_moves(self) && life.dropped.is_some() => None,
             Error::Failed(_) | Error::AgentTaskFailed(_)
                 if self.broken(agent).is_none() && stopped =>
@@ -1176,6 +1182,20 @@ impl Checker<'_> {
             }
             _ => unexplained(),
         }
+    }
+
+    /// Whether an operation the policy of `life` had dropped still changed the history after the
+    /// policy asked for the checkpoint it last made before `at`.
+    fn grew_under_checkpoint(&self, life: &Life, at: usize) -> bool {
+        let asked = self.w.seen[life.from..at].iter().rposition(|seen| {
+            matches!(seen.what, What::Session { agent, call: "checkpoint" } if agent == life.agent)
+        });
+        let asked = asked.map(|asked| life.from + asked);
+        let (Some(asked), Some(dropped)) = (asked, life.dropped) else { return false };
+        let grew = |append: &Append| {
+            append.agent == life.agent && append.done.is_some_and(|(done, _)| done > asked)
+        };
+        dropped < asked && self.appends.range(life.from..at).any(|(_, append)| grew(append))
     }
 
     /// An interrupt is reported exactly once.
