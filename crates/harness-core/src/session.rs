@@ -389,6 +389,11 @@ impl Session {
     /// [`ToolChoice::Named`](crate::ToolChoice::Named). A model-call middleware that changes the
     /// request's tools does not change them.
     ///
+    /// Take the request from [`build_request`](Self::build_request) if an operation that replaces
+    /// the history was dropped before this: [`history`](Self::history) may still show what it
+    /// replaced, and a reply to that is bound to it; see
+    /// [`without_bound_thinking`](crate::without_bound_thinking).
+    ///
     /// Fails with [`Error::UnansweredToolUses`] before calling the model if the history ends with
     /// tool uses that [`dispatch`](Self::dispatch) has not answered, and with [`Error::Failed`],
     /// appending nothing, for a reply that would leave the history invalid: it is not an assistant
