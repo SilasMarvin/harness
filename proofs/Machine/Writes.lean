@@ -216,6 +216,23 @@ theorem Disciplined.act (o : Disciplined s) (d : i.fails = false → Drained s) 
           exact ⟨h9.trans this, .inr ⟨h6.trans hp, _, h4, hn⟩⟩
     · rcases hi with ⟨hi, -⟩ | ⟨hi | hi, -⟩ <;> simp [hw _ hi] at hw'
 
+/-- What is in flight has the shape of what it was written for. -/
+def Aloft (s : State) : Prop := ∀ es, (book s.log).flight = some es →
+  ∃ w, s.writing = some w ∧ Shape w.next es
+
+theorem Disciplined.known (o : Disciplined s) : Aloft s := fun es h => by
+  cases hw : s.writing with
+  | none => simp [o.idle hw] at h
+  | some w =>
+    obtain ⟨es', h1, h2⟩ := o.aloft w hw
+    exact ⟨w, rfl, Option.some.inj (h1.symm.trans h) ▸ h2⟩
+
+theorem Aloft.arrive (k : Aloft s) (i : Input) (ticket : Nat) :
+    Aloft { s with log := s.log ++ [.input i], ticket := ticket } := by
+  intro es h
+  rw [book_snoc] at h
+  cases i <;> first | exact k es h | (rename_i d; cases d <;> cases h)
+
 /-- What the action that takes the answer to a write does, by what the write was for. -/
 theorem _root_.Machine.Act.answers {d : Written} {w : Writing} (a : Act (.written d) n m s h s' h')
     (hw : s.writing = some w) (hw' : s'.writing = none) :

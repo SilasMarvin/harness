@@ -208,9 +208,10 @@ theorem Kinds.dispatched (k : Kinds s h) : Dispatched (Dispatches s.log) s := by
 
 /-! ### The calls of a dispatch that was dropped -/
 
-/-- A dispatch that was dropped is in progress, or waits to begin. -/
-def Abandoning (s : State) : Prop := (∃ op max, s.op = .dispatch op max ∧ s.dropped = true) ∨
-  ∃ p ∈ s.pending, p.dropped = true
+/-- The dispatch `op` was dropped, and is in progress or waits to begin. -/
+def Abandoning (op : Nat) (s : State) : Prop :=
+  (∃ max, s.op = .dispatch op max ∧ s.dropped = true) ∨
+    ∃ p ∈ s.pending, p.op = op ∧ p.dropped = true
 
 /-- The call `c` was open once the entries `before` were durable. It was answered since, or it is
 open yet, for as long as no write failed. -/
@@ -246,16 +247,16 @@ theorem Watched.act {before : List Entry} (k : Watched before c s) (hd : s'.fail
           obtain ⟨last, h6, h7⟩ := h4 last' hc
           exact (all_opens h7 (h2 last h6)).resolve_right h5
 
-/-- The call `c` was answered, or is to be by a dispatch that was dropped. No shutdown that was
-recorded leaves it open. -/
-def Owed (before : List Entry) (c : Nat) (s : State) : Prop := Watched before c s ∧
+/-- The call `c` was answered, or is to be by the dispatch `op`, which was dropped. No shutdown that
+was recorded leaves it open. -/
+def Owed (op : Nat) (before : List Entry) (c : Nat) (s : State) : Prop := Watched before c s ∧
   (Failed s.log ∨ s.stop = some .shutDown ∨
-    AnsweredSince before c s.coming ∨ Abandoning s)
+    AnsweredSince before c s.coming ∨ Abandoning op s)
 
 /-- A dispatch that was dropped goes on until its calls have ended. Then it answers what is open. -/
 theorem _root_.Machine.Act.abandons (a : Act i n m s h s' h') (g : Sound s)
-    (hf : s'.failed = false) (k : Abandoning s) :
-    Abandoning s' ∨ ∃ op max, s.op = .dispatch op max ∧ s.dropped = true ∧ s.calls = [] ∧
+    (hf : s'.failed = false) {op : Nat} (k : Abandoning op s) :
+    Abandoning op s' ∨ ∃ max, s.op = .dispatch op max ∧ s.dropped = true ∧ s.calls = [] ∧
       (s.answers = [] ∨
         s'.log = s.log ∧ ∃ r, s'.queue = s.queue ++ [⟨s.answers, .done op r false⟩]) := by
   have h1 := g.kept
@@ -268,10 +269,22 @@ theorem _root_.Machine.Act.abandons (a : Act i n m s h s' h') (g : Sound s)
   generalize s.thens = l at *
   acts a
   case returned =>
-    rcases k with ⟨op, max, h6, -⟩ | ⟨p, hp, h6⟩
+    rcases k with ⟨max, h6, -⟩ | ⟨p, hp, h6, h7⟩
     · simp [h6]
-    · exact .inl (.inr ⟨_, List.mem_map_of_mem (List.mem_filter.mpr ⟨hp, h1 p hp h6⟩),
-        by simp [Pending.drop]⟩)
+    · exact .inl (.inr ⟨_, List.mem_map_of_mem (List.mem_filter.mpr ⟨hp, h1 p hp h7⟩),
+        by simp [Pending.drop, h6]⟩)
+  case nextDropped hp _ _ =>
+    rcases k with ⟨max, h6, -⟩ | ⟨p, h6, h7, h8⟩
+    · simp [Free, h6] at *
+    · rw [hp] at h6
+      rcases List.mem_cons.mp h6 with rfl | h6
+      · exact .inl (.inl ⟨0, by simp [abandon, h7], trivial⟩)
+      · exact .inl (.inr ⟨p, h6, h7, h8⟩)
+  case answerOpen ho hc _ _ _ =>
+    rcases k with ⟨max, h6, h7⟩ | ⟨p, h6, h7, h8⟩
+    · cases ho.symm.trans h6
+      exact .inr ⟨_, h6, h7, hc, .inr ⟨trivial, _, rfl⟩⟩
+    · exact .inl (.inr ⟨p, h6, h7, h8⟩)
   all_goals try grind [Pending.drop]
 
 theorem keeps_dropped (hs : s.stop ≠ some .shutDown) (hd : s.dropped = true) :
@@ -287,11 +300,12 @@ theorem _root_.Machine.Act.stays_stopped (a : Act i n m s h s' h') {cause : Caus
     (hs : s.stop = some cause) : s'.stop = some cause := by
   acts a <;> first | exact hs | simp_all
 
-theorem Owed.act {before : List Entry} (k : Owed before c s) (q : Queued s) (g : Sound s)
+theorem Owed.act {op : Nat} {before : List Entry} (k : Owed op before c s) (q : Queued s)
+    (g : Sound s)
     (hd : s'.failed = true → Failed s'.log) (hd0 : s.failed = true → Failed s.log)
     (hi : i.fails = true → s.writing.isSome → Failed s.log)
     (hn : s.phase ≠ .new) (hf : s.writing = none → (book s.log).flight = none)
-    (a : Act i n m s h s' h') : Owed before c s' := by
+    (a : Act i n m s h s' h') : Owed op before c s' := by
   have w := k.1.act hd hi hn hf a
   refine ⟨w, ?_⟩
   obtain ⟨es, hl, -⟩ := a.returns
@@ -319,7 +333,7 @@ theorem Owed.act {before : List Entry} (k : Owed before c s) (q : Queued s) (g :
   · exact absurd h hf0
   · exact .inr (.inl (a.stays_stopped h))
   · exact .inr (.inr (.inl (up h)))
-  rcases a.abandons g hf1 h with h | ⟨op, max, h4, h5, h6, h7⟩
+  rcases a.abandons g hf1 h with h | ⟨max, h4, h5, h6, h7⟩
   · exact .inr (.inr (.inr h))
   rcases k.1 with h8 | ⟨since, h8, h9 | h9⟩
   · exact absurd h8 hf0

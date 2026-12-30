@@ -166,7 +166,7 @@ theorem dispatch_slots (p : Placed (brought s.log) i s none) (w : Kinds s none) 
 theorem dropOp_abandons (g : Sound s) (all : (s.owed none).count op ≤ 1)
     (k : (∃ max, s.op = .dispatch op max ∧ s.dropped = false) ∨
       ∃ p ∈ s.pending, p.op = op ∧ p.dropped = false ∧ isDispatch p.request = true) :
-    Abandoning (s.dropOp op) := by
+    Abandoning op (s.dropOp op) := by
   simp only [owed, List.count_append] at all
   have pos : 0 < (opOwed s.dropped s.op).count op + (pendingOwed s.pending).count op := by
     rcases k with ⟨max, h1, h2⟩ | ⟨p, h1, h2, h3, -⟩
@@ -179,7 +179,7 @@ theorem dropOp_abandons (g : Sound s) (all : (s.owed none).count op ≤ 1)
   have h2 : op ∉ s.telling := fun h => by
     have := List.count_pos_iff.mpr h
     omega
-  have wake : ∀ u : State, Abandoning u → Abandoning u.wakeIfNoneWaits := fun u h => by
+  have wake : ∀ u : State, Abandoning op u → Abandoning op u.wakeIfNoneWaits := fun u h => by
     unfold wakeIfNoneWaits; split <;> exact h
   simp only [dropOp, dropWaiting_eq h1 h2]
   rcases k with ⟨max, h3, h4⟩ | ⟨p, h3, h4, h5, h6⟩
@@ -192,19 +192,19 @@ theorem dropOp_abandons (g : Sound s) (all : (s.owed none).count op ≤ 1)
       omega
     have h6 : op ∉ s.roused := by simp [g.unroused (by simp [h3, Op.ticket]) h4]
     simp only [h5, h6, h3, h4]
-    exact .inl ⟨op, max, by simp [abortCalls_eq, tell, say, h3], by simp [abortCalls_eq, tell, say]⟩
+    exact .inl ⟨max, by simp [abortCalls_eq, tell, say, h3], by simp [abortCalls_eq, tell, say]⟩
   · have h7 : (s.waits.any (·.op = op) ||
         s.pending.any (fun p => p.op = op ∧ ¬ p.dropped)) = true := by
       rw [Bool.or_eq_true]
       exact .inr (List.any_eq_true.mpr ⟨p, h3, by simp [h4, h5]⟩)
     simp only [h7, ite_true]
-    refine wake _ (.inr ⟨p.drop op, List.mem_filter.mpr ⟨List.mem_map_of_mem h3, ?_⟩, ?_⟩) <;>
+    refine wake _ (.inr ⟨p.drop op, List.mem_filter.mpr ⟨List.mem_map_of_mem h3, ?_⟩, ?_, ?_⟩) <;>
       simp [Pending.drop, h4, h6]
 
 theorem returned_abandons (g : Sound s)
     (k : (∃ max, s.op = .dispatch op max ∧ s.dropped = false) ∨
       ∃ p ∈ s.pending, p.op = op ∧ p.dropped = false ∧ isDispatch p.request = true) :
-    Abandoning s.returned := by
+    Abandoning op s.returned := by
   have hp : s.phase = .running := by
     have := g.phase
     cases h : s.phase <;> rw [h] at this
@@ -220,10 +220,10 @@ theorem returned_abandons (g : Sound s)
       · simp [h1.pending] at h3
   rw [returned_eq g hp]
   rcases k with ⟨max, h3, h4⟩ | ⟨p, h3, h4, h5, h6⟩
-  · exact .inl ⟨op, max, by simp [h3, h4, abortCalls_eq, forgetInterrupts, forgetInterrupt, sayAll,
+  · exact .inl ⟨max, by simp [h3, h4, abortCalls_eq, forgetInterrupts, forgetInterrupt, sayAll,
       say, leave], by simp [h3, h4, abortCalls_eq, forgetInterrupts, forgetInterrupt, sayAll,
       say, leave]⟩
-  · refine .inr ⟨{ p with dropped := true }, ?_, rfl⟩
+  · refine .inr ⟨{ p with dropped := true }, ?_, h4, rfl⟩
     have : ({ p with dropped := true } : Pending) ∈ dropAll s.pending :=
       List.mem_map_of_mem (f := fun p : Pending => { p with dropped := true })
         (List.mem_filter.mpr ⟨h3, h6⟩)
@@ -333,10 +333,10 @@ def Answering (before : List Entry) (c n : Nat) (past : List Event) (items : Lis
     recorded past ≠ some .shutDown →
       AnsweredSince before c (Machine.durable past ++ items.map (·.entry))
 
-/-- The call `c`, which a dispatch left open that was dropped, is answered by the finish. -/
-structure Followed (before : List Entry) (c n : Nat) (s : State) : Prop where
+/-- The call `c`, which the dispatch `op` left open that was dropped, is answered by the finish. -/
+structure Followed (op : Nat) (before : List Entry) (c n : Nat) (s : State) : Prop where
   begun : s.phase ≠ .new
-  owed : Owed before c s
+  owed : Owed op before c s
   writes : EachWrite (Answering before c n) s.log
 
 theorem Still.coming (k : Still s u) : u.coming = s.coming ∧ u.now = s.now := by
@@ -352,7 +352,7 @@ theorem Watched.still (w : Watched before c s) (k : Still s u) : Watched before 
 /-- An action that writes the finish writes all that waits. -/
 theorem _root_.Machine.Act.finishAnswers (a : Act i n m s h s' h') (g : Sound s) (q : Queued s)
     (p : s.stop = recorded s.log) (hf : s.writing = none → (book s.log).flight = none)
-    (o : Owed before c s) (w : EachWrite (Answering before c k) s.log) :
+    (o : Owed op before c s) (w : EachWrite (Answering before c k) s.log) :
     EachWrite (Answering before c k) s'.log := by
   by_cases hw : s'.writing = s.writing
   · obtain ⟨⟨es, hl, hq⟩, -⟩ := a.quiet hw
@@ -368,7 +368,7 @@ theorem _root_.Machine.Act.finishAnswers (a : Act i n m s h s' h') (g : Sound s)
     have idle := g.phase
     rw [hp] at idle
     have := ((o.2.resolve_left h8).resolve_left (p ▸ h9)).resolve_right (by
-      rintro (⟨_, _, h, -⟩ | ⟨_, h, -⟩)
+      rintro (⟨_, h, -⟩ | ⟨_, h, -⟩)
       · simp [idle.1.op] at h
       · simp [idle.1.pending] at h)
     simpa [coming, hf h1, h2, hr, Write.entries] using this
@@ -378,8 +378,8 @@ theorem _root_.Machine.Act.begun (a : Act i n m s h s' h') (hn : s.phase ≠ .ne
     s'.phase ≠ .new := by
   acts a <;> first | exact hn | simp
 
-theorem Followed.act (f : Followed before c k s) (w : Within i s h) (w' : Within i s' h')
-    (a : Act i n m s h s' h') : Followed before c k s' :=
+theorem Followed.act (f : Followed op before c k s) (w : Within i s h) (w' : Within i s' h')
+    (a : Act i n m s h s' h') : Followed op before c k s' :=
   ⟨a.begun f.begun, f.owed.act w.queued w.sound w'.failure w.failure w.fails f.begun w.idle a,
     a.finishAnswers w.sound w.queued w.placing.stop w.idle f.owed f.writes⟩
 
@@ -401,8 +401,9 @@ theorem coming_input (o : Disciplined s) (i : Input) :
     rw [book_snoc]
     cases i <;> first | rfl | exact absurd ⟨_, rfl⟩ hi
 
-theorem Followed.input (f : Followed before c k s) (o : Disciplined s) (i : Input) (ticket : Nat) :
-    Followed before c k { s with log := s.log ++ [.input i], ticket := ticket } := by
+theorem Followed.input (f : Followed op before c k s) (o : Disciplined s) (i : Input)
+    (ticket : Nat) :
+    Followed op before c k { s with log := s.log ++ [.input i], ticket := ticket } := by
   refine ⟨f.begun, ?_, f.writes.append (by simp)⟩
   rcases coming_input o i with h | h
   · exact ⟨.inl h, .inl h⟩
@@ -412,42 +413,46 @@ theorem Followed.input (f : Followed before c k s) (o : Disciplined s) (i : Inpu
   rw [hc]
   exact ⟨f.owed.1.imp (failed_append · _) id, f.owed.2.imp (failed_append · _) id⟩
 
-theorem Followed.still (f : Followed before c k s) (h : Still s u)
-    (ha : Abandoning s → Abandoning u) : Followed before c k u := by
+theorem Followed.still (f : Followed op before c k s) (h : Still s u)
+    (ha : Abandoning op s → Abandoning op u) : Followed op before c k u := by
   obtain ⟨es, hl, he⟩ := h.log
   refine ⟨fun hp => f.begun (h.phase hp), ⟨f.owed.1.still h, ?_⟩, hl ▸ f.writes.quiet he⟩
   rw [h.coming.1, h.stop]
   exact f.owed.2.imp (fun k => hl ▸ failed_append k es) (.imp id (.imp id ha))
 
-theorem met_abandoning (a : Met i s u) (k : Abandoning s) : Abandoning u := by
+theorem met_abandoning (a : Met i s u) (k : Abandoning op s) : Abandoning op u := by
   cases a with
   | told => exact k
   | noted => exact k
   | accepted =>
     refine k.imp ?_ fun ⟨p, h1, h2⟩ => ⟨p, ?_, h2⟩
-    · rintro ⟨op, max, h1, h2⟩
-      exact ⟨op, max, by simp [abort, abortSamples, abortOp, abortCalls_eq, sayAll, h1],
+    · rintro ⟨max, h1, h2⟩
+      exact ⟨max, by simp [abort, abortSamples, abortOp, abortCalls_eq, sayAll, h1],
         by simp [abort, abortSamples, abortOp, abortCalls_eq, sayAll, h1, h2]⟩
     · simp only [abort, abortSamples, abortOp, abortCalls_eq, sayAll]
       exact h1
 
-theorem Followed.settle (f : Followed before c k s) (w : Within .deliver s none) (g : Good s)
-    (o : Ordered s) : Followed before c k s.settle :=
-  (w.settle_ind (P := fun t _ => Followed before c k t) g o f fun w w' p a => p.act w w' a).2
+theorem Followed.settle (f : Followed op before c k s) (w : Within .deliver s none) (g : Good s)
+    (o : Ordered s) : Followed op before c k s.settle :=
+  (w.settle_ind (P := fun t _ => Followed op before c k t) g o f fun w w' p a => p.act w w' a).2
 
-theorem Followed.step (f : Followed before c k s) (o : Outside s) (g : Good s) (d : i.Counted) :
-    Followed before c k (s.step i) := by
+theorem Followed.take (f : Followed op before c k s) (o : Outside s) (g : Good s) (d : i.Counted)
+    (hs : ¬ s.Stale i) : Followed op before c k ((s.arrive i).take i) := by
   have fa := f.input o.ordered.disciplined i
-  rcases step_eq s i with ⟨-, h⟩ | ⟨hs, h⟩ <;> rw [h]
-  · exact (fa s.ticket).still (.of rfl rfl rfl rfl id rfl (by simp [Event.quiet])) id
-  refine Followed.settle ?_ (o.take g d hs) (g.take d hs) (o.ordered.take g d hs)
   cases hi : i.isInterrupt with
   | true =>
     have m := take_met (s.arrive i) hi
     exact Followed.still (fa _) (still_met m) (met_abandoning m)
   | false =>
-    exact (o.take_ind (P := fun t _ => Followed before c k t) g d hs hi (fa _)
+    exact (o.take_ind (P := fun t _ => Followed op before c k t) g d hs hi (fa _)
       fun w w' _ p a => p.act w w' a).2
+
+theorem Followed.step (f : Followed op before c k s) (o : Outside s) (g : Good s) (d : i.Counted) :
+    Followed op before c k (s.step i) := by
+  have fa := f.input o.ordered.disciplined i
+  rcases step_eq s i with ⟨-, h⟩ | ⟨hs, h⟩ <;> rw [h]
+  · exact (fa s.ticket).still (.of rfl rfl rfl rfl id rfl (by simp [Event.quiet])) id
+  exact (f.take o g d hs).settle (o.take g d hs) (g.take d hs) (o.ordered.take g d hs)
 
 /-! ### The step that drops it -/
 
@@ -498,14 +503,12 @@ theorem _root_.Machine.Abandons.begun (d : Abandons s.log op i) (o : Outside s) 
   · simp [this.telling] at h
   · simp [this.pending] at h
 
-theorem _root_.Machine.Abandons.followed (d : Abandons s.log op i) (o : Outside s) (g : Good s)
+theorem _root_.Machine.Abandons.taking (d : Abandons s.log op i) (o : Outside s) (g : Good s)
     (w : Kinds s none) (a : Aside s) (sh : Shuts (Dispatches s.log) s none)
     (hw : Watched (Machine.durable s.log) c s) :
-    Followed (Machine.durable s.log) c (s.log.length + 1) (s.step i) := by
+    Followed op (Machine.durable s.log) c (s.log.length + 1) ((s.arrive i).take i) := by
   obtain ⟨⟨max, h1⟩, h2, h3, h4⟩ := id d
   have ht : i.ticket = none := by rcases h4 with rfl | rfl <;> rfl
-  have hc : i.Counted := by rcases h4 with rfl | rfl <;> exact trivial
-  have hs := fresh_of (s := s) ht
   have slots := dispatch_slots o.placed w a h1 (o.ledger.answers.waiting h2 h3)
   have hd := o.ordered.disciplined
   have hb : book (s.log ++ [.input i]) = book s.log := by
@@ -519,9 +522,7 @@ theorem _root_.Machine.Abandons.followed (d : Abandons s.log op i) (o : Outside 
     unfold Watched
     rw [hca]
     exact hw.imp (failed_append · _) id
-  rw [step_fresh ht]
-  refine Followed.settle ⟨fun h => ?_, ⟨hwa.still still, ?_⟩, ?_⟩ (o.take g hc hs) (g.take hc hs)
-    (o.ordered.take g hc hs)
+  refine ⟨fun h => ?_, ⟨hwa.still still, ?_⟩, ?_⟩
   · exact d.begun o g w a (still.phase h)
   · have shut : s.op = .writing op ∨ (∃ x, s.op = .reporting x) →
         Failed s.log ∨ s.stop = some .shutDown ∨ AnsweredSince (Machine.durable s.log) c s.coming :=
@@ -530,10 +531,10 @@ theorem _root_.Machine.Abandons.followed (d : Abandons s.log op i) (o : Outside 
     obtain ⟨es, hl, -⟩ := still.log
     rw [still.coming.1, hca, still.stop]
     have up := fun h => (shut h).imp (fun h => hl ▸ failed_append (failed_append h [.input i]) es)
-      (Or.imp id fun h => Or.inl (b := Abandoning ((s.arrive i).take i)) h)
+      (Or.imp id fun h => Or.inl (b := Abandoning op ((s.arrive i).take i)) h)
     have here : ((∃ max, s.op = .dispatch op max ∧ s.dropped = false) ∨
         ∃ p ∈ s.pending, p.op = op ∧ p.dropped = false ∧ isDispatch p.request = true) →
-          Abandoning ((s.arrive i).take i) := fun h => by
+          Abandoning op ((s.arrive i).take i) := fun h => by
       rcases h4 with rfl | rfl
       · exact dropOp_abandons (s := s.arrive (.drop op)) (g.sound.arrive _ _)
           (o.ledger.answers.once op) h
@@ -549,6 +550,16 @@ theorem _root_.Machine.Abandons.followed (d : Abandons s.log op i) (o : Outside 
     have := congrArg List.length h
     simp at this
     omega
+
+theorem _root_.Machine.Abandons.followed (d : Abandons s.log op i) (o : Outside s) (g : Good s)
+    (w : Kinds s none) (a : Aside s) (sh : Shuts (Dispatches s.log) s none)
+    (hw : Watched (Machine.durable s.log) c s) :
+    Followed op (Machine.durable s.log) c (s.log.length + 1) (s.step i) := by
+  have ht : i.ticket = none := by rcases d.drops with rfl | rfl <;> rfl
+  have hc : i.Counted := by rcases d.drops with rfl | rfl <;> exact trivial
+  have hs := fresh_of (s := s) ht
+  rw [step_fresh ht]
+  exact (d.taking o g w a sh hw).settle (o.take g hc hs) (g.take hc hs) (o.ordered.take g hc hs)
 
 /-! ### Between two steps -/
 
@@ -634,22 +645,35 @@ structure Clearing (s : State) : Prop where
   drops : ∃ base, Journaled base s ∧ ∀ before j more op, s.log = before ++ .input j :: more →
     Abandons before op j → s.phase ≠ .new ∧
       ∀ call ∈ openCalls (origin base) (later base ++ Machine.durable before),
-        Followed (Machine.durable before) call (before.length + 1) s
+        Followed op (Machine.durable before) call (before.length + 1) s
 
 theorem Clearing.new (keepParked : Bool) : Clearing (.new keepParked) := by
   refine ⟨.new _, .new _, by simp [Aside, State.new], ?_, [], .empty _, by simp [State.new]⟩
   constructor <;> simp [State.new]
 
-theorem Clearing.step (k : Clearing s) (g : Good s) (c : i.Counted) : Clearing (s.step i) := by
-  obtain ⟨o, w, a, sh, base, j, d⟩ := k
-  obtain ⟨hp, base', j', hb⟩ := o.ordered.journal g c j
-  refine ⟨o.step g c, w.step o.ledger.answers g c, a.step w g c, sh.step o w g c, base', j', ?_⟩
-  intro before i' more op e hd
+/-- To prove `P` of each call that a dropped dispatch left open, prove that a step keeps it, and
+that the step has it that drops the dispatch. -/
+theorem Ordered.drops {P : List Event → Nat → Nat → State → Prop} (o : Ordered s) (g : Good s)
+    (c : i.Counted) {base : List Entry} (j : Journaled base s)
+    (d : ∀ before j more op, s.log = before ++ .input j :: more → Abandons before op j →
+      s.phase ≠ .new ∧ ∀ call ∈ openCalls (origin base) (later base ++ Machine.durable before),
+        P before op call s)
+    (old : ∀ {before op call}, P before op call s → P before op call (s.step i))
+    (new : ∀ {op}, Abandons s.log op i → s.phase ≠ .new ∧
+      ∀ call ∈ openCalls (origin base) (later base ++ Machine.durable s.log),
+        P s.log op call (s.step i)) :
+    ∃ base', Journaled base' (s.step i) ∧ ∀ before j more op,
+      (s.step i).log = before ++ .input j :: more → Abandons before op j →
+        (s.step i).phase ≠ .new ∧
+          ∀ call ∈ openCalls (origin base') (later base' ++ Machine.durable before),
+            P before op call (s.step i) := by
+  obtain ⟨hp, base', j', hb⟩ := o.journal g c j
+  refine ⟨base', j', fun before i' more op e hd => ?_⟩
   obtain ⟨es, hl, he⟩ := g.logs c
   rcases split_append (hl ▸ e) with ⟨more', h1, -⟩ | ⟨mid, h1, h2⟩
   · obtain ⟨h3, h4⟩ := d before i' more' op h1 hd
     obtain rfl := hb.resolve_right h3
-    exact ⟨hp h3, fun call hc => (h4 call hc).step o g c⟩
+    exact ⟨hp h3, fun call hc => old (h4 call hc)⟩
   · cases mid with
     | cons x mid =>
       simp only [List.cons_append, List.cons.injEq] at h2
@@ -658,16 +682,22 @@ theorem Clearing.step (k : Clearing s) (g : Good s) (c : i.Counted) : Clearing (
       simp only [List.nil_append, List.cons.injEq, Event.input.injEq] at h2
       obtain ⟨rfl, -⟩ := h2
       obtain rfl : before = s.log := by simpa using h1
-      have hn := hd.begun o g w.kinds a
+      obtain ⟨hn, h3⟩ := new hd
       obtain rfl := hb.resolve_right hn
-      exact ⟨hp hn, fun call hc => hd.followed o g w.kinds a sh (j.watched hc)⟩
+      exact ⟨hp hn, h3⟩
+
+theorem Clearing.step (k : Clearing s) (g : Good s) (c : i.Counted) : Clearing (s.step i) := by
+  obtain ⟨o, w, a, sh, base, j, d⟩ := k
+  exact ⟨o.step g c, w.step o.ledger.answers g c, a.step w g c, sh.step o w g c,
+    o.ordered.drops g c j d (fun h => h.step o g c) fun hd => ⟨hd.begun o g w.kinds a,
+      fun call hc => hd.followed o g w.kinds a sh (j.watched hc)⟩⟩
 
 /-- Once nothing is outstanding, the call was answered. -/
-theorem Followed.rests (f : Followed before c k s) (r : Rests s) (o : Outside s)
+theorem Followed.rests (f : Followed op before c k s) (r : Rests s) (o : Outside s)
     (hf : ¬ Failed s.log) (hs : recorded s.log ≠ some .shutDown) :
     AnsweredSince before c (Machine.durable s.log) := by
   have := ((f.owed.2.resolve_left hf).resolve_left (o.placing.stop ▸ hs)).resolve_right (by
-    rintro (⟨_, _, h, -⟩ | ⟨_, h, -⟩)
+    rintro (⟨_, h, -⟩ | ⟨_, h, -⟩)
     · simp [r.op] at h
     · simp [r.pending] at h)
   simpa [coming, o.ordered.disciplined.idle r.writing, r.queue] using this

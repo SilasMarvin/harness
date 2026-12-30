@@ -1,5 +1,6 @@
 import History.Theorems
 import Machine.Answers
+import Machine.Before
 import Machine.Calls
 import Machine.Carried
 import Machine.Cleared
@@ -747,5 +748,51 @@ theorem one_at_a_time (r : Run keepParked run g) (b : Bounded (View.log run))
   have h7 := h2.1.symm.trans h4.1
   simp only [Option.some.injEq, Input.begin.injEq, true_and] at h6 h7
   exact ⟨⟨h6, h7⟩, h5⟩
+
+/-- When a dispatch is dropped, or the policy returns from it, each call that is open by then is
+answered before an operation begins that was asked for later. The answer is durable by the time that
+operation shows it has begun, so `dropped_answers` says which entry it is. There are two exceptions:
+a write failed before, or the agent was shut down, which leaves parked calls open. -/
+theorem dropped_answers_first (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    ∃ base, Continues (View.log run) base ∧ ∀ before i more op,
+      View.log run = before ++ .input i :: more → Abandons before op i →
+        ∀ call ∈ History.openCalls (origin base) (later base ++ durable before),
+          ∀ past e rest next request, View.log run = past ++ e :: rest →
+            Operation (View.log run) next request → op < next → e.Begins next →
+              Failed past ∨ recorded past = some .shutDown ∨
+                AnsweredSince (durable before) call (durable past) := by
+  obtain ⟨-, -, -, base, j, d⟩ := r.model (P := State.Preceding) b (.new _)
+    fun _ _ k c p => p.step k.good c
+  refine ⟨base, by simpa using j.continues, ?_⟩
+  intro before i more op h1 h2 call hc past e rest next request h3 h4 hlt hb
+  exact ((d before i more op (by simpa using h1) h2).2 call hc).2.2.log past e rest
+    (by simpa using h3) next hlt ⟨request, by simpa using h4⟩ hb
+
+/-- The same of the calls that a reply of the model asks for, when the call to the model is dropped
+or the policy returns from it: they are answered before an operation begins that was asked for
+later. The reply was given to the journal before that. Here a failed write is the only
+exception. -/
+theorem dropped_reply_answers_first (r : Run keepParked run g) (b : Bounded (View.log run))
+    {before more : List Event} {i : Input} {op : Nat}
+    (e : View.log run = before ++ .input i :: more) (d : AbandonsCall before op i)
+    {past rest : List Event} {items : List Item} {reply : History.Msg} {call : Nat}
+    (w : View.log run = past ++ .effect (.write items) :: rest)
+    (h : ⟨.message reply true, .given op⟩ ∈ items) (hc : call ∈ reply.uses)
+    {past' rest' : List Event} {event : Event} {next : Nat} {request : Request}
+    (w' : View.log run = past' ++ event :: rest') (o : Operation (View.log run) next request)
+    (hlt : op < next) (hb : event.Begins next) :
+    past.length < past'.length ∧ (Failed past' ∨
+      AnsweredSince (durable past ++ items.map (·.entry)) call (durable past')) := by
+  obtain ⟨-, k⟩ := r.model (P := State.Forestalling) b (.new _) fun _ _ k c p => p.step k.good c
+  obtain ⟨al, l⟩ := k.drops before i more op (by simpa using e) d
+  have o' : IsOperation (Refine.between (View.log run) g).log next :=
+    ⟨request, by simpa using o⟩
+  have h1 := (k.turning.turns.log past' event rest' (by simpa using w') next o' hb op hlt
+    (al.imp fun _ h => h.1)).resolve_right al.over
+  rcases State.split_append (w'.symm.trans w) with ⟨mid, rfl, -⟩ | ⟨mid, -, h2⟩
+  · refine ⟨by simp, ?_⟩
+    exact (l.log _ event rest' (by simpa using w') next hlt o' hb).imp id
+      fun k => k past items mid call rfl ⟨reply, h, hc⟩
+  · exact absurd ⟨_, h, by simp, rfl⟩ (h1.2 (.effect (.write items)) (h2 ▸ by simp))
 
 end Machine

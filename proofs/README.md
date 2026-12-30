@@ -80,6 +80,7 @@ it does, which is in [`Machine/Turns.lean`](Machine/Turns.lean).
 | After a stop the kernel asks for a bounded number of things: at most 26 for each input before it, one for each call that runs, and one for each operation or record that is requested later | `asks_bounded` |
 | A stopped agent ends. While something it asked for is outstanding, some input answers it. The driver can give no more such answers than it was asked for things before the stop and `asks_bounded` allows after it. Once nothing is outstanding and the policy has returned or never ran, an agent that wrote anything is over | `stopped_ends` |
 | Operations run one at a time, in the order in which the policy began them, but for samples, which may run together. Once an operation shows that it has begun, by its chain, a call, a write of its messages or its reply, each one before it was answered, and nothing more is done for that one. Only the usage of a sample may be recorded later | `one_at_a_time` |
+| The calls of a dropped dispatch, and those that the reply of a dropped call to the model asks for, are answered before an operation begins that was asked for later: the answer is durable by then. A failed write is the exception, and for a dispatch a shutdown, which leaves parked calls open | `dropped_answers_first`, `dropped_reply_answers_first` |
 
 The hypotheses of `stopped_ends` are the driver's part: that it goes on answering, and that the
 policy returns. The kernel cannot make either happen. An answer to a write is `Written`, to a chain
@@ -159,6 +160,7 @@ reaches it.
 | `Machine/Samples.lean`, `Machine/Concerns.lean` | Which operations the state and the effects are about |
 | `Machine/Activates.lean`, `Machine/Drives.lean` | When the turn of an operation comes, and what each action does to those there are |
 | `Machine/Sequence.lean` | Why operations run one after the other |
+| `Machine/Before.lean` | Why the calls of a dropped operation are answered before the next one begins |
 | `Machine/Refine/` | The proof that each translated function returns what the model does |
 | `Check.lean` | The exported theorems, and the check of what they rest on |
 

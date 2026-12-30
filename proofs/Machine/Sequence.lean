@@ -188,33 +188,38 @@ theorem Sound.named (g : Sound s) (hp : s.pending ≠ []) (ho : s.op = .none) :
   rw [h1] at hi
   exact ht.1 (by rw [List.mem_singleton.mp hi])
 
+/-- What is active when the turn of an operation comes is that one, or a sample. -/
+theorem Turn.active (b : Turn p s h s' h') (g : Sound s) {t : Nat} (k : s'.Active h' t) :
+    t = p.op ∨ ∃ x ∈ s.samples, x.op = t := by
+  obtain ⟨hp, rfl, ⟨ho, hf⟩, hl, h1, h2, h3, h4, h5⟩ := b
+  have htell : s.telling = [] := Classical.byContradiction fun h => by
+    obtain ⟨x, h⟩ := g.telling h; simp [ho] at h
+  unfold Active at k
+  rw [h1, h2, h3, h4, htell] at k
+  rcases k with ⟨x, h, h6⟩ | h | h | h | h | ⟨v, h, item, h6, h7⟩
+  · rcases h5 with ⟨-, rfl⟩ | ⟨rfl, -⟩
+    · cases h; exact .inl h6.symm
+    · simp at h
+  · rcases h5 with ⟨h5, -⟩ | ⟨-, max, h5⟩ <;> rw [h5] at h
+    · simp [Op.ticket] at h
+    · exact .inl (Option.some.inj h).symm
+  · exact .inr h
+  · simp at h
+  · simp at h
+  · exact absurd h7 (g.named (by simp [hp]) ho v h item h6 t)
+
 /-- An operation whose turn comes finds those before it over. -/
 theorem Turns.turn (k : Turns s h) (b : Turn p s h s' h') (ht : s'.ticket = s.ticket)
     (g : Sound s) (w : Placed (brought s.log) i s h) (c : Answers s h)
     (r : p.request = .sample → SamplesRan s) (d : Apart s) : Turns s' h' := by
+  have active := fun t => b.active g (t := t)
   obtain ⟨hp, rfl, ⟨ho, hf⟩, hl, h1, h2, h3, h4, h5⟩ := b
   have sorted := k.sorted
   rw [hp, List.map_cons, List.pairwise_cons] at sorted
-  have hq := g.named (by simp [hp]) ho
   have hm : p ∈ s.pending := by simp [hp]
   have hm' : p.op ∈ s.pending.map (·.op) := List.mem_map_of_mem hm
   have htell : s.telling = [] := Classical.byContradiction fun h => by
     obtain ⟨x, h⟩ := g.telling h; simp [ho] at h
-  have active : ∀ t, s'.Active h' t → t = p.op ∨ ∃ x ∈ s.samples, x.op = t := by
-    intro t h
-    unfold Active at h
-    rw [h1, h2, h3, h4, htell] at h
-    rcases h with ⟨x, h, h6⟩ | h | h | h | h | ⟨v, h, item, h6, h7⟩
-    · rcases h5 with ⟨-, rfl⟩ | ⟨rfl, -⟩
-      · cases h; exact .inl h6.symm
-      · simp at h
-    · rcases h5 with ⟨h5, -⟩ | ⟨-, max, h5⟩ <;> rw [h5] at h
-      · simp [Op.ticket] at h
-      · exact .inl (Option.some.inj h).symm
-    · exact .inr h
-    · simp at h
-    · simp at h
-    · exact absurd h7 (hq v h item h6 t)
   have old : ∀ t, s'.Underway h' t → t = p.op ∨ s.Underway none t := by
     rintro t (h | h)
     · exact (active t h).imp id fun h => .inl (.inr (.inr (.inl h)))
@@ -259,6 +264,24 @@ theorem Turns.turn (k : Turns s h) (b : Turn p s h s' h') (ht : s'.ticket = s.ti
       rw [hl, hs, replies_append]; exact List.mem_append_left _ h11
     · exact k.fresh t h6 (.inr (.inr ⟨w, h4 ▸ h7, h10⟩)) a h8 h9
 
+theorem Live.input {ticket t : Nat}
+    (k : ({ s with log := s.log ++ [.input i], ticket := ticket } : State).Live none t) :
+    s.Live none t := by
+  rcases k with ⟨e, he, h⟩ | h | h
+  · rcases List.mem_append.mp he with he | he
+    · exact .inl ⟨e, he, h⟩
+    · rw [List.mem_singleton.mp he] at h
+      exact absurd h id
+  · exact .inr (.inl ⟨h.1, by simpa [replies] using h.2⟩)
+  · exact .inr (.inr h)
+
+theorem Answers.back {t : Nat} (c : Answers s none)
+    (k : IsOperation (s.log ++ [.input i]) t) (ht : t ≤ s.ticket) : IsOperation s.log t := by
+  obtain ⟨r, h⟩ := k
+  refine ⟨r, h.input.resolve_right fun h => ?_⟩
+  rw [← c.ticket] at h
+  omega
+
 /-- A new ticket is of no operation that did anything. -/
 theorem Turns.input (k : Turns s none) (c : Answers s none) (i : Input) {ticket : Nat}
     (hs : s.ticket ≤ ticket) :
@@ -271,11 +294,7 @@ theorem Turns.input (k : Turns s none) (c : Answers s none) (i : Input) {ticket 
       · exact .inr ⟨e, he, h⟩
       · rw [List.mem_singleton.mp he] at h
         exact absurd h id
-  have back : ∀ t, IsOperation (s.log ++ [.input i]) t → t ≤ s.ticket → IsOperation s.log t := by
-    rintro t ⟨r, h⟩ ht
-    refine ⟨r, h.input.resolve_right fun h => ?_⟩
-    rw [← c.ticket] at h
-    omega
+  have back := fun t => c.back (i := i) (t := t)
   have hr : ∀ l, replies (l ++ [.input i]) = replies l := fun l => by simp [replies]
   refine ⟨k.sorted, fun t h => Nat.le_trans (k.dated t (old t h)) hs, fun t h1 h2 => ?_,
     fun t h1 h2 a h3 h4 => ?_, fun t h1 h2 a h3 h4 => ?_, ?_⟩
@@ -284,14 +303,7 @@ theorem Turns.input (k : Turns s none) (c : Answers s none) (i : Input) {ticket 
     simp only [hr]
     refine (k.order t (back t h1 h5) (old t h2) a h3 (back a h4 (by omega))).imp id fun h => ?_
     simpa only [hr] using h.append [.input i] [.input i]
-  · have h5 : s.Live none t := by
-      rcases h2 with ⟨e, he, h⟩ | h | h
-      · rcases List.mem_append.mp he with he | he
-        · exact .inl ⟨e, he, h⟩
-        · rw [List.mem_singleton.mp he] at h
-          exact absurd h id
-      · exact .inr (.inl ⟨h.1, by simpa only [hr] using h.2⟩)
-      · exact .inr (.inr h)
+  · have h5 := h2.input
     have h6 := k.dated t h5.underway
     refine (k.fresh t (back t h1 h6) h5 a h3 (back a h4 (by omega))).imp
       (·.append [.input i] [.input i]) fun h past r after hs => ?_
