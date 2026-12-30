@@ -728,6 +728,21 @@ impl Checker<'_> {
             return wrong("outlasts-requester", format!("its sender finished at #{finished}"));
         }
         let ended = message.ended?;
+        let gone = requester.and_then(|life| life.finish).is_some_and(|finish| {
+            let done = self.appends[&finish].done;
+            done.is_some_and(|(finished, ok)| ok && self.at(finished) < begun)
+        });
+        if gone && message.to != message.from && !self.shared.contains(&message.from) {
+            let refused =
+                matches!(request.result, Some(Outcome::Err(Error::Closed) | Outcome::Dropped));
+            if !refused || message.taken.is_some() {
+                let detail = format!(
+                    "its sender had finished, it got {:?}, and it was taken at {:?}",
+                    request.result, message.taken
+                );
+                return wrong("of-finished", detail);
+            }
+        }
         let error = match request.result? {
             Outcome::Err(error) => error,
             Outcome::Ok(_) if message.to == message.from && requester.is_some() => {
