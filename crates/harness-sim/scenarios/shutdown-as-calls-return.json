@@ -1,0 +1,83 @@
+{
+  "faults": {
+    "Listed": {
+      "append a0 5": {
+        "Slow": [
+          100,
+          0
+        ]
+      },
+      "append a0 6": {
+        "Slow": [
+          5000,
+          0
+        ]
+      }
+    }
+  },
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "StepFor": 100
+          }
+        ]
+      },
+      "keeps_parked": true,
+      "tools_at_once": 3,
+      "replies": [
+        {
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Spawn": {
+                    "agent": 0,
+                    "lifetime": "agent"
+                  }
+                }
+              ]
+            },
+            {},
+            {
+              "acts": [
+                {
+                  "Park": {
+                    "acts": []
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "in_context": [
+        "Record",
+        {
+          "Together": {
+            "each": [
+              [
+                "Record"
+              ]
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Wait": 5000
+      },
+      "Shutdown"
+    ]
+  ]
+}
