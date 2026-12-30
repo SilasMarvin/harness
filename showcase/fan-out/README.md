@@ -26,6 +26,10 @@ change the code in its own git worktree, and the variant you pick of the lead's 
   `Middleware<ToolCall>` (`Confine`) refuses file paths outside the worktree, `BashTool` gets an
   environment without credentials, and a `Worktrees` guard removes every worktree and branch
   after each message, on errors and on Ctrl-C.
+- Those commits run none of the user's hooks and are not signed. Landing a variant commits it again
+  in its worktree with the user's hooks, signature and identity (the author stays `fan-out`), then
+  fast-forwards the target to that. If either step fails nothing lands, and the message names the
+  engineer's commit, to `git cherry-pick`.
 - The template gives each of the N its own provider and `Agent::params`, which spread them across
   models and, with `--temperatures`, temperatures; `TurnWarning` tells each engineer when the turns
   of its `TurnLimit` run out; a runtime `Middleware<ModelCall>` meters calls and tokens per

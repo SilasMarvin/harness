@@ -141,7 +141,8 @@ fn log(lines: &[String], color: bool) -> String {
 }
 
 fn paint(color: bool, sgr: &str, text: &str) -> String {
-    if color && !sgr.is_empty() { format!("\x1b[{sgr}m{text}\x1b[0m") } else { text.to_string() }
+    let text = term::visible(text);
+    if color && !sgr.is_empty() { format!("\x1b[{sgr}m{text}\x1b[0m") } else { text }
 }
 
 fn rules() -> anyhow::Result<Rules> {

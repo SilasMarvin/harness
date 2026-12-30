@@ -13,9 +13,10 @@ pub fn load(dir: &Path) -> RepoContext {
         return RepoContext { diff: String::new(), paths: Vec::new() };
     };
     let root = root.trim_end_matches('\n');
-    let diff = git(dir, &["diff", "--no-color"]).unwrap_or_default().trim().to_string();
+    let diff = git(dir, &["diff", "--no-color", "--no-ext-diff", "--no-relative"]);
+    let diff = diff.unwrap_or_default().trim().to_string();
     // Without `-z` git quotes and escapes a name that is not plain ASCII.
-    let names = git(dir, &["diff", "--name-only", "-z"]).unwrap_or_default();
+    let names = git(dir, &["diff", "--name-only", "--no-relative", "-z"]).unwrap_or_default();
     let paths = names.split_terminator('\0').map(|p| format!("{root}/{p}")).collect();
     RepoContext { diff, paths }
 }
@@ -84,5 +85,13 @@ mod tests {
         let context = load(&root);
         assert_eq!(context.paths, names.map(|name| format!("{}/{name}", root.display())));
         assert!(context.diff.contains("+two"));
+
+        let below = root.join("below");
+        std::fs::create_dir(&below).unwrap();
+        for args in [["config", "diff.external", "false"], ["config", "diff.relative", "true"]] {
+            assert!(git(&root, &args).is_some());
+        }
+        let configured = load(&below);
+        assert_eq!((configured.paths, configured.diff), (context.paths, context.diff));
     }
 }

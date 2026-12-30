@@ -313,6 +313,35 @@ async fn a_build_shows_the_diff_of_a_step_git_warns_about() {
     assert!(built.contains("+finished"), "{built}");
 }
 
+/// What the EM and its scouts read does not depend on how the user has git show things to them.
+#[tokio::test]
+async fn the_users_git_settings_change_nothing_an_agent_reads() {
+    let repo = tempfile::tempdir().unwrap();
+    let dir = repo.path().canonicalize().unwrap();
+    commit(&dir, "true");
+    let settings = [
+        ("color.ui", "always"),
+        ("core.hooksPath", "/nowhere"),
+        ("diff.external", "false"),
+        ("diff.noprefix", "true"),
+        ("grep.column", "true"),
+        ("status.showUntrackedFiles", "no"),
+        ("submodule.recurse", "true"),
+    ];
+    for (name, value) in settings {
+        let mut git = Command::new("git");
+        git.args(["config", name, value]).current_dir(&dir);
+        assert!(git.status().unwrap().success());
+    }
+    let built = built_in(dir.clone()).await;
+    assert!(built.contains("+++ b/done.txt\n@@ -0,0 +1 @@\n+finished\n"), "{built}");
+
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let hit = GrepTool(dir).invoke(json!({"pattern": "fin"}), Cx::for_test(&harness)).await;
+    assert_eq!(hit.unwrap().to_string(), "done.txt:1:finished\n");
+    harness.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_build_works_in_a_directory_below_the_top_of_its_repository() {
     let repo = tempfile::tempdir().unwrap();

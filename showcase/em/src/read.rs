@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 const OUTPUT_MAX: usize = 16_000;
 /// Keeps git from escaping the names of files that are not plain ASCII.
-const NAMES: &str = "core.quotePath=false";
+pub(crate) const NAMES: &str = "core.quotePath=false";
 const TIMEOUT: Duration = Duration::from_secs(600);
 
 /// What a process left behind.
@@ -81,8 +81,10 @@ impl Tool for GrepTool {
 
     async fn call(&self, input: GrepInput, cx: Cx) -> Result<String, ToolError> {
         let path = input.path.as_deref().unwrap_or(".");
-        let grep = ["-c", NAMES, "grep", "-n", "-I", "--untracked", "-E", "-e"];
-        let args = [&grep[..], &[&input.pattern, "--", path]].concat();
+        let grep = ["-c", NAMES, "grep", "-n", "-I", "--untracked"];
+        // Whatever the user's own configuration says.
+        let plain = ["--no-color", "--no-column", "--no-full-name", "--no-recurse-submodules"];
+        let args = [&grep[..], &plain, &["-E", "-e", &input.pattern, "--", path]].concat();
         let ran = run(&self.0, "git", &args, &cx).await?;
         match ran.code {
             0 => Ok(clip(&ran.stdout, OUTPUT_MAX)),

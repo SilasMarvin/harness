@@ -28,6 +28,10 @@ Every behaviour change comes with a test that fails without it. Tests run offlin
 exception: `harness-testing` is not published, so a doctest that needs a provider defines its own
 or takes one as a parameter.
 
+After a change to how a journal opens, writes or syncs its files, also run `mise run power-loss`. It
+works out what a power loss could leave of the files after each system call and opens that. It needs
+`strace`, so Linux, and is not part of `ci`.
+
 ## Where a change belongs
 
 [`docs/spec.md`](docs/spec.md) says what each layer holds, which guarantees core enforces, and how

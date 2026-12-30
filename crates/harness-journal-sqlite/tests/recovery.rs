@@ -155,6 +155,19 @@ async fn appends_fail_once_the_database_file_is_gone_or_another() {
     }
 }
 
+/// SQLite would go on, and the next open would find a new database there.
+#[tokio::test]
+async fn appends_fail_once_the_database_file_is_emptied() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let agent = AgentId::new();
+    let journal = open(&path).await;
+    journal.append(&[note(agent, json!(1))]).await.unwrap();
+    std::fs::File::create(&path).unwrap();
+    let error = journal.append(&[note(agent, json!(2))]).await.unwrap_err().to_string();
+    assert!(error.contains("emptied"), "got: {error}");
+}
+
 #[tokio::test]
 async fn an_append_past_the_last_sequence_number_keeps_nothing() {
     let dir = tempfile::tempdir().unwrap();
