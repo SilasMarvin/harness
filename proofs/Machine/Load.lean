@@ -426,7 +426,7 @@ theorem load_act (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (k : Sound s) (hn : s.hist
       · exact Nat.le_refl _
       · exact List.length_filter_le _ _
     simp [‹s.writing = _›, Op.load, Event.load] at this ⊢; omega
-  case done after op r _ _ _ _ | landed after op r _ _ _ _ _ =>
+  case done after op r _ _ _ _ _ | landed after op r _ _ _ _ _ =>
     have h1 := k4 after.opened
     simp only [‹s.writing = _›, Option.toList_some, List.length_cons, List.length_nil,
       Bool.false_eq_true, ite_false, show Op.none.load = 0 from rfl]
