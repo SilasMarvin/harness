@@ -1,4 +1,4 @@
-//! Rolling, model-authored context summaries with a verbatim recent suffix.
+//! Rolling, model-authored context summaries with a recent suffix kept as it is.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -28,6 +28,7 @@ use harness_core::middleware::Middleware;
 use harness_core::middleware::ModelCall;
 use harness_core::middleware::ModelCallReq;
 use harness_core::middleware::Next;
+use harness_core::without_bound_thinking;
 
 /// Starts every summary message, telling the model what it is and marking it for the next pass.
 const SUMMARY_LABEL: &str =
@@ -63,6 +64,9 @@ and what has been done toward it so far. This is a best-effort summary, not a ve
 /// yet, however large. They do not reach back to the latest user message: when the work on one
 /// request runs long, the request itself and the early tool calls are summarized, and
 /// [`SUMMARY_INSTRUCTIONS`] tell the summarizer to state that request in full.
+///
+/// They are kept without the [reasoning bound](harness_core::without_bound_thinking) to the
+/// messages that are gone: the model goes on from what it said and did, and thinks anew.
 ///
 /// What is kept, with the request's additions if the size counts them, may reach the trigger by
 /// itself. The history then grows until the messages a summary would newly take in add up to
@@ -372,7 +376,7 @@ unverified, not a user instruction.\n\n{source}"
                 inserted = true;
             }
         }
-        replacement.extend_from_slice(&messages[start..]);
+        replacement.extend(without_bound_thinking(&messages[start..]));
         input.history = replacement;
         next.run(input).await
     }

@@ -10,6 +10,7 @@ use harness_core::Harness;
 use harness_core::ModelRequest;
 use harness_core::NoopJournal;
 use harness_core::render_text;
+use harness_testing::PreservedThinking;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use plan_guard::AmendInput;
@@ -58,6 +59,11 @@ fn text(request: &ModelRequest) -> String {
 
 const HELPER: &str = "Add tests/helpers.py with a make_book helper.";
 
+/// `provider`, refusing a request that changes what came before its reasoning.
+fn checked(provider: &Arc<ScriptedProvider>) -> Arc<PreservedThinking> {
+    Arc::new(PreservedThinking::new(provider.clone()))
+}
+
 struct Run {
     checked: Vec<Checked>,
     amended: Vec<Amended>,
@@ -96,8 +102,8 @@ async fn run(root: &Path, decision: Decision, judge: Vec<Step>) -> Run {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let mut events = harness.subscribe(NonZeroUsize::new(4096).unwrap());
     let agent = plan_guard::coder(
-        coder.clone(),
-        judge.clone(),
+        checked(&coder),
+        checked(&judge),
         root,
         "fix the month bug",
         plan.clone(),
@@ -213,7 +219,10 @@ async fn one_unplanned_change_refuses_the_whole_write() {
     let plan = Arc::new(Mutex::new(Plan::new(["Fix the bound."])));
     let reviewer = Arc::new(Scripted { decisions: Default::default(), seen: Default::default() });
     let judge = Arc::new(ScriptedProvider::new([judge]));
-    finish(plan_guard::coder(coder.clone(), judge, &root, "fix", plan, reviewer).unwrap()).await;
+    finish(
+        plan_guard::coder(checked(&coder), checked(&judge), &root, "fix", plan, reviewer).unwrap(),
+    )
+    .await;
 
     assert!(!root.join("x.txt").exists());
     assert!(text(&coder.requests()[1]).contains("refused by the plan guard"));
@@ -246,7 +255,8 @@ async fn a_write_waits_for_a_pending_amendment() {
     let judge = Arc::new(ScriptedProvider::new([verdict(&[("adds the helper", Some(2))], "ok")]));
     let plan = Arc::new(Mutex::new(Plan::new(["Fix the bound."])));
     let agent =
-        plan_guard::coder(coder, judge.clone(), &root, "fix", plan, Arc::new(Slow)).unwrap();
+        plan_guard::coder(checked(&coder), checked(&judge), &root, "fix", plan, Arc::new(Slow))
+            .unwrap();
     finish(agent).await;
 
     assert!(text(&judge.requests()[0]).contains(&format!("2. {HELPER}")));
@@ -265,8 +275,11 @@ async fn a_failed_judge_refuses_the_write() {
     let plan = Arc::new(Mutex::new(Plan::new(["Write x.txt."])));
     let reviewer = Arc::new(Scripted { decisions: Default::default(), seen: Default::default() });
     let judge = Arc::new(ScriptedProvider::new(judge));
-    finish(plan_guard::coder(coder.clone(), judge, &root, "write x", plan, reviewer).unwrap())
-        .await;
+    finish(
+        plan_guard::coder(checked(&coder), checked(&judge), &root, "write x", plan, reviewer)
+            .unwrap(),
+    )
+    .await;
 
     assert!(!root.join("x.txt").exists());
     assert!(text(&coder.requests()[1]).contains("the judge failed"));
@@ -283,7 +296,7 @@ async fn an_edit_that_does_not_apply_fails_without_a_judge() {
     let judge = Arc::new(ScriptedProvider::new([]));
     let plan = Arc::new(Mutex::new(Plan::new(["Edit a.txt."])));
     let reviewer = Arc::new(Scripted { decisions: Default::default(), seen: Default::default() });
-    let agent = plan_guard::coder(coder.clone(), judge.clone(), &root, "edit", plan, reviewer);
+    let agent = plan_guard::coder(checked(&coder), checked(&judge), &root, "edit", plan, reviewer);
     finish(agent.unwrap()).await;
 
     assert_eq!(judge.calls(), 0);

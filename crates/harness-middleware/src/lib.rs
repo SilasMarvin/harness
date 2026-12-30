@@ -1,5 +1,5 @@
-//! Reference middleware for harness-core: Budget, TurnLimit, Retry, Summarize, LowerBlocks and
-//! SchemaValidation.
+//! Reference middleware for harness-core: Budget, TurnLimit, TurnWarning, Retry, Summarize,
+//! LowerBlocks and SchemaValidation.
 //!
 //! Nothing here is installed by default: layer what you want onto an agent or the runtime with
 //! `layer_spawn`, `layer_model`, `layer_tool`, or `layer_context`.
@@ -63,3 +63,4 @@ pub use summarize::Summarize;
 pub use summarize::SummarizeOptions;
 pub use summarize::estimate_tokens;
 pub use turn_limit::TurnLimit;
+pub use turn_limit::TurnWarning;

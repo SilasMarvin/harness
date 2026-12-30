@@ -10,6 +10,7 @@ use core_war::arena::Arena;
 use core_war::arena::Death;
 use core_war::arena::Node;
 use harness_core::Role;
+use harness_testing::PreservedThinking;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use serde_json::json;
@@ -17,8 +18,8 @@ use serde_json::json;
 const MINUTE: Duration = Duration::from_secs(60);
 
 /// One script per agent, keyed by the name its instructions open with ("You are red-1.").
-fn provider(scripts: Vec<(&str, Vec<Step>)>) -> Arc<ScriptedProvider> {
-    Arc::new(ScriptedProvider::keyed(
+fn provider(scripts: Vec<(&str, Vec<Step>)>) -> Arc<PreservedThinking> {
+    let scripted = ScriptedProvider::keyed(
         |request| {
             let system = request.messages.iter().find(|m| m.role == Role::System);
             let text = system.map(|m| m.text()).unwrap_or_default();
@@ -26,7 +27,8 @@ fn provider(scripts: Vec<(&str, Vec<Step>)>) -> Arc<ScriptedProvider> {
             name.unwrap_or_default().to_string()
         },
         scripts,
-    ))
+    );
+    Arc::new(PreservedThinking::new(Arc::new(scripted)))
 }
 
 fn call(name: &str, input: serde_json::Value) -> Step {

@@ -1,5 +1,6 @@
 //! What each layer documents holds whatever the order of the layers, and the history stays valid,
-//! while calls fail, the user interrupts, and the process stops and resumes the agent.
+//! while calls fail, the user interrupts, and the process stops and resumes the agent. No request
+//! changes what the model had read before its reasoning.
 
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
@@ -11,6 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use harness_core::middleware::ContextUpdate;
 use harness_core::middleware::Middleware;
 use harness_core::middleware::ModelCall;
 use harness_core::middleware::ModelCallReq;
@@ -23,6 +25,7 @@ use harness_middleware::SUMMARY_INSTRUCTIONS;
 use harness_middleware::Summarize;
 use harness_middleware::SummarizeOptions;
 use harness_middleware::TurnLimit;
+use harness_middleware::TurnWarning;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
 use harness_policies::ServeEnd;
@@ -31,6 +34,7 @@ use harness_policies::Service;
 use harness_policies::Turns;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
+use harness_testing::PreservedThinking;
 use harness_testing::check_tool_pairing;
 use hegel::TestCase;
 use hegel::generators as gs;
@@ -224,6 +228,8 @@ struct Limits {
     tokens: u64,
     turns: u32,
     warn_within: u32,
+    /// The warning is the outer context layer, and the summary the inner one.
+    warns_outside: bool,
     trigger: u64,
     keep: u64,
 }
@@ -242,6 +248,7 @@ fn draw_limits(tc: &TestCase) -> Limits {
         tokens: 10 * between(tc, 1, 40) as u64,
         turns: between(tc, 1, 12) as u32,
         warn_within: between(tc, 0, 3) as u32,
+        warns_outside: tc.draw(gs::booleans()),
         trigger,
         keep: between(tc, 1, trigger as usize / 2) as u64,
     }
@@ -295,12 +302,12 @@ fn check_call(limits: &Limits, layer: Layer, call: &Call, spent: &mut u64) {
                 return;
             }
             same_end();
-            passed_on(&|messages| {
-                let left = limits.turns - (turn - 1);
-                let warning = Arc::new(Message::system(format!("{WARNING}{left}")));
-                let warning = (left <= limits.warn_within).then_some(warning);
-                messages.iter().cloned().chain(warning).collect()
-            });
+            passed_on(&<[_]>::to_vec);
+            let left = limits.turns - (turn - 1);
+            let expected = (left <= limits.warn_within).then(|| format!("{WARNING}{left}"));
+            let since = call.messages.iter().rev().take_while(|m| m.role != Role::Assistant);
+            let warnings = since.map(|m| m.text()).filter(|text| text.starts_with(WARNING));
+            assert_eq!(warnings.collect::<Vec<_>>(), Vec::from_iter(expected), "{call:?}");
         }
         Layer::LowerBlocks => {
             same_end();
@@ -317,6 +324,9 @@ fn check_call(limits: &Limits, layer: Layer, call: &Call, spent: &mut u64) {
 
 /// Checks `call`, which passed the layers of `limits` from the one at `depth`.
 fn check_calls(limits: &Limits, depth: usize, call: &Call, spent: &mut u64) {
+    if let End::Failed(error) = &call.end {
+        assert!(!error.contains("messages."), "{error}: {:#?}", call.messages);
+    }
     let Some(layer) = limits.order.get(depth) else { return };
     // The budget's count when it decided on this call, which came before what the call spent.
     check_call(limits, *layer, call, spent);
@@ -336,8 +346,16 @@ fn check_history(limits: &Limits, records: &[Record], sent: &[Content]) {
     for (at, record) in records.iter().enumerate() {
         match &*record.event {
             Event::ContextCheckpoint(_) => {
-                let (before, after) = (history(at), history(at + 1));
+                let (before, mut after) = (history(at), history(at + 1));
                 check_tool_pairing(&after).unwrap();
+                if system(&before).len() < system(&after).len() {
+                    let warning = after.pop().unwrap();
+                    let left = limits.turns - turns;
+                    assert_eq!(*warning, Message::system(format!("{WARNING}{left}")));
+                    if before == after {
+                        continue;
+                    }
+                }
                 assert_eq!(system(&before), system(&after));
                 let read = before.iter().rposition(|m| m.role == Role::Assistant);
                 let unread = &before[read.map_or(0, |at| at + 1)..];
@@ -385,7 +403,7 @@ fn prompt(has_note: bool) -> Content {
     content
 }
 
-fn agent(limits: &Limits, provider: Arc<Drawn>) -> Agent {
+fn agent(limits: &Limits, provider: Arc<dyn Provider>) -> Agent {
     let turns = Turns {
         on_max_tokens: OnMaxTokens::Fail,
         max_turns: NonZeroU32::new(6),
@@ -401,10 +419,16 @@ fn agent(limits: &Limits, provider: Arc<Drawn>) -> Agent {
         timeout: Duration::from_secs(60),
         instructions: SUMMARY_INSTRUCTIONS.into(),
     });
-    Agent::new(provider, Arc::new(Service::new(Arc::new(Chat::new(turns)))))
+    let note = |left| format!("{WARNING}{left}");
+    let mut layers: [Arc<dyn Middleware<ContextUpdate>>; 2] =
+        [Arc::new(TurnWarning::new(limits.turns, limits.warn_within, note)), Arc::new(summarize)];
+    if !limits.warns_outside {
+        layers.reverse();
+    }
+    let agent = Agent::new(provider, Arc::new(Service::new(Arc::new(Chat::new(turns)))))
         .instructions(INSTRUCTIONS)
-        .tool(Arc::new(EchoTool))
-        .layer_context(Arc::new(summarize))
+        .tool(Arc::new(EchoTool));
+    layers.into_iter().fold(agent, Agent::layer_context)
 }
 
 /// The layers in their order, with a [`Between`] outside each and inside the last.
@@ -423,10 +447,7 @@ fn chain(
                 Arc::new(Retry::new(NonZeroU32::new(attempts).unwrap(), wait, wait))
             }
             Layer::Budget => budget.clone(),
-            Layer::TurnLimit => {
-                let note = |left| format!("{WARNING}{left}");
-                Arc::new(TurnLimit::new(limits.turns).warn_within(limits.warn_within, note))
-            }
+            Layer::TurnLimit => Arc::new(TurnLimit::new(limits.turns)),
             Layer::LowerBlocks => Arc::new(LowerBlocks::new(lowered)),
         });
     }
@@ -461,7 +482,8 @@ async fn carry_out(
         stalled: stalled.clone(),
     });
     let (budget, chain) = chain(limits, spent, &seen);
-    let mut agent = agent(limits, provider.clone());
+    // It refuses a request in which anything that came before its reasoning has changed.
+    let mut agent = agent(limits, Arc::new(PreservedThinking::new(provider.clone())));
     let mut harness = Harness::builder(journal.clone());
     for layer in chain {
         match limits.of_runtime {

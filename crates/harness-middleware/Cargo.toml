@@ -24,6 +24,4 @@ futures       = { workspace = true }
 hegel         = { workspace = true }
 harness-testing = { workspace = true }
 harness-policies = { workspace = true }
-harness-anthropic = { workspace = true }
-harness-openai = { workspace = true }
-tokio         = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "test-util"] }
+tokio         = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util"] }

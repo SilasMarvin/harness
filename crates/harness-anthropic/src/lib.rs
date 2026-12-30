@@ -260,9 +260,10 @@ fn turn_in_progress_begins_with_thinking(messages: &[wire::Message]) -> bool {
         }
         i += run;
     }
-    messages[turn_start..].iter().find(|m| m.role == wire::Role::Assistant).is_none_or(|m| {
-        m.content.first().is_some_and(is_thinking)
-    })
+    messages[turn_start..]
+        .iter()
+        .find(|m| m.role == wire::Role::Assistant)
+        .is_none_or(|m| m.content.first().is_some_and(is_thinking))
 }
 
 /// Why an [`AnthropicBuilder`] could not build a provider.
@@ -490,10 +491,12 @@ fn split_messages(
             wire::Role::System if system_in_place && !wire_messages.is_empty() => {
                 held.push(wire::Message { role, content });
             }
-            wire::Role::System => system_chunks.extend(content.into_iter().filter_map(|b| match b {
-                ContentBlock::Text { text } => Some(text),
-                _ => None,
-            })),
+            wire::Role::System => {
+                system_chunks.extend(content.into_iter().filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text),
+                    _ => None,
+                }))
+            }
             wire::Role::User | wire::Role::Assistant => {
                 if role == wire::Role::Assistant {
                     place_system_messages(&mut wire_messages, &mut held);

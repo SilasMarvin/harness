@@ -191,6 +191,7 @@ mod tests {
     use harness_core::NoopJournal;
     use harness_core::Role;
     use harness_core::ToolUse;
+    use harness_testing::PreservedThinking;
     use harness_testing::ScriptedProvider;
     use harness_testing::Step;
     use serde_json::json;
@@ -256,6 +257,7 @@ mod tests {
             Step::tool_use("t", "finish_review", json!({ "summary": "summary 2" }))
                 .text_before("summary 2"),
         ]));
+        let combined = Arc::new(PreservedThinking::new(combined));
         let tool = ReviewTool::new(combined, DEFAULT_REVIEW_SYSTEM_PROMPT);
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let cx = Cx::for_test(&harness);

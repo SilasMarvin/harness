@@ -27,8 +27,8 @@ change the code in its own git worktree, and the variant you pick of the lead's 
   environment without credentials, and a `Worktrees` guard removes every worktree and branch
   after each message, on errors and on Ctrl-C.
 - `Agent::params` spreads the N across models and temperatures, with
-  `ModelParams::disable_thinking` so the temperature applies; `TurnLimit` warns each engineer
-  before its turns run out; a runtime `Middleware<ModelCall>` meters calls and tokens per
+  `ModelParams::disable_thinking` so the temperature applies; `TurnWarning` tells each engineer
+  when the turns of its `TurnLimit` run out; a runtime `Middleware<ModelCall>` meters calls and tokens per
   `Provider::model`; `Retry` rides out rate limits.
 
 ## Run

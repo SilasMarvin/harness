@@ -13,6 +13,7 @@ use harness_core::Result;
 use harness_core::Tool;
 use harness_core::ToolError;
 use harness_middleware::TurnLimit;
+use harness_middleware::TurnWarning;
 use harness_policies::Chat;
 use harness_tools::ReadFileOptions;
 use harness_tools::ReadFileTool;
@@ -55,10 +56,10 @@ pub fn subagent(
             .params(seat.params.clone())
             .tool(Arc::new(read))
             .tool(Arc::new(Search(root.clone())))
-            .layer_model(Arc::new(
-                TurnLimit::new(MAX_TURNS)
-                    .warn_within(3, |left| format!("{left} turns left: stop reading and answer.")),
-            )))
+            .layer_model(Arc::new(TurnLimit::new(MAX_TURNS)))
+            .layer_context(Arc::new(TurnWarning::new(MAX_TURNS, 3, |left| {
+                format!("{left} turns left: stop reading and answer.")
+            }))))
     }
 }
 

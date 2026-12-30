@@ -21,6 +21,7 @@ use harness_core::Role;
 use harness_core::input_schema_for;
 use harness_core::render_text;
 use harness_core::text_content;
+use harness_testing::PreservedThinking;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use serde_json::json;
@@ -100,8 +101,8 @@ async fn the_em_scouts_plans_waits_for_approval_then_builds_and_sends_gold_plati
     let team = Arc::new(Team {
         dir: dir.clone(),
         test: "test -f done.txt".into(),
-        em: em_model.clone(),
-        engineers: workers.clone(),
+        em: Arc::new(PreservedThinking::new(em_model.clone())),
+        engineers: Arc::new(PreservedThinking::new(workers.clone())),
         board: board.clone(),
     });
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -181,8 +182,8 @@ async fn proposing_a_new_plan_withdraws_the_approval() {
     let team = Arc::new(Team {
         dir: std::env::temp_dir().canonicalize().unwrap(),
         test: "true".into(),
-        em: em_model.clone(),
-        engineers: workers.clone(),
+        em: Arc::new(PreservedThinking::new(em_model.clone())),
+        engineers: Arc::new(PreservedThinking::new(workers.clone())),
         board: board.clone(),
     });
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
