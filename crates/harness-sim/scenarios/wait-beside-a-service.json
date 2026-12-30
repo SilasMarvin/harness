@@ -1,0 +1,71 @@
+{
+  "faults": {
+    "Listed": {
+      "append a0 8": {
+        "Slow": [
+          0,
+          20
+        ]
+      }
+    }
+  },
+  "agents": [
+    {
+      "policy": {
+        "Service": {
+          "batch": false
+        }
+      },
+      "replies": [
+        {
+          "calls": [
+            {},
+            {},
+            {
+              "acts": [
+                {
+                  "CloseInbox": {
+                    "Agent": 0
+                  }
+                },
+                {
+                  "Background": [
+                    {
+                      "Wait": 10
+                    },
+                    {
+                      "Together": {
+                        "each": [
+                          [
+                            {
+                              "AwaitDelivery": 0
+                            }
+                          ]
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Send": {
+          "Agent": 0
+        }
+      }
+    ]
+  ]
+}

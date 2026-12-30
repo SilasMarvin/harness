@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -10,6 +11,7 @@ use harness_core::DeliveryId;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Lifetime;
+use harness_policies::Serving;
 
 use super::Append;
 use super::Checker;
@@ -35,7 +37,10 @@ struct Message<'a> {
     /// Whether the recipient's inbox took it, if the sender could tell.
     queued: Option<bool>,
     request: Option<Request<'a>>,
+    /// Where it was known to be taken: a service journals that before it appends the message.
     taken: Option<usize>,
+    /// Where whoever took it was seen to have it.
+    appended: Option<usize>,
     /// What the send returned.
     id: Option<DeliveryId>,
 }
@@ -93,8 +98,24 @@ impl Checker<'_> {
         }
     }
 
+    /// Where the services of the run journaled first that they serve each delivery.
+    fn served(&self) -> HashMap<DeliveryId, usize> {
+        let mut served = HashMap::new();
+        for (at, append) in &self.appends {
+            for event in &append.events {
+                let Event::Custom(custom) = &**event else { continue };
+                let Some(Ok(serving)) = custom.parse::<Serving>() else { continue };
+                for id in serving.deliveries {
+                    served.entry(id).or_insert(*at);
+                }
+            }
+        }
+        served
+    }
+
     fn sent(&self) -> Messages<'_> {
         let mut messages = Messages::new();
+        let served = self.served();
         for (i, seen) in self.w.seen.iter().enumerate() {
             let phase = seen.phase;
             match &seen.what {
@@ -120,6 +141,7 @@ impl Checker<'_> {
                         queued: None,
                         request,
                         taken: None,
+                        appended: None,
                         id: None,
                     };
                     messages.insert(token, message);
@@ -144,9 +166,10 @@ impl Checker<'_> {
                         request.result = Some(result);
                     }
                 }
-                What::Took { token, .. } => {
+                What::Took { token, id, .. } => {
                     if let Some(message) = messages.get_mut(token.as_str()) {
-                        message.taken.get_or_insert(i);
+                        message.taken.get_or_insert(served.get(id).map_or(i, |at| i.min(*at)));
+                        message.appended.get_or_insert(i);
                     }
                 }
                 _ => {}
@@ -201,7 +224,7 @@ impl Checker<'_> {
     /// What one sender sends one recipient is received in the order it was sent.
     fn order(&self, messages: &Messages<'_>, found: &mut Vec<(String, String)>) {
         let mut taken: Vec<_> = messages.iter().filter(|(_, m)| m.taken.is_some()).collect();
-        taken.sort_by_key(|(_, message)| message.taken);
+        taken.sort_by_key(|(_, message)| message.appended);
         for (n, (first, a)) in taken.iter().enumerate() {
             let before = |b: &Message<'_>| {
                 (b.from, b.to, b.runtime) == (a.from, a.to, a.runtime)
@@ -420,6 +443,9 @@ impl Checker<'_> {
                     // What a `recv` took is seen to be taken a little later.
                     let taking = |message: &Message<'_>| {
                         message.taken.is_some_and(|taken| {
+                            if !self.is_moves(*agent) {
+                                return self.at(taken) == self.at(i);
+                            }
                             let ends = |what: &What| {
                                 matches!(what, What::SessionEnded { agent: a, call: "recv", .. }
                                     if a == agent)
