@@ -37,11 +37,13 @@ use harness_core::Events;
 use harness_core::Executor;
 use harness_core::Harness;
 use harness_core::Journal;
+use harness_core::Lifetime;
 use harness_core::Message;
 use harness_core::Policy;
 use harness_core::Record;
 use harness_core::TokioExecutor;
 use harness_core::ToolError;
+use harness_core::ToolSet;
 use harness_core::ToolValue;
 use harness_core::event::CustomEvent;
 use harness_core::middleware::Middleware;
@@ -291,6 +293,47 @@ async fn an_agent_that_has_finished_emits_nothing() {
     }
 }
 
+/// `Error::Closed` names what returns it once an agent has finished, and what else its `Cx` does.
+#[tokio::test]
+async fn what_the_cx_of_a_finished_agent_still_does() {
+    let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
+    let kept = Arc::new(Mutex::new(None::<Cx>));
+    let keep = kept.clone();
+    let keeps = policy(move |session| {
+        *keep.lock().unwrap() = Some(session.cx().clone());
+        async { done() }.boxed()
+    });
+    let handle = harness.spawn(Agent::new(provider([]), keeps)).execute().await.unwrap();
+    handle.join().await.unwrap();
+    let cx = kept.lock().unwrap().take().unwrap();
+    let endpoint = harness.endpoint();
+
+    assert!(matches!(cx.record(&Mark).await, Err(Error::Closed)));
+    assert!(matches!(cx.emit(&Mark), Err(Error::Closed)));
+    let asked = cx.request(endpoint.id(), text_content("late"), Duration::MAX).await;
+    assert!(matches!(asked, Err(Error::Closed)), "{asked:?}");
+    assert!(matches!(cx.wait_for_delivery().await, Err(Error::Closed)));
+    assert!(endpoint.try_recv().unwrap().is_none(), "the request was not sent");
+
+    cx.send(endpoint.id(), text_content("late")).unwrap();
+    assert_eq!(endpoint.recv().await.unwrap().text(), "late");
+    cx.reserve_inbox_at(AgentId::new()).unwrap();
+    let detached = cx.spawn(looping([Step::text("on its own")]), Lifetime::Detached).prompt("go");
+    let detached = detached.execute().await.unwrap();
+    assert_eq!(detached.join().await.unwrap().text(), "on its own");
+
+    let spawned = cx.spawn(looping([]), Lifetime::Agent).execute().await;
+    assert!(matches!(spawned, Err(Error::Cancelled)), "{:?}", spawned.err());
+    let tools = Arc::new(ToolSet::new(vec![common::ok_tool()]).unwrap());
+    let invoked = cx.invoke_tool(tools, "ok", serde_json::json!({})).await;
+    assert!(matches!(invoked, Err(ToolError::Cancelled(_))), "{invoked:?}");
+    let me = cx.agent_id();
+    for own in [cx.close_inbox(me), cx.cancel(me), cx.interrupt(me, None)] {
+        assert!(matches!(own, Err(Error::Unreachable(id)) if id == me), "{own:?}");
+    }
+    harness.shutdown().await;
+}
+
 /// Emits a [`Mark`] each time it is woken.
 struct Emits(Mutex<Option<Cx>>, Mutex<Vec<bool>>);
 
@@ -434,5 +477,56 @@ async fn a_spawn_that_has_ended_starts_no_agent() {
         let late: harness_core::Result<AgentHandle> = next.run(late).await;
         assert!(matches!(late, Err(Error::Cancelled)));
         assert!(journal.records().is_empty());
+    }
+}
+
+/// The write of any of an agent's events fails, having kept them or not.
+#[tokio::test]
+async fn a_model_call_ends_with_one_event_and_counts_if_it_completed_whichever_write_fails() {
+    let used = |input_tokens| harness_core::Usage { input_tokens, ..Default::default() };
+    for (failing, kept) in (2..=9).flat_map(|append| [(append, true), (append, false)]) {
+        let journal = FaultyJournal::new(&Arc::new(MemoryJournal::new()), move |append, _| {
+            let fault = if kept { Fault::FailOnceStored } else { Fault::Fail };
+            (append == failing).then_some(fault)
+        });
+        let harness = Harness::builder(journal.clone()).build();
+        let mut events = harness.subscribe(common::cap(100));
+        let samples_first = policy(|session| {
+            async move {
+                let request = session.build_request().await?;
+                let sampled = session.sample(request).await?;
+                session.append_reply(sampled).await?;
+                session.push(Message::user("next")).await?;
+                let request = session.build_request().await?;
+                session.step(request, ONE).await?;
+                let request = session.build_request().await?;
+                Ok(session.call(request).await?.message)
+            }
+            .boxed()
+        });
+        let steps = [
+            Step::text("sampled").usage(used(1)),
+            calls("ok", &["a", "b"]).usage(used(2)),
+            Step::text("done").usage(used(4)),
+        ];
+        let agent = Agent::new(provider(steps), samples_first).tool(common::ok_tool());
+        let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        let failed = matches!(handle.join().await, Err(Error::Journal(_)));
+        assert!(failed, "append {failing} of {}", journal.appends());
+        harness.shutdown().await;
+        let (mut running, mut completed) = (Vec::new(), 0);
+        while let Ok(event) = events.recv().await {
+            match &*event {
+                Event::ModelCallStarted(started) => running.push(started.call),
+                Event::ModelCallCompleted(ended) => {
+                    assert_eq!(running.pop(), Some(ended.call));
+                    completed += ended.usage.input_tokens;
+                }
+                Event::ModelCallFailed(ended) => assert_eq!(running.pop(), Some(ended.call)),
+                _ => {}
+            }
+        }
+        assert!(running.is_empty(), "append {failing}: {running:?} did not end");
+        assert_eq!(handle.usage().tokens, used(completed), "append {failing}");
     }
 }

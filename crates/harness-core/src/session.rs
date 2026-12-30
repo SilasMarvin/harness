@@ -136,8 +136,8 @@ impl Session {
     /// value or an error. One that was dropped may still append to the agent's history, which shows
     /// here once the next has returned, as does the note of an interrupt that a wait through
     /// [`cx`](Self::cx) reported. Two things do not wait for that append, which then may show only
-    /// later: a [`recv`](Self::recv) that a cancel or shutdown ends, and an operation refused
-    /// because what it was given nests too deep.
+    /// later: a [`recv`](Self::recv) that takes a delivery or fails with anything but
+    /// [`Error::Interrupted`], and an operation refused because what it was given nests too deep.
     /// [`AgentHandle::snapshot`](crate::AgentHandle::snapshot) and [`Cx::turn`] are of the
     /// moment.
     pub fn history(&self) -> &[Arc<Message>] {
@@ -206,7 +206,8 @@ impl Session {
     /// model reply must still end in an assistant message, and `replacement` cannot hold more
     /// assistant messages than the agent has had turns. Which messages to keep is up to the caller.
     /// Fails with [`Error::UnansweredToolUses`] while the current history has unanswered tool uses,
-    /// or if `replacement` has; a rejected replacement leaves the session unchanged.
+    /// or if `replacement` has, and with [`Error::Failed`] if it breaks another of these rules or
+    /// nests more than 127 levels deep; a rejected replacement leaves the session unchanged.
     ///
     /// The checkpoint is journaled before the history changes. Dropping the future leaves it in
     /// place if its write had been asked for, as for [`push`](Self::push).
@@ -574,8 +575,8 @@ impl Session {
     }
 
     /// The next delivery to this agent's inbox, waiting for one. Fails with [`Error::Closed`]
-    /// once the inbox is closed and drained, and with [`Error::Cancelled`] if the agent is
-    /// cancelled first.
+    /// once the inbox is closed and drained, with [`Error::Cancelled`] if the agent is
+    /// cancelled first, and with [`Error::Journal`] once a write of the agent has failed.
     ///
     /// It is a wait for input, which ends the agent's current work: while the inbox is open, an
     /// [`interrupt`](crate::AgentHandle::interrupt) during it does nothing, and an interrupt
@@ -583,6 +584,11 @@ impl Session {
     /// While the inbox is closed, an interrupt before it fails this with [`Error::Interrupted`],
     /// once the interrupt is journaled, without taking a delivery. Cancel-safe: dropping the
     /// future leaves every delivery queued.
+    ///
+    /// A delivery does not wait for what an operation dropped before may still append, so
+    /// [`history`](Self::history) may lack that until another of the session's operations returns.
+    /// A [`checkpoint_context`](Self::checkpoint_context) made without it fails with
+    /// [`Error::StaleCheckpoint`].
     pub async fn recv(&mut self) -> Result<Delivery> {
         let received = self.receive().await;
         self.returns(received)
@@ -724,6 +730,9 @@ pub struct LastReply {
     /// as an injected system prompt, retrieved context, or tool schemas. Output tokens can also
     /// count reasoning the provider does not return in the message, so the count can overstate
     /// the history.
+    ///
+    /// Never true for a reply that [`Session::append_reply`] appended, even a sample whose request
+    /// held every message: other messages may have been appended since it was drawn.
     pub measures_context: bool,
 }
 

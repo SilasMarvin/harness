@@ -696,6 +696,71 @@ async fn a_reply_a_session_returned_is_counted_once_however_often_it_is_appended
     assert_eq!(used(&journal, &handle).await, [(2, tokens(20)); 2]);
 }
 
+/// `Session::append_reply`: "So does appending a clone, or that of a `last_reply`", also when the
+/// reply appended was made with `Outcome::new`.
+#[tokio::test]
+async fn an_outcome_from_outside_is_counted_once_when_it_is_appended_again_as_the_last_reply() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let appends = policy(|session| {
+        async move {
+            let made =
+                Outcome::new(Arc::new(Message::assistant("made")), StopReason::EndTurn, tokens(10));
+            session.append_reply(made).await?;
+            let last = session.last_reply().unwrap().outcome.clone();
+            session.append_reply(last).await?;
+            Ok(Arc::new(Message::assistant("done")))
+        }
+        .boxed()
+    });
+    let handle = harness.spawn(Agent::new(provider([]), appends)).prompt("go");
+    let handle = handle.execute().await.unwrap();
+    handle.join().await.unwrap();
+    assert_eq!(used(&journal, &handle).await, [(1, tokens(10)); 2]);
+}
+
+/// Answers its first call through the rest of the chain, and each later one with the outcome that
+/// the session returned for the first.
+struct Cached(Arc<Mutex<Option<Outcome>>>);
+
+#[async_trait]
+impl Middleware<ModelCall> for Cached {
+    async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
+        let kept = self.0.lock().unwrap().clone();
+        match kept {
+            Some(outcome) => Ok(outcome),
+            None => next.run(req).await,
+        }
+    }
+}
+
+/// A call or sample completed with the outcome's usage, wherever its middleware had it from.
+#[tokio::test]
+async fn a_model_call_a_middleware_answers_with_an_outcome_counted_before_is_counted() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let kept: Arc<Mutex<Option<Outcome>>> = Arc::default();
+    let keeps = kept.clone();
+    let calls = policy(move |session| {
+        let keeps = keeps.clone();
+        async move {
+            let request = session.build_request().await?;
+            let called = session.call(request).await?;
+            *keeps.lock().unwrap() = Some(called);
+            let request = session.build_request().await?;
+            session.sample(request.clone()).await?;
+            session.call(request).await?;
+            Ok(Arc::new(Message::assistant("done")))
+        }
+        .boxed()
+    });
+    let agent = Agent::new(provider([Step::text("first").usage(tokens(10))]), calls)
+        .layer_model(Arc::new(Cached(kept)));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+    assert_eq!(used(&journal, &handle).await, [(3, tokens(30)); 2]);
+}
+
 /// The reply is the last one of both, and appending it again counts nothing in either.
 #[tokio::test]
 async fn a_resumed_agent_has_the_last_reply_of_the_live_one_with_its_usage() {

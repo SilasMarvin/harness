@@ -459,3 +459,16 @@ async fn an_event_that_wraps_another_type_parses_back() {
     let read = journal.records()[0].custom::<Wrapped>().unwrap().unwrap();
     assert_eq!(read, Wrapped(checkpoint("inner")));
 }
+
+#[tokio::test]
+async fn a_record_holds_when_it_was_appended() {
+    let since_epoch = || std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let before = since_epoch();
+    let agent = common::looping([Step::text("done")]);
+    harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
+    let after = since_epoch();
+    let records = journal.records();
+    assert!(records.iter().all(|record| (before..=after).contains(&record.ts_millis)));
+}

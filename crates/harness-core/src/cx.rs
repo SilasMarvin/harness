@@ -429,7 +429,8 @@ impl Cx {
 
     /// Wait until this agent's inbox holds a delivery, consuming nothing. Fails with
     /// [`Error::Closed`] once the inbox is closed and drained or the agent's policy has returned,
-    /// and with [`Error::Cancelled`] if this agent is cancelled first. Through the agent's own
+    /// with [`Error::Cancelled`] if this agent is cancelled first, and with [`Error::Journal`] once
+    /// a write of the agent has failed. Through the agent's own
     /// `Cx`, as its policy holds, it is a wait for input and fails with [`Error::Interrupted`]
     /// as [`Session::recv`](crate::Session::recv) does. The session's history shows the note of
     /// that interrupt once an async method of the session returns, so the first
@@ -576,7 +577,7 @@ impl Cx {
             answers: None,
             scope: scope.id(),
             stop: stop.clone(),
-            tool_depth: if self.tool_use.is_some() { self.tool_depth + 1 } else { 0 },
+            tool_depth: if self.call_id.is_some() { self.tool_depth + 1 } else { 0 },
             ..self.clone()
         };
         let origin =

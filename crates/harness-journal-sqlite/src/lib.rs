@@ -84,14 +84,15 @@
 //! # Removing records
 //!
 //! Records are removed only on request. [`SqliteJournal::remove_superseded`] removes the messages,
-//! interrupts and checkpoints an agent's newest context checkpoint supersedes, and may run at any
-//! time, while the agent runs included. [`SqliteJournal::remove_agent`] removes a finished agent
-//! that nothing will resume; abandon an orphan with `Harness::abandon` first. A resume that read
-//! an agent before `remove_agent` removed it fails; `remove_superseded` keeps an agent's newest
-//! record, so it fails none. Sequences are never reused and `head` never
-//! regresses. A consumer following the journal misses records removed before it reads them, so to
-//! keep one complete, remove an agent's records only once that consumer's cursor is past them.
-//! Removed records' pages are reused by later appends; the file does not shrink.
+//! interrupts and checkpoints an agent's newest context checkpoint supersedes, but for a reply that
+//! alone holds its usage, and may run at any time, while the agent runs included.
+//! [`SqliteJournal::remove_agent`] removes a finished agent that nothing will resume; abandon an
+//! orphan with `Harness::abandon` first. A resume that read an agent before `remove_agent` removed
+//! it fails; `remove_superseded` keeps an agent's newest record, so it fails none. Sequences are
+//! never reused and `head` never regresses. A consumer following the journal misses records removed
+//! before it reads them, so to keep one complete, remove an agent's records only once that
+//! consumer's cursor is past them. Removed records' pages are reused by later appends; the file
+//! does not shrink.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -673,24 +674,43 @@ impl SqliteJournal {
     /// runs.
     ///
     /// Every other record is kept, its `AgentSpawned`, `AgentFinished`, `ModelCallCompleted` and
-    /// custom events included, so [`history`](harness_core::history),
-    /// [`is_open`](harness_core::is_open) and `load_resume` return the same for the agent before
-    /// and after, and a policy still reads back what it recorded.
-    ///
-    /// A reply journaled before model calls were journaled has no `ModelCallCompleted`: its usage
-    /// is only on its `MessageAppended`. Removing such replies lowers what
-    /// [`usage`](harness_core::usage) reads for the agent.
+    /// custom events included. A reply that [`usage`](harness_core::usage) counts from its
+    /// `MessageAppended`, having no `ModelCallCompleted`, is kept too, with the record after it,
+    /// which shows that it has none: one made elsewhere that
+    /// [`append_reply`](harness_core::Session::append_reply) appended, or one journaled before
+    /// model calls were. So [`history`](harness_core::history),
+    /// [`is_open`](harness_core::is_open), `usage` and `load_resume` return the same for the agent
+    /// before and after, and a policy still reads back what it recorded.
     pub async fn remove_superseded(&self, agent: AgentId) -> Result<u64, Error> {
         let owners = self.owners.clone();
         run(self.inner.clone(), move |_, db| {
             let tx = owners.begin(db)?;
+            // `uncompleted`: a reply whose usage is on no `ModelCallCompleted`. A call's is the
+            // next record of the agent and has a turn; a sample's has none.
             let removed = tx
                 .execute(
-                    "DELETE FROM harness_records WHERE agent = ?1
-                    AND json_extract(event, '$.event')
-                        IN ('message_appended', 'interrupted', 'context_checkpoint')
-                    AND seq < (SELECT MAX(seq) FROM harness_records WHERE agent = ?1
-                        AND json_extract(event, '$.event') = 'context_checkpoint')",
+                    "WITH records AS (
+                        SELECT seq, json_extract(event, '$.event') AS tag,
+                            json_extract(event, '$.usage') AS usage,
+                            json_extract(event, '$.counted') AS counted,
+                            json_extract(event, '$.turn') AS turn
+                        FROM harness_records WHERE agent = ?1
+                    ), replies AS (
+                        SELECT seq, tag, tag = 'message_appended' AND usage IS NOT NULL
+                            AND counted IS NOT 1
+                            AND NOT (LEAD(tag) OVER by_seq IS 'model_call_completed'
+                                AND LEAD(turn) OVER by_seq IS NOT NULL) AS uncompleted
+                        FROM records WINDOW by_seq AS (ORDER BY seq)
+                    ), superseded AS (
+                        SELECT seq, tag, uncompleted
+                            OR LAG(uncompleted, 1, 0) OVER (ORDER BY seq) AS counts
+                        FROM replies
+                    )
+                    DELETE FROM harness_records WHERE seq IN (
+                        SELECT seq FROM superseded WHERE NOT counts
+                        AND tag IN ('message_appended', 'interrupted', 'context_checkpoint')
+                        AND seq < (SELECT MAX(seq) FROM harness_records WHERE agent = ?1
+                            AND json_extract(event, '$.event') = 'context_checkpoint'))",
                     [agent.to_string()],
                 )
                 .map_err(error)?;

@@ -94,8 +94,18 @@ pub enum Error {
     AgentTaskFailed(String),
 
     /// This agent's or endpoint's own inbox is closed: it accepts no more deliveries, or it is
-    /// closed and drained. Also returned for anything this agent tries after it has finished,
-    /// and by an [`Events`](crate::Events) subscription that has ended and is drained.
+    /// closed and drained. Also returned by an [`Events`](crate::Events) subscription that has
+    /// ended and is drained.
+    ///
+    /// Once this agent has finished, its [`Cx`](crate::Cx) also returns it from
+    /// [`record`](crate::Cx::record), [`emit`](crate::Cx::emit),
+    /// [`request`](crate::Cx::request) and
+    /// [`wait_for_delivery`](crate::Cx::wait_for_delivery). The `Cx` still
+    /// [sends](crate::Cx::send), reserves inboxes and spawns
+    /// [`Detached`](crate::Lifetime::Detached) agents. An
+    /// [`invoke_tool`](crate::Cx::invoke_tool) and a spawn under the agent fail as after a cancel,
+    /// and closing the inbox of this agent, cancelling or interrupting it fails with
+    /// [`Unreachable`](Self::Unreachable), as for anyone.
     #[error("closed")]
     Closed,
 

@@ -26,6 +26,7 @@ use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Session;
 use harness_core::ToolError;
+use harness_core::ToolSet;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::event::ToolCallOrigin;
@@ -464,6 +465,45 @@ async fn a_code_tool_runs_only_when_the_model_calls_it() -> Result<()> {
         actual[0].2.as_str().is_some_and(|text| text
             .contains("`inner_code` is a code tool, which runs only when the model calls it")),
         "a code tool ran inside another's program: {actual:?}"
+    );
+    ensure!(trace.hits.lock().unwrap().is_empty(), "the inner program ran");
+    Ok(())
+}
+
+/// Runs a program of the code tool it holds, without a model.
+struct RunsProgram(Arc<ToolSet>, &'static str);
+#[async_trait]
+impl Policy for RunsProgram {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "RunsProgram".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
+        let input = json!({ "source": self.1 });
+        let ran = session.cx().invoke_tool(self.0.clone(), "outer_code", input).await;
+        let content = ran.map_err(|e| Error::Failed(e.to_string()))?.into_content();
+        Ok(Arc::new(Message::new(harness_core::Role::Assistant, content)))
+    }
+}
+
+#[tokio::test]
+async fn a_code_tool_never_runs_from_a_program_a_policy_started() -> Result<()> {
+    let vm = vm()?;
+    let trace = Arc::new(Trace::default());
+    let inner = wrapper(&vm, "inner_code", &[native("lookup", "inner", true, &trace, None)])?;
+    let outer = Arc::new(ToolSet::new(vec![wrapper(&vm, "outer_code", &[inner])?])?);
+    let program = "try { return await tools.inner_code({source:'await tools.lookup({value:1}); \
+                   return 1;'}); } catch (e) { return e.message; }";
+    let runs = Arc::new(RunsProgram(outer, program));
+    let harness = harness(&trace, &Arc::new(MemoryJournal::new()), false);
+    let handle = harness.spawn(Agent::new(Arc::new(ScriptedProvider::new([])), runs));
+    let message = handle.execute().await?.join().await?;
+    harness.shutdown().await;
+    ensure!(
+        common::body(&message.content)
+            .contains("`inner_code` is a code tool, which runs only when the model calls it"),
+        "a code tool ran inside another's program: {:?}",
+        message.content
     );
     ensure!(trace.hits.lock().unwrap().is_empty(), "the inner program ran");
     Ok(())

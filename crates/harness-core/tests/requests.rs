@@ -289,3 +289,73 @@ async fn a_request_an_agent_never_took_fails_once_the_agent_is_over() {
     let resumed = harness.resume(handle.id(), common::looping([Step::text("again")])).prompt("go");
     assert_eq!(resumed.execute().await.unwrap().join().await.unwrap().text(), "again");
 }
+
+/// The agent it had asked sees that nobody waits any more, and answers what is asked next.
+#[tokio::test]
+async fn an_interrupt_withdraws_the_request_of_the_tool_it_stops() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let gate = Gate::new();
+    let holds = gate.clone();
+    let answers = policy(move |session| {
+        let gate = holds.clone();
+        async move {
+            let first = session.recv().await?;
+            gate.hold().await;
+            assert!(first.is_withdrawn());
+            let late = session.cx().reply(&first, text_content("late"));
+            assert!(matches!(late, Err(Error::RequestWithdrawn)), "{late:?}");
+            let second = session.recv().await?;
+            session.cx().reply(&second, text_content("in time"))?;
+            Ok(Arc::new(Message::assistant("answered")))
+        }
+        .boxed()
+    });
+    let answers = harness.spawn(Agent::new(provider([]), answers)).execute().await.unwrap();
+    let to = answers.id();
+    let ask = common::tool("ask", move |_, cx| {
+        async move {
+            let reply = cx.request(to, text_content("q"), Duration::MAX).await?;
+            Ok(harness_core::ToolValue::text(reply.text()))
+        }
+        .boxed()
+    });
+    let goes_on = policy(|session| {
+        async move {
+            let request = session.build_request().await?;
+            let stopped = session.step(request, common::ONE).await;
+            assert!(matches!(stopped, Err(Error::Interrupted)));
+            assert!(session.is_interrupted());
+            let request = session.build_request().await?;
+            session.step(request, common::ONE).await?;
+            assert!(!session.is_interrupted());
+            let request = session.build_request().await?;
+            Ok(session.call(request).await?.message)
+        }
+        .boxed()
+    });
+    let steps = [common::calls("ask", &["a"]), common::calls("ask", &["b"]), Step::text("done")];
+    let asks = Agent::new(provider(steps), goes_on).tool(ask);
+    let asks = harness.spawn(asks).prompt("go").execute().await.unwrap();
+    gate.reached().await;
+    asks.interrupt(Some(text_content("try again"))).unwrap();
+    while asks.snapshot().history.len() < 4 {
+        tokio::task::yield_now().await;
+    }
+    gate.open();
+    assert_eq!(asks.join().await.unwrap().text(), "done");
+    assert_eq!(answers.join().await.unwrap().text(), "answered");
+    assert_eq!(
+        common::brief_history(&asks.snapshot().history),
+        [
+            r#"user "go""#,
+            "assistant calls a",
+            r#"tool a="cancelled""#,
+            r#"user "try again""#,
+            "assistant calls b",
+            r#"tool b="in time""#,
+            r#"assistant "done""#
+        ]
+    );
+    common::check_settled(&harness, &journal).await;
+}

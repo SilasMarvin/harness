@@ -203,3 +203,32 @@ async fn a_request_does_not_measure_an_empty_history() {
     handle.join().await.unwrap();
     harness.shutdown().await;
 }
+
+/// Appends a sample of the whole history.
+struct KeepsASample;
+
+#[async_trait]
+impl Policy for KeepsASample {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "KeepsASample".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let request = session.build_request().await?;
+        let kept = session.sample(request).await?;
+        session.append_reply(kept).await?;
+        assert_eq!(session.last_reply().unwrap().outcome.usage, usage(100));
+        assert!(!measures(session));
+        Ok(session.last_reply().unwrap().outcome.message.clone())
+    }
+}
+
+#[tokio::test]
+async fn an_appended_sample_never_measures_the_history() {
+    let provider = Arc::new(ScriptedProvider::new([Step::text("one").usage(usage(100))]));
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let agent = Agent::new(provider, Arc::new(KeepsASample));
+    let handle = harness.spawn(agent).prompt("first").execute().await.unwrap();
+    handle.join().await.unwrap();
+    harness.shutdown().await;
+}

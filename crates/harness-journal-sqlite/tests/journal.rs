@@ -1202,6 +1202,113 @@ async fn remove_superseded_keeps_what_resume_and_policies_read() {
     assert_eq!(db.load(plain).try_collect::<Vec<_>>().await.unwrap().len(), 2);
 }
 
+/// Appends a reply that another program's model made, and then a summary of the history.
+struct AppendsAReply;
+
+#[async_trait]
+impl harness_core::Policy for AppendsAReply {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "AppendsAReply".into()
+    }
+
+    async fn run(
+        &self,
+        session: &mut harness_core::Session,
+    ) -> Result<Arc<harness_core::Message>, Error> {
+        let reply = Arc::new(harness_core::Message::assistant("made elsewhere"));
+        let usage = harness_core::Usage { input_tokens: 1_000, ..Default::default() };
+        let stop = harness_core::StopReason::EndTurn;
+        session.append_reply(harness_core::Outcome::new(reply.clone(), stop, usage)).await?;
+        session.push(harness_core::Message::user("next")).await?;
+        let summary = vec![Arc::new(harness_core::Message::user("summary"))];
+        session.checkpoint_context(summary).await?;
+        Ok(reply)
+    }
+}
+
+#[tokio::test]
+async fn remove_superseded_keeps_the_usage_of_a_reply_made_elsewhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("journal.db")).await;
+    let harness = harness_core::Harness::builder(Arc::new(db.clone())).build();
+    let provider = Arc::new(harness_testing::ScriptedProvider::new([]));
+    let agent = harness_core::Agent::new(provider, Arc::new(AppendsAReply));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+    harness.shutdown().await;
+    let used = || async {
+        let records: Vec<Record> = db.load(handle.id()).try_collect().await.unwrap();
+        harness_core::usage(records)
+    };
+    assert_eq!(used().await, handle.usage());
+    assert!(db.remove_superseded(handle.id()).await.unwrap() > 0);
+    assert_eq!(used().await, handle.usage());
+}
+
+/// What an agent journals together for a step of its work that used `tokens`.
+fn step(agent: AgentId, kind: usize, tokens: u64) -> Vec<Arc<Event>> {
+    use harness_core::event::ModelCallCompleted;
+    let usage = harness_core::Usage { input_tokens: tokens, ..Default::default() };
+    let stop = harness_core::StopReason::EndTurn;
+    let reply = |counted| {
+        Arc::new(Event::from(harness_core::event::MessageAppended {
+            agent,
+            message: Arc::new(harness_core::Message::assistant("reply")),
+            usage: Some(usage),
+            stop: Some(harness_core::StopReason::EndTurn),
+            counted,
+        }))
+    };
+    let completed = |turn| {
+        Arc::new(Event::from(ModelCallCompleted {
+            agent,
+            call: 1,
+            turn,
+            stop: stop.clone(),
+            usage,
+        }))
+    };
+    match kind {
+        0 => vec![reply(false), completed(Some(1))],
+        1 => vec![completed(None)],
+        2 => vec![reply(true)],
+        3 => vec![reply(false)],
+        4 => vec![event(agent)],
+        _ => vec![checkpoint(agent, "earlier")],
+    }
+}
+
+/// Whatever of a call, a sample, a sample appended, a reply made elsewhere, a message and a
+/// checkpoint come before the newest checkpoint, in any order.
+#[tokio::test]
+async fn remove_superseded_changes_no_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("journal.db")).await;
+    let used = async |agent| {
+        let records: Vec<Record> = db.load(agent).try_collect().await.unwrap();
+        harness_core::usage(records)
+    };
+    for steps in 0..6_usize.pow(3) {
+        let steps = [steps % 6, steps / 6 % 6, steps / 36];
+        let agent = AgentId::new();
+        let mut events = vec![spawned(agent)];
+        for (i, kind) in steps.into_iter().enumerate() {
+            events.extend(step(agent, kind, 10_u64.pow(i as u32)));
+        }
+        events.push(checkpoint(agent, "newest"));
+        events.extend(step(agent, 0, 1_000));
+        db.append(&events).await.unwrap();
+        let before = used(agent).await;
+        let removed = db.remove_superseded(agent).await.unwrap();
+        assert_eq!(used(agent).await, before, "{steps:?}");
+        assert_eq!(db.remove_superseded(agent).await.unwrap(), 0, "{steps:?}");
+        if !steps.contains(&3) {
+            let removable = steps.iter().filter(|kind| **kind != 1).count();
+            assert_eq!(removed, removable as u64, "{steps:?}");
+        }
+    }
+}
+
 fn copy(r: &Record) -> Record {
     Record { seq: r.seq, ts_millis: r.ts_millis, event: r.event.clone() }
 }

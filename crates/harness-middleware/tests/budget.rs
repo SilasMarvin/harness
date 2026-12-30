@@ -620,6 +620,39 @@ async fn a_budget_rebuilt_from_the_journal_counts_a_drawn_reply_that_was_appende
     harness.shutdown().await;
 }
 
+/// Appends a reply that another program's model made, and calls its own.
+struct AppendsAReplyMadeElsewhere;
+
+#[async_trait]
+impl Policy for AppendsAReplyMadeElsewhere {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "AppendsAReplyMadeElsewhere".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
+        let made = Arc::new(Message::assistant("made elsewhere"));
+        session.append_reply(Outcome::new(made, StopReason::EndTurn, usage(1_000, 0))).await?;
+        session.push(Message::user("go on")).await?;
+        let request = session.build_request().await?;
+        Ok(session.call(request).await?.message)
+    }
+}
+
+#[tokio::test]
+async fn a_reply_made_elsewhere_counts_in_the_journal_and_not_in_a_running_budget() {
+    let journal = Arc::new(MemoryJournal::new());
+    let budget = Arc::new(Budget::new().max_total_tokens(100, 0));
+    let harness = Harness::builder(journal.clone()).layer_model(budget.clone()).build();
+    let provider = Arc::new(ScriptedProvider::new([Step::text("own").usage(usage(30, 10))]));
+    let agent = Agent::new(provider, Arc::new(AppendsAReplyMadeElsewhere));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+    assert_eq!(budget.tokens_spent(), 40);
+    assert_eq!(handle.usage().tokens.total(), 1_040);
+    assert_eq!(spent(journal.as_ref()).await, 1_040);
+    harness.shutdown().await;
+}
+
 /// Cancels the agent as its reply arrives.
 struct CancelOnReply;
 

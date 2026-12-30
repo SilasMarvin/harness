@@ -260,11 +260,15 @@ impl Harness {
     /// is running or its inbox is reserved), but waits for a start of it that was dropped before it
     /// journaled anything to be cleared away. Fails with [`Error::NotJournaled`] when the journal
     /// holds nothing for `id`, with [`Error::AlreadyFinished`] when the agent is not open, and with
-    /// [`Error::ShutDown`] once [`shutdown`](Self::shutdown) has been called. With a journal
-    /// several runtimes share, it fails with [`Error::Journal`] when the journal refuses to finish
-    /// an agent another runtime holds, or has finished since this read the agent's records, as the
-    /// SQLite journal does. Dropping the future once the write was asked for does not stop it, and
-    /// `id` stays registered until it ends.
+    /// [`Error::ShutDown`] once [`shutdown`](Self::shutdown) has been called.
+    ///
+    /// Fails with [`Error::Journal`] when reading the agent's records fails, which journals
+    /// nothing, and when writing its `AgentFinished` fails, which may have journaled it. After
+    /// either, abandon it again: `AlreadyFinished` then means that the write was kept. With a
+    /// journal several runtimes share, the write also fails when the journal refuses to finish
+    /// an agent another runtime holds, or has finished since this read the agent's records, as
+    /// the SQLite journal does. Dropping the future once the write was asked for does not stop
+    /// it, and `id` stays registered until it ends.
     pub async fn abandon(&self, id: AgentId) -> Result<()> {
         crate::spawn::abandon(&self.shared, id).await
     }

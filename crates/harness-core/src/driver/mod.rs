@@ -251,8 +251,8 @@ struct Inner {
     returned: HashMap<(Ticket, CallId), (Answer, Ticket)>,
     recovered: HashMap<CallId, Answer>,
     /// Requests that failed, though what they brought may still be written, each with the newest
-    /// request there was by then.
-    abandoned: Vec<(Ticket, Ticket)>,
+    /// request there was by then and its error.
+    abandoned: Vec<(Ticket, Ticket, Failure)>,
     /// A write is in progress. While none is, none waits to be made.
     writing: bool,
     /// The number and turn of each model call that has not completed or failed.
@@ -830,10 +830,11 @@ impl Inner {
         self.returned.retain(|_, (_, newest)| *newest >= op);
         let (kept, over) = std::mem::take(&mut self.abandoned)
             .into_iter()
-            .partition(|(_, newest): &(Ticket, Ticket)| *newest >= op);
+            .partition(|(_, newest, _): &(Ticket, Ticket, Failure)| *newest >= op);
         self.abandoned = kept;
-        for (abandoned, _) in over {
-            self.forget(abandoned, &dropped_call(), after);
+        for (abandoned, _, error) in over {
+            self.forget(abandoned, &error, after);
+            after.release(error);
         }
     }
 
@@ -1019,10 +1020,10 @@ impl Inner {
         // What a request that failed brought, or streamed, may be in a write that waits for the one
         // in progress.
         let kept = self.given.contains_key(&op) || self.cut.contains_key(&op);
+        let ended = reply.as_ref().err().cloned().unwrap_or_else(dropped_call);
         if reply.is_err() && self.writing && kept {
-            self.abandoned.push((op, self.ticket));
+            self.abandoned.push((op, self.ticket, ended));
         } else {
-            let ended = reply.as_ref().err().cloned().unwrap_or_else(dropped_call);
             self.forget(op, &ended, after);
         }
         if let Some(waiter) = self.waiting.get_mut(&op) {
