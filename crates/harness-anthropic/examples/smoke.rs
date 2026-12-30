@@ -9,13 +9,13 @@ use anyhow::Context;
 use anyhow::Result;
 use futures::StreamExt;
 use harness_anthropic::AnthropicBuilder;
+use harness_core::Block;
 use harness_core::Delta;
 use harness_core::Message;
 use harness_core::ModelParams;
 use harness_core::ModelRequest;
 use harness_core::Provider;
 use harness_core::ProviderEvent;
-use harness_core::Text;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
@@ -41,11 +41,8 @@ async fn main() -> Result<()> {
         }
     }
     let (content, stop, usage) = done.context("no Done event")?;
-    let final_text = content
-        .iter()
-        .filter_map(|b| b.as_any().downcast_ref::<Text>())
-        .map(|t| t.text.clone())
-        .collect::<String>();
+    let final_text =
+        content.iter().filter_map(Block::as_text).map(|t| t.text.clone()).collect::<String>();
     println!("[{stop:?}] in={} out={}", usage.input_tokens, usage.output_tokens);
     println!("streamed: {text}");
     println!("final:    {final_text}");

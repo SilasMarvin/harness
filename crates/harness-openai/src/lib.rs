@@ -21,26 +21,23 @@ mod wire;
 use futures::stream::BoxStream;
 use futures::stream::StreamExt;
 use harness_core::Block;
-use harness_core::Image;
-use harness_core::Json;
 use harness_core::Message;
 use harness_core::ModelParams;
 use harness_core::ModelRequest;
 use harness_core::Provider;
 use harness_core::ProviderError;
+use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::Role;
-use harness_core::Text;
-use harness_core::Thinking;
 use harness_core::ToolChoice;
-use harness_core::ToolResult;
-use harness_core::ToolUse;
-use harness_core::block_type;
+use harness_provider_http::stream_reply;
+use harness_provider_http::tool_input_object;
 use reqwest::Client;
 use serde_json::Map;
 use serde_json::Value;
 
-use crate::streaming::assemble;
+use crate::streaming::Reply;
+use crate::streaming::error_kind;
 use crate::wire::AssistantContent;
 use crate::wire::ContentPart;
 use crate::wire::ImageUrlRef;
@@ -64,9 +61,22 @@ const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 ///
 /// Tool results with `is_error` set are sent prefixed `"Error: "`, since the API has no error
 /// flag. Reasoning streamed as `reasoning_content`, which compatible servers send, becomes a
-/// [`Thinking`] block and is sent back the same way; signed or redacted thinking is unsupported.
-/// For a server that rejects `reasoning_content` in its input, drop `Thinking` blocks from
-/// requests with `harness_middleware::LowerBlocks`.
+/// [`Thinking`](Block::Thinking) block and is sent back the same way; signed or redacted thinking
+/// is unsupported. For a server that rejects `reasoning_content` in its input, drop `Thinking`
+/// blocks from requests with `harness_middleware::LowerBlocks`.
+///
+/// An assistant message is sent as its reasoning, its other content and its tool calls, in that
+/// order, which is the only order the API has; one with no blocks is left out. The text blocks of
+/// a tool result are sent as one string, joined with line feeds.
+///
+/// A reply has [`ToolUse`](Block::ToolUse) blocks only if the model finished it: one that stopped
+/// for any reason but `EndTurn` or `ToolUse`, such as the output token limit, has none, since its
+/// last call may lack arguments. Finished arguments that are not a JSON object are kept as a string
+/// of the text the model wrote, and sent back as `{"raw_arguments": "<text>"}`, since some
+/// compatible servers take only an object. A response that ends before `data: [DONE]` fails the
+/// call with a retryable error. Output the provider has no block for, such as audio or citations,
+/// fails the call as unsupported.
+///
 /// Every [`ModelParams`] field is sent (`stop_sequences` as `stop`, `disable_thinking` as
 /// `"reasoning_effort": "none"`, each `extra` entry as a top-level request field), and the
 /// builder's [`max_tokens`](OpenAIBuilder::max_tokens) as `max_completion_tokens`. An `extra` key
@@ -99,6 +109,7 @@ impl OpenAI {
     }
 
     pub(crate) fn build_wire(&self, req: &ModelRequest) -> Result<wire::Request, ProviderError> {
+        check_temperature(&req.params)?;
         let mut messages: Vec<wire::Message> = Vec::with_capacity(req.messages.len());
         for m in &req.messages {
             messages.extend(message_to_wire(m)?);
@@ -128,6 +139,16 @@ impl OpenAI {
             stop: req.params.stop_sequences.clone(),
             extra: extra_fields(&req.params)?,
         })
+    }
+}
+
+/// JSON has no infinities or NaN; serde_json would write them as `null`.
+fn check_temperature(params: &ModelParams) -> Result<(), ProviderError> {
+    match params.temperature {
+        Some(t) if !t.is_finite() => {
+            Err(ProviderError::unsupported(format!("ModelParams::temperature is {t}")))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -232,9 +253,12 @@ impl OpenAIBuilder {
         self
     }
 
-    /// Send requests with `client` instead of the default one. The default client sets no
-    /// connect, read or total timeout, so a stalled connection or stream waits indefinitely; pass
-    /// a client with timeouts to bound it.
+    /// Send requests with `client` instead of the default one, which follows no redirects and sets
+    /// no connect, read or total timeout, so a stalled connection or stream waits indefinitely.
+    ///
+    /// How `client` behaves is the caller's to configure. Unless it is built with
+    /// [`Policy::none`](reqwest::redirect::Policy::none), it follows redirects, which can send
+    /// the prompt to another host.
     pub fn http_client(mut self, client: Client) -> Self {
         self.http_client = Some(client);
         self
@@ -247,7 +271,7 @@ impl OpenAIBuilder {
         let model = self.model.ok_or(BuildError::MissingModel)?;
         let client = match self.http_client {
             Some(client) => client,
-            None => Client::builder().build().map_err(BuildError::HttpClient)?,
+            None => harness_provider_http::client().map_err(BuildError::HttpClient)?,
         };
         Ok(OpenAI {
             client,
@@ -263,38 +287,44 @@ impl OpenAIBuilder {
 /// Convert one harness `Message` into OpenAI messages.
 ///
 /// A tool message flattens to one OpenAI tool message per `ToolResult` block (OpenAI requires one
-/// tool message per `tool_call_id`). Every other role maps to a single OpenAI message.
+/// tool message per `tool_call_id`). An assistant message with no blocks maps to none, since OpenAI
+/// requires content or tool calls. Every other message maps to a single OpenAI message.
 fn message_to_wire(m: &Message) -> Result<Vec<wire::Message>, ProviderError> {
     match m.role {
-        Role::Tool => m.content.iter().map(|b| tool_result_to_wire(b.as_ref())).collect(),
+        Role::Tool => m.content.iter().map(tool_result_to_wire).collect(),
         Role::System => Ok(vec![wire::Message::System { content: text_parts(m, "system")? }]),
         Role::User => Ok(vec![wire::Message::User { content: content_parts(m, "user")? }]),
+        Role::Assistant if m.content.is_empty() => Ok(vec![]),
         Role::Assistant => {
             let mut parts: Vec<ContentPart> = Vec::new();
             let mut reasoning_content: Option<String> = None;
             let mut tool_calls: Vec<ToolCall> = Vec::new();
             for b in &m.content {
-                if let Some(part) = content_part(b.as_ref()) {
-                    parts.push(part);
-                } else if let Some(th) = b.as_any().downcast_ref::<Thinking>() {
-                    // The wire has nowhere to carry a signature.
-                    if th.signature.is_some() {
-                        return Err(ProviderError::unsupported(
-                            "OpenAI Chat Completions cannot represent a signed `thinking` block",
-                        ));
+                match b {
+                    Block::Thinking(th) => {
+                        // The wire has nowhere to carry a signature.
+                        if th.signature.is_some() {
+                            return Err(ProviderError::unsupported(
+                                "OpenAI Chat Completions cannot represent a signed `thinking` \
+                                 block",
+                            ));
+                        }
+                        reasoning_content.get_or_insert_default().push_str(&th.text);
                     }
-                    reasoning_content.get_or_insert_default().push_str(&th.text);
-                } else if let Some(tu) = b.as_any().downcast_ref::<ToolUse>() {
-                    tool_calls.push(ToolCall {
+                    Block::ToolUse(tu) => tool_calls.push(ToolCall {
                         id: tu.id.clone(),
                         kind: ToolCallKind::Function,
                         function: ToolCallFunction {
                             name: tu.name.clone(),
-                            arguments: tool_arguments(&tu.input),
+                            arguments: tool_input_object(&tu.input).to_string(),
                         },
-                    });
-                } else {
-                    return Err(unsupported(b.as_ref(), "assistant"));
+                    }),
+                    Block::Text(_)
+                    | Block::Json(_)
+                    | Block::Image(_)
+                    | Block::ToolResult(_)
+                    | Block::RedactedThinking(_)
+                    | Block::Custom(_) => parts.push(content_part(b, "assistant")?),
                 }
             }
             let content = if parts.is_empty() {
@@ -307,37 +337,29 @@ fn message_to_wire(m: &Message) -> Result<Vec<wire::Message>, ProviderError> {
     }
 }
 
-/// A string input holds raw arguments that were not a JSON object, sent back verbatim.
-fn tool_arguments(input: &Value) -> String {
-    match input {
-        Value::String(raw) => raw.clone(),
-        other => other.to_string(),
-    }
-}
-
-fn tool_result_to_wire(b: &dyn Block) -> Result<wire::Message, ProviderError> {
-    let tr = b.as_any().downcast_ref::<ToolResult>().ok_or_else(|| unsupported(b, "tool"))?;
-    let mut parts = Vec::with_capacity(tr.content.len());
-    for b in &tr.content {
-        parts.push(content_part(b.as_ref()).ok_or_else(|| unsupported(b.as_ref(), "tool result"))?);
-    }
+fn tool_result_to_wire(b: &Block) -> Result<wire::Message, ProviderError> {
+    let tr = b.as_tool_result().ok_or_else(|| unsupported(b, "tool"))?;
+    let mut parts =
+        tr.content.iter().map(|b| content_part(b, "tool result")).collect::<Result<Vec<_>, _>>()?;
+    let texts: Option<Vec<&str>> = parts
+        .iter()
+        .map(|p| match p {
+            ContentPart::Text { text } => Some(text.as_str()),
+            ContentPart::ImageUrl { .. } => None,
+        })
+        .collect();
     // Chat Completions has no error flag on tool messages.
-    if tr.is_error {
-        parts.insert(0, ContentPart::Text { text: ERROR_PREFIX.to_string() });
-    }
-    let text_only = parts.iter().all(|p| matches!(p, ContentPart::Text { .. }));
-    let content = if text_only {
-        ToolContent::Text(
-            parts
-                .into_iter()
-                .filter_map(|p| match p {
-                    ContentPart::Text { text } => Some(text),
-                    ContentPart::ImageUrl { .. } => None,
-                })
-                .collect(),
-        )
-    } else {
-        ToolContent::Parts(parts)
+    let content = match texts {
+        Some(texts) => {
+            let prefix = if tr.is_error { ERROR_PREFIX } else { "" };
+            ToolContent::Text(format!("{prefix}{}", texts.join("\n")))
+        }
+        None => {
+            if tr.is_error {
+                parts.insert(0, ContentPart::Text { text: ERROR_PREFIX.to_string() });
+            }
+            ToolContent::Parts(parts)
+        }
     };
     Ok(wire::Message::Tool { tool_call_id: tr.id.clone(), content })
 }
@@ -345,39 +367,39 @@ fn tool_result_to_wire(b: &dyn Block) -> Result<wire::Message, ProviderError> {
 const ERROR_PREFIX: &str = "Error: ";
 
 fn content_parts(m: &Message, place: &str) -> Result<Vec<ContentPart>, ProviderError> {
-    m.content
-        .iter()
-        .map(|b| content_part(b.as_ref()).ok_or_else(|| unsupported(b.as_ref(), place)))
-        .collect()
+    m.content.iter().map(|b| content_part(b, place)).collect()
 }
 
 fn text_parts(m: &Message, place: &str) -> Result<Vec<ContentPart>, ProviderError> {
     m.content
         .iter()
-        .map(|b| match b.as_any().downcast_ref::<Text>() {
+        .map(|b| match b.as_text() {
             Some(t) => Ok(ContentPart::Text { text: t.text.clone() }),
-            None => Err(unsupported(b.as_ref(), place)),
+            None => Err(unsupported(b, place)),
         })
         .collect()
 }
 
-fn content_part(b: &dyn Block) -> Option<ContentPart> {
-    let any = b.as_any();
-    if let Some(t) = any.downcast_ref::<Text>() {
-        Some(ContentPart::Text { text: t.text.clone() })
-    } else if let Some(json) = any.downcast_ref::<Json>() {
-        Some(ContentPart::Text { text: json.value.to_string() })
-    } else {
-        any.downcast_ref::<Image>().map(|img| ContentPart::ImageUrl {
+/// Text, JSON (as its text) and images: the blocks a content part can hold.
+fn content_part(b: &Block, place: &str) -> Result<ContentPart, ProviderError> {
+    match b {
+        Block::Text(t) => Ok(ContentPart::Text { text: t.text.clone() }),
+        Block::Json(json) => Ok(ContentPart::Text { text: json.value.to_string() }),
+        Block::Image(img) => Ok(ContentPart::ImageUrl {
             image_url: ImageUrlRef { url: format!("data:{};base64,{}", img.media_type, img.data) },
-        })
+        }),
+        Block::ToolUse(_)
+        | Block::ToolResult(_)
+        | Block::Thinking(_)
+        | Block::RedactedThinking(_)
+        | Block::Custom(_) => Err(unsupported(b, place)),
     }
 }
 
-fn unsupported(b: &dyn Block, place: &str) -> ProviderError {
+fn unsupported(b: &Block, place: &str) -> ProviderError {
     ProviderError::unsupported(format!(
         "OpenAI Chat Completions cannot represent a `{}` block in a {place} message",
-        block_type(b)
+        b.tag()
     ))
 }
 
@@ -405,42 +427,24 @@ impl Provider for OpenAI {
             Err(e) => return futures::stream::once(async { ProviderEvent::Error(e) }).boxed(),
         };
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let send_fut = self.client.post(&url).bearer_auth(&self.api_key).json(&wire).send();
-        Box::pin(async_stream::stream! {
-            let response = match send_fut.await {
-                Ok(r) => r,
-                Err(e) => {
-                    yield ProviderEvent::Error(ProviderError::transport(format!("{url}: {e}")));
-                    return;
-                }
-            };
-            if !response.status().is_success() {
-                let status = response.status().as_u16();
-                let body = response
-                    .text()
-                    .await
-                    .unwrap_or_else(|e| format!("<failed to read body: {e}>"));
-                yield ProviderEvent::Error(ProviderError::http(status, &body));
-                return;
-            }
-            let parser = eventsource_stream::EventStream::new(response.bytes_stream());
-            let mut events = Box::pin(assemble(parser.map(|r| r.map_err(sse_error))));
-            while let Some(ev) = events.next().await {
-                yield ev;
-            }
-        })
+        let request = self.client.post(&url).bearer_auth(&self.api_key).json(&wire);
+        stream_reply(request, Reply::default(), classify)
     }
 }
 
-/// A failure of the byte stream under the SSE parser is `Transport`; malformed SSE is `Stream`.
-fn sse_error<E: std::fmt::Display>(e: eventsource_stream::EventStreamError<E>) -> ProviderError {
-    match e {
-        eventsource_stream::EventStreamError::Transport(e) => {
-            ProviderError::transport(format!("sse transport: {e}"))
+/// Refines an error classified by status with what its `body` says: an exhausted balance or spend
+/// limit is a 429 that cannot be waited out, and an overloaded model a 503.
+fn classify(error: ProviderError, body: &str) -> ProviderError {
+    let body: Value = serde_json::from_str(body).unwrap_or_default();
+    match error_kind(&body["error"]) {
+        Some(kind @ (ProviderErrorKind::Other | ProviderErrorKind::Overloaded)) => {
+            error.with_kind(kind)
         }
-        e => ProviderError::stream(format!("sse: {e}")),
+        _ => error,
     }
 }
 
+#[cfg(test)]
+mod properties;
 #[cfg(test)]
 mod tests;

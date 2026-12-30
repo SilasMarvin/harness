@@ -241,6 +241,21 @@ fn invalid_configuration_fails_at_construction() {
     ));
 }
 
+#[tokio::test]
+async fn bash_refuses_a_missing_command_and_a_timeout_out_of_range() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let bash = BashTool::new(std::env::temp_dir(), BashOptions::default()).unwrap();
+    for input in [
+        json!({}),
+        json!({"command":"echo hi", "timeout_ms":0}),
+        json!({"command":"echo hi", "timeout_ms":600_001}),
+    ] {
+        let error = bash.invoke(input, Cx::for_test(&harness)).await.unwrap_err();
+        assert!(error.to_string().starts_with("invalid arguments:"), "{error}");
+    }
+    harness.shutdown().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn bash_uses_explicit_environment_directory_and_limits() {
@@ -344,37 +359,24 @@ async fn fifo_read_and_edit_fail_without_blocking_other_mutations() {
     let cx = Cx::for_test(&harness);
     let read = ReadFileTool::new(dir.path(), ReadFileOptions::default()).unwrap();
     let edit = EditTool::new(dir.path(), FileOptions::default()).unwrap();
-    // A writer releases an accidentally blocking open, keeping regressions from hanging shutdown.
-    let release_path = fifo.clone();
-    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
-    let release = std::thread::spawn(move || {
+    let calls = async {
+        let error = read.invoke(json!({"file_path":"fifo"}), cx.clone()).await.unwrap_err();
+        assert!(error.to_string().contains("not_regular_file"));
+        let edits = json!([{"old_text":"a", "new_text":"b"}]);
+        let input = json!({"file_path":"fifo", "edits":edits});
+        let error = edit.invoke(input, cx.clone()).await.unwrap_err();
+        assert!(error.to_string().contains("not_regular_file"));
+        let write = WriteFileTool::new(dir.path(), FileOptions::default()).unwrap();
+        write.invoke(json!({"file_path":"file", "content":"x"}), cx.clone()).await.unwrap();
+    };
+    // Only a call that waits for a writer to open the FIFO takes this long. Opening it lets that
+    // call end, so the test fails instead of hanging as the runtime waits for its thread.
+    if tokio::time::timeout(Duration::from_secs(60), calls).await.is_err() {
         use std::os::unix::fs::OpenOptionsExt;
-        if finish_rx.recv_timeout(std::time::Duration::from_secs(1)).is_err() {
-            let _unblock = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&release_path)
-                .unwrap();
-            let _ = finish_rx.recv_timeout(std::time::Duration::from_secs(5));
-        }
-    });
-    let started = std::time::Instant::now();
-    let error = read.invoke(json!({"file_path":"fifo"}), cx.clone()).await.unwrap_err();
-    assert!(error.to_string().contains("not_regular_file"));
-    let error = edit
-        .invoke(json!({"file_path":"fifo", "edits":[{"old_text":"a", "new_text":"b"}]}), cx.clone())
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("not_regular_file"));
-    WriteFileTool::new(dir.path(), FileOptions::default())
-        .unwrap()
-        .invoke(json!({"file_path":"file", "content":"x"}), cx)
-        .await
-        .unwrap();
-    finish_tx.send(()).unwrap();
-    release.join().unwrap();
-    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let mut open = std::fs::OpenOptions::new();
+        let _writer = open.read(true).write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+        panic!("a file tool blocked opening a FIFO");
+    }
     harness.shutdown().await;
 }
 
@@ -508,6 +510,25 @@ async fn write_returns_a_diff_from_the_previous_contents() {
         assert_eq!(structured(&out.unwrap())["diff"], Value::Null, "{name}");
         assert_eq!(std::fs::read_to_string(dir.path().join(name)).unwrap(), "text");
     }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_diff_a_tool_returns_is_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let cx = Cx::for_test(&harness);
+    std::fs::write(dir.path().join("f"), "a long line of the old file\n".repeat(10_000)).unwrap();
+    let write = WriteFileTool::new(dir.path(), FileOptions::default()).unwrap();
+    let out = write.invoke(json!({"file_path":"f", "content":"new\n"}), cx.clone()).await.unwrap();
+    let diff = structured(&out)["diff"].as_str().unwrap().to_string();
+    assert!(diff.len() < 65 * 1024 && diff.ends_with("… [diff truncated]\n"), "{}", diff.len());
+
+    let edit = EditTool::new(dir.path(), FileOptions::default()).unwrap();
+    let edits = json!([{"old_text":"new", "new_text":"line\n".repeat(20_000)}]);
+    let out = edit.invoke(json!({"file_path":"f", "edits":edits}), cx).await.unwrap();
+    let diff = structured(&out)["diff"].as_str().unwrap().to_string();
+    assert!(diff.len() < 65 * 1024 && diff.ends_with("… [diff truncated]\n"), "{}", diff.len());
     harness.shutdown().await;
 }
 

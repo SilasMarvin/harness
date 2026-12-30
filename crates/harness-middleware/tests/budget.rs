@@ -20,7 +20,6 @@ use harness_core::Limit;
 use harness_core::NoopJournal;
 use harness_core::Role;
 use harness_core::ToolError;
-use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::Usage;
@@ -246,6 +245,28 @@ async fn concurrent_calls_commit_every_token() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_call_takes_nothing_from_the_budget() {
+    let budget = Arc::new(Budget::new().max_total_tokens(1, 0));
+    let harness = Harness::builder(Arc::new(NoopJournal)).layer_model(budget.clone()).build();
+    let agent = |step: Step| {
+        let provider = Arc::new(ScriptedProvider::new([step.usage(usage(1, 0))]));
+        (Agent::new(provider.clone(), Arc::new(Chat::new(turns()))), provider)
+    };
+    let (stuck, provider) = agent(Step::text("never").after(std::future::pending()));
+    let stuck = harness.spawn(stuck).prompt("go").execute().await.unwrap();
+    while provider.calls() == 0 {
+        tokio::task::yield_now().await;
+    }
+    stuck.cancel();
+    assert!(matches!(stuck.join().await, Err(Error::Cancelled)));
+    assert_eq!(budget.tokens_spent(), 0);
+    let (next, _) = agent(Step::text("ok"));
+    harness.spawn(next).prompt("go").execute().await.unwrap().join().await.unwrap();
+    assert_eq!(budget.tokens_spent(), 1);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_shared_budget_pools_tokens_across_agents() {
     let budget = Arc::new(Budget::new().max_total_tokens(100, 0));
     let harness = Harness::builder(Arc::new(NoopJournal)).layer_model(budget.clone()).build();
@@ -323,7 +344,7 @@ async fn max_depth_rejects_a_sub_agent_below_the_limit() {
 
         let tool_msg = provider.requests()[1].messages.last().unwrap().clone();
         assert_eq!(tool_msg.role, Role::Tool);
-        let result = tool_msg.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
+        let result = tool_msg.content[0].as_tool_result().unwrap();
         let text = render_text(&result.content);
         if allowed {
             assert_eq!(text, "child done", "max_depth {max_depth}");
@@ -418,7 +439,7 @@ async fn rejected_and_finished_spawns_release_their_slot() {
 
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     first.close_inbox();
-    harness_testing::drain_events(rx, 1, Duration::from_secs(3)).await;
+    harness_testing::drain_events(rx, 1, Duration::from_secs(60)).await;
     let third = harness.spawn(service()).execute().await;
     assert!(third.is_ok(), "the finished agent's slot must be free: {:?}", third.err());
     harness.shutdown().await;

@@ -6,7 +6,6 @@ use crate::Message;
 use crate::Result;
 use crate::Role;
 use crate::StopReason;
-use crate::ToolResult;
 
 fn invalid(message: &str) -> Error {
     Error::Failed(format!("invalid context checkpoint: {message}"))
@@ -21,12 +20,12 @@ fn closed_tools(messages: &[Arc<Message>]) -> Result<()> {
         }
         let mut results = 0;
         for block in &message.content {
-            if let Some(call) = block.as_any().downcast_ref::<crate::ToolUse>()
+            if let Some(call) = block.as_tool_use()
                 && (message.role != Role::Assistant || !pending.insert(call.id.clone()))
             {
                 return Err(invalid("misplaced or duplicate tool call"));
             }
-            if let Some(result) = block.as_any().downcast_ref::<ToolResult>() {
+            if let Some(result) = block.as_tool_result() {
                 if message.role != Role::Tool || !pending.remove(&result.id) {
                     return Err(invalid("orphaned, duplicate, or misplaced tool result"));
                 }
@@ -66,11 +65,12 @@ pub(crate) fn validate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ToolResult;
 
     fn call(id: &str) -> Arc<Message> {
         Arc::new(Message::new(
             Role::Assistant,
-            vec![Box::new(crate::ToolUse {
+            vec![crate::Block::ToolUse(crate::ToolUse {
                 id: id.into(),
                 name: "tool".into(),
                 input: serde_json::json!({}),

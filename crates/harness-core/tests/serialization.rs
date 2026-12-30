@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use harness_core::Block;
 use harness_core::CancelCause;
 use harness_core::Event;
 use harness_core::Lifetime;
@@ -12,7 +13,6 @@ use harness_core::Record;
 use harness_core::RedactedThinking;
 use harness_core::Role;
 use harness_core::StopReason;
-use harness_core::Text;
 use harness_core::Thinking;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
@@ -31,40 +31,35 @@ use serde_json::json;
 
 #[test]
 fn blocks_round_trip() {
-    let t: Box<dyn harness_core::Block> = Box::new(Text { text: "hi".into() });
-    let trait_obj: &dyn harness_core::Block = t.as_ref();
-    let v = serde_json::to_value(trait_obj).unwrap();
+    let v = serde_json::to_value(Block::text("hi")).unwrap();
     assert_eq!(v["type"], "text", "got: {v}");
     assert_eq!(v["text"], "hi");
 
-    let t: Box<dyn harness_core::Block> =
-        Box::new(harness_core::Image { media_type: "image/png".into(), data: "AAAA".into() });
-    let v = serde_json::to_value(t.as_ref()).unwrap();
+    let t =
+        Block::Image(harness_core::Image { media_type: "image/png".into(), data: "AAAA".into() });
+    let v = serde_json::to_value(&t).unwrap();
     assert_eq!(v["type"], "image");
 
-    let t: Box<dyn harness_core::Block> =
-        Box::new(ToolUse { id: "c1".into(), name: "echo".into(), input: json!({"x": 1}) });
-    let v = serde_json::to_value(t.as_ref()).unwrap();
+    let t =
+        Block::ToolUse(ToolUse { id: "c1".into(), name: "echo".into(), input: json!({"x": 1}) });
+    let v = serde_json::to_value(&t).unwrap();
     assert_eq!(v["type"], "tool_use");
     assert_eq!(v["id"], "c1");
 
-    let t: Box<dyn harness_core::Block> = Box::new(ToolResult {
+    let t = Block::ToolResult(ToolResult {
         id: "c1".into(),
-        content: vec![Box::new(Text { text: "out".into() })],
+        content: vec![Block::text("out")],
         is_error: false,
     });
-    let v = serde_json::to_value(t.as_ref()).unwrap();
+    let v = serde_json::to_value(&t).unwrap();
     assert_eq!(v["type"], "tool_result");
     assert_eq!(v["is_error"], false);
 
     let t = harness_core::json_content(json!({"sum": 5})).unwrap().remove(0);
-    let v = serde_json::to_value(t.as_ref()).unwrap();
+    let v = serde_json::to_value(&t).unwrap();
     assert_eq!(v, json!({"type": "json", "value": {"sum": 5}}));
-    let back: Box<dyn harness_core::Block> = serde_json::from_value(v).unwrap();
-    assert_eq!(
-        back.as_any().downcast_ref::<harness_core::Json>().unwrap().value,
-        json!({"sum": 5})
-    );
+    let back: Block = serde_json::from_value(v).unwrap();
+    assert_eq!(back.as_json().unwrap().value, json!({"sum": 5}));
     let pairs = std::collections::HashMap::from([((1, 2), "pair")]);
     assert!(harness_core::json_content(pairs).is_err(), "JSON object keys are strings");
 }
@@ -140,7 +135,7 @@ fn events_round_trip_with_stable_tags() {
                 agent,
                 tool_use: "c1".into(),
                 name: "echo".into(),
-                content: vec![Box::new(harness_core::Text { text: "ok".into() })],
+                content: vec![harness_core::Block::text("ok")],
                 is_error: false,
                 origin: ToolCallOrigin::Invoked { parent_call: Some("c0".into()) },
             }),
@@ -200,8 +195,7 @@ fn an_event_without_a_tag_names_the_missing_tag() {
 
 #[test]
 fn arc_message_round_trips_inside_message_appended() {
-    let m =
-        Arc::new(Message { role: Role::User, content: vec![Box::new(Text { text: "hi".into() })] });
+    let m = Arc::new(Message { role: Role::User, content: vec![Block::text("hi")] });
     let ev = MessageAppended {
         agent: harness_core::AgentId::new(),
         message: m.clone(),
@@ -220,19 +214,18 @@ fn arc_message_round_trips_inside_message_appended() {
 
 #[test]
 fn thinking_blocks_round_trip() {
-    let t: Box<dyn harness_core::Block> =
-        Box::new(Thinking { text: "hmm".into(), signature: Some("sig".into()) });
-    let v = serde_json::to_value(t.as_ref()).unwrap();
+    let t = Block::Thinking(Thinking { text: "hmm".into(), signature: Some("sig".into()) });
+    let v = serde_json::to_value(&t).unwrap();
     assert_eq!(v, json!({"type": "thinking", "text": "hmm", "signature": "sig"}));
-    let back: Box<dyn harness_core::Block> = serde_json::from_value(v).unwrap();
-    let back = back.as_any().downcast_ref::<Thinking>().expect("thinking");
+    let back: Block = serde_json::from_value(v).unwrap();
+    let back = back.as_thinking().expect("thinking");
     assert_eq!(back.signature.as_deref(), Some("sig"));
 
-    let t: Box<dyn harness_core::Block> = Box::new(RedactedThinking { data: "opaque".into() });
-    let v = serde_json::to_value(t.as_ref()).unwrap();
+    let t = Block::RedactedThinking(RedactedThinking { data: "opaque".into() });
+    let v = serde_json::to_value(&t).unwrap();
     assert_eq!(v, json!({"type": "redacted_thinking", "data": "opaque"}));
-    let back: Box<dyn harness_core::Block> = serde_json::from_value(v).unwrap();
-    assert_eq!(back.as_any().downcast_ref::<RedactedThinking>().expect("redacted").data, "opaque");
+    let back: Block = serde_json::from_value(v).unwrap();
+    assert_eq!(back.as_redacted_thinking().expect("redacted").data, "opaque");
 }
 
 #[test]

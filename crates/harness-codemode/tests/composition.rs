@@ -15,6 +15,7 @@ use common::returned;
 use harness_codemode::Vm;
 use harness_codemode::VmLimits;
 use harness_core::Agent;
+use harness_core::Block;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
@@ -25,7 +26,6 @@ use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Session;
 use harness_core::ToolError;
-use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::event::ToolCallOrigin;
@@ -100,7 +100,7 @@ impl Policy for Batch {
             .history()
             .iter()
             .flat_map(|m| &m.content)
-            .filter_map(|block| block.as_any().downcast_ref::<ToolResult>())
+            .filter_map(Block::as_tool_result)
             .cloned()
             .collect();
         Ok(Arc::new(Message::tool_results(results)))
@@ -217,7 +217,7 @@ fn values(message: &Message) -> Result<Vec<(String, bool, Value)>> {
         .content
         .iter()
         .map(|block| {
-            let result = block.as_any().downcast_ref::<ToolResult>().unwrap();
+            let result = block.as_tool_result().unwrap();
             Ok((result.id.clone(), result.is_error, returned(&result.content)))
         })
         .collect()
@@ -365,7 +365,7 @@ async fn named_wrappers_and_ordinary_tool_compose_with_same_name_native_schemas(
         harness_testing::transcript(journal.records())
             .iter()
             .flat_map(|message| &message.content)
-            .filter(|block| block.as_any().is::<harness_core::ToolUse>())
+            .filter(|block| block.as_tool_use().is_some())
             .count()
             == 3,
         "native calls fabricated model tool uses"
@@ -508,7 +508,7 @@ async fn cancelling_two_wrapper_invocations_settles_both_scopes() -> Result<()> 
     let results = harness_testing::transcript(journal.records())
         .iter()
         .flat_map(|message| &message.content)
-        .filter_map(|block| block.as_any().downcast_ref::<ToolResult>())
+        .filter_map(Block::as_tool_result)
         .map(|result| (result.id.clone(), result.is_error))
         .collect::<Vec<_>>();
     ensure!(
@@ -539,7 +539,7 @@ async fn subscribers_see_each_program_call_under_the_code_call() -> Result<()> {
     let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let handle = harness.spawn(agent(&provider, &trace, vec![code])).execute().await?;
     let message = tokio::time::timeout(Duration::from_secs(5), handle.join()).await??;
-    let result = message.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
+    let result = message.content[0].as_tool_result().unwrap();
     let shown = common::shown(&result.content);
     ensure!(shown.contains("Output:\n[1,\"s\"]"), "the program failed: {shown}");
     tokio::time::timeout(Duration::from_secs(2), harness.shutdown()).await?;

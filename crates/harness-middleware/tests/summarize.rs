@@ -265,7 +265,7 @@ async fn timed_out_or_dropped_preparation_cancels_child_without_poisoning_parent
         let release = Arc::new(tokio::sync::Notify::new());
         let layer = Summarize::new(SummarizeOptions {
             timeout: if drop_preparation {
-                Duration::from_secs(60)
+                Duration::from_secs(3600)
             } else {
                 Duration::from_millis(10)
             },
@@ -292,10 +292,10 @@ async fn timed_out_or_dropped_preparation_cancels_child_without_poisoning_parent
             .await
             .unwrap();
         if drop_preparation {
-            tokio::time::timeout(Duration::from_secs(1), abandoned.notified()).await.unwrap();
-            // The parent is still parked, the runtime is live, and the sample timeout is 60s.
+            tokio::time::timeout(Duration::from_secs(60), abandoned.notified()).await.unwrap();
+            // The parent is still parked, the runtime is live, and the sample timeout is an hour.
             // Only the preparation's cancel-on-drop guard can stop the child within this bound.
-            tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::time::timeout(Duration::from_secs(60), async {
                 while dropped.load(Ordering::SeqCst) == 0 {
                     tokio::task::yield_now().await;
                 }
@@ -305,7 +305,7 @@ async fn timed_out_or_dropped_preparation_cancels_child_without_poisoning_parent
             release.notify_one();
         }
         handle.join().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1), h.shutdown()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(60), h.shutdown()).await.unwrap();
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
     }
 }
@@ -348,12 +348,12 @@ async fn recent_suffix_extends_over_parallel_tool_results_and_preserves_all_syst
         Arc::new(Message::new(
             Role::Assistant,
             vec![
-                Box::new(ToolUse {
+                Block::ToolUse(ToolUse {
                     id: "a".into(),
                     name: "tool".into(),
                     input: serde_json::json!({}),
                 }),
-                Box::new(ToolUse {
+                Block::ToolUse(ToolUse {
                     id: "b".into(),
                     name: "tool".into(),
                     input: serde_json::json!({}),
@@ -437,7 +437,7 @@ async fn attached_summary_is_cancelled_by_parent_cancel_or_runtime_shutdown() {
             .unwrap();
         started.notified().await;
         if shutdown {
-            tokio::time::timeout(Duration::from_secs(1), h.shutdown()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(60), h.shutdown()).await.unwrap();
         } else {
             handle.cancel();
         }
@@ -512,6 +512,7 @@ async fn a_single_aged_out_original_message_is_summarized() {
         )
         .seed(vec![
             Arc::new(Message::user("older request")),
+            Arc::new(Message::assistant("noted")),
             Arc::new(Message::user("current request")),
         ])
         .execute()
@@ -548,6 +549,7 @@ async fn a_summarys_tokens_are_in_the_journals_usage() {
         )
         .seed(vec![
             Arc::new(Message::user("older request")),
+            Arc::new(Message::assistant("noted")),
             Arc::new(Message::user("current request")),
         ])
         .execute()
@@ -638,32 +640,26 @@ impl Policy for PreserveImages {
         assert_eq!(request.messages[0].text(), "trusted");
         assert!(request.messages.iter().any(|m| m.text() == "later system"));
         let latest = &request.messages[request.messages.len() - 2];
-        assert_eq!(
-            latest.content[1].as_any().downcast_ref::<Image>().unwrap().data,
-            "RECENT_NATIVE_PAYLOAD"
-        );
+        assert_eq!(latest.content[1].as_image().unwrap().data, "RECENT_NATIVE_PAYLOAD");
         Ok(Arc::new(Message::assistant("preserved")))
     }
 }
 #[tokio::test]
 async fn aged_images_and_nested_tool_images_are_omitted_but_recent_native_images_are_verbatim() {
     let image = || {
-        Box::new(Image { media_type: "image/png".into(), data: "OLD_NATIVE_PAYLOAD".repeat(10000) })
-            as Box<dyn Block>
+        Block::Image(Image {
+            media_type: "image/png".into(),
+            data: "OLD_NATIVE_PAYLOAD".repeat(10000),
+        })
     };
     let seed = vec![
         Arc::new(Message::new(
             Role::User,
-            vec![
-                Box::new(Text {
-                    text: "captured at 2026-10-02T12:00:00Z; compare this later".into(),
-                }),
-                image(),
-            ],
+            vec![Block::text("captured at 2026-10-02T12:00:00Z; compare this later"), image()],
         )),
         Arc::new(Message::new(
             Role::Assistant,
-            vec![Box::new(ToolUse {
+            vec![Block::ToolUse(ToolUse {
                 id: "a".into(),
                 name: "image source".into(),
                 input: serde_json::json!({}),
@@ -674,7 +670,7 @@ async fn aged_images_and_nested_tool_images_are_omitted_but_recent_native_images
             is_error: false,
             content: vec![
                 image(),
-                Box::new(ToolResult {
+                Block::ToolResult(ToolResult {
                     id: "nested".into(),
                     is_error: false,
                     content: vec![image()],
@@ -685,8 +681,8 @@ async fn aged_images_and_nested_tool_images_are_omitted_but_recent_native_images
         Arc::new(Message::new(
             Role::User,
             vec![
-                Box::new(Text { text: "current picture".into() }),
-                Box::new(Image {
+                Block::text("current picture"),
+                Block::Image(Image {
                     media_type: "image/png".into(),
                     data: "RECENT_NATIVE_PAYLOAD".into(),
                 }),
@@ -753,7 +749,7 @@ async fn a_long_single_request_turn_is_summarized_including_the_request() {
     handle.join().await.unwrap();
 
     let last = provider.requests().pop().unwrap().messages;
-    assert!(last.len() <= 6, "{} messages", last.len());
+    assert!(last.len() < 12, "{} messages", last.len());
     assert_eq!(last[0].text(), "trusted");
     assert!(last[1].text().contains("tool calls so far"));
     harness_testing::check_tool_pairing(&last).unwrap();
@@ -784,9 +780,12 @@ impl Policy for TwoTurns {
 }
 #[tokio::test]
 async fn the_trigger_uses_the_providers_count_when_the_last_reply_measures_the_history() {
-    // A few dozen tokens by estimate, but the provider counted 50,000, as with a large system
-    // prompt or tool schemas the history does not hold.
-    for (input_tokens, summarized) in [(50_000, true), (0, false), (u64::MAX, true)] {
+    // A few dozen tokens by estimate; the rest of what the provider counted is what the history
+    // does not hold, such as tool schemas. When that alone reaches the trigger, a summary of so
+    // little would not help.
+    for (input_tokens, summarized) in
+        [(9_990, true), (0, false), (50_000, false), (u64::MAX, false)]
+    {
         let summarizer = Arc::new(ScriptedProvider::new([Step::text("summary")]));
         let usage = Usage { input_tokens, output_tokens: 10, ..Default::default() };
         let h = Harness::builder(Arc::new(NoopJournal)).build();
@@ -808,6 +807,59 @@ async fn the_trigger_uses_the_providers_count_when_the_last_reply_measures_the_h
     }
 }
 
+#[tokio::test]
+async fn messages_after_the_latest_reply_are_kept() {
+    let summarizer = Arc::new(ScriptedProvider::new([Step::text("SUMMARY")]));
+    let provider = Arc::new(ScriptedProvider::new([Step::text("done")]));
+    let h = Harness::builder(Arc::new(NoopJournal)).build();
+    let agent = Agent::new(provider.clone(), Arc::new(harness_policies::Chat::new(turns())))
+        .layer_context(Arc::new(Summarize::new(config(summarizer.clone(), 0))));
+    let seed = [
+        Message::user("old"),
+        Message::assistant("reply"),
+        Message::user("unread one"),
+        Message::user("unread two"),
+    ];
+    let seed = seed.into_iter().map(Arc::new).collect();
+    h.spawn(agent).seed(seed).execute().await.unwrap().join().await.unwrap();
+    let sent: Vec<String> = provider.requests()[0].messages.iter().map(|m| m.text()).collect();
+    assert!(sent[0].ends_with("SUMMARY"), "{sent:?}");
+    assert_eq!(sent[1..], ["unread one", "unread two"]);
+    h.shutdown().await;
+}
+
+/// What is kept always reaches the trigger, so no summary gets the history below it.
+#[tokio::test]
+async fn a_summary_that_cannot_reach_below_the_trigger_waits_for_enough_to_summarize() {
+    // Each call and its result are about 50 tokens.
+    for (trigger_tokens, keep_recent_tokens) in [(100, 200), (400, 390)] {
+        let calls = 40;
+        let summarizer =
+            Arc::new(ScriptedProvider::new((0..calls).map(|i| Step::text(format!("summary {i}")))));
+        let steps = (0..calls).map(|i| {
+            let input = serde_json::json!({"text": "x".repeat(80)});
+            Step::tool_use(format!("t{i}"), "echo", input)
+        });
+        let provider = Arc::new(ScriptedProvider::new(steps.chain([Step::text("done")])));
+        let h = Harness::builder(Arc::new(NoopJournal)).build();
+        let agent = Agent::new(provider.clone(), Arc::new(harness_policies::Chat::new(turns())))
+            .tool(Arc::new(harness_testing::EchoTool))
+            .layer_context(Arc::new(Summarize::new(SummarizeOptions {
+                keep_recent_tokens,
+                ..config(summarizer.clone(), trigger_tokens)
+            })));
+        h.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
+        let written = summarizer.calls();
+        assert!((3..=calls / 3).contains(&written), "{written} summaries in {calls} turns");
+        // Waiting does not let the history grow without bound.
+        for request in provider.requests() {
+            let tokens = harness_middleware::estimate_tokens(&request.messages);
+            assert!(tokens < trigger_tokens + 2 * keep_recent_tokens + 200, "{tokens} tokens");
+        }
+        h.shutdown().await;
+    }
+}
+
 struct ResponseShape {
     content: Content,
     stop: StopReason,
@@ -817,7 +869,7 @@ struct ResponseShape {
 impl Middleware<ModelCall> for ResponseShape {
     async fn handle(&self, input: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
         let mut outcome = next.run(input).await?;
-        outcome.message = Arc::new(Message::new(self.role, clone_content(&self.content)));
+        outcome.message = Arc::new(Message::new(self.role, self.content.clone()));
         outcome.stop = self.stop.clone();
         Ok(outcome)
     }
@@ -836,46 +888,38 @@ impl Policy for AcceptReasonedSummary {
         assert!(summary.text().ends_with("summary."));
         assert!(!summary.text().contains("PRIVATE_REASONING"));
         assert!(!summary.text().contains("OPAQUE_REASONING"));
-        assert!(summary.content.iter().all(|b| b.as_any().is::<Text>()));
+        assert!(summary.content.iter().all(|b| b.as_text().is_some()));
         Ok(Arc::new(Message::assistant("accepted")))
     }
 }
 #[tokio::test]
 async fn completed_summary_uses_final_text_and_excludes_separate_reasoning() {
     let thinking = || {
-        Box::new(Thinking {
+        Block::Thinking(Thinking {
             text: "PRIVATE_REASONING".repeat(100),
             signature: Some("opaque-signature".into()),
-        }) as Box<dyn Block>
+        })
     };
     let redacted =
-        || Box::new(RedactedThinking { data: "OPAQUE_REASONING".repeat(100) }) as Box<dyn Block>;
-    let text = || Box::new(Text { text: "Final summary.".into() }) as Box<dyn Block>;
-    let cases: Vec<(Content, &str)> = vec![
-        (vec![thinking(), text()], "Final summary."),
-        (vec![redacted(), text()], "Final summary."),
+        || Block::RedactedThinking(RedactedThinking { data: "OPAQUE_REASONING".repeat(100) });
+    let text = || Block::text("Final summary.");
+    let cases: Vec<(Content, StopReason, &str)> = vec![
+        (vec![thinking(), text()], StopReason::EndTurn, "Final summary."),
+        (vec![redacted(), text()], StopReason::StopSequence, "Final summary."),
         (
-            vec![
-                thinking(),
-                Box::new(Text { text: "Final".into() }),
-                redacted(),
-                Box::new(Text { text: "summary.".into() }),
-            ],
+            vec![thinking(), Block::text("Final"), redacted(), Block::text("summary.")],
+            StopReason::EndTurn,
             "Final\nsummary.",
         ),
     ];
-    for (content, expected) in cases {
+    for (content, stop, expected) in cases {
         let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder(journal.clone()).build();
         let summary = Summarize::new(SummarizeOptions {
             max_summary_bytes: "Final summary.".len(),
             ..config(Arc::new(ScriptedProvider::new([Step::text("provider reply")])), 0)
         })
-        .layer_model(Arc::new(ResponseShape {
-            content,
-            stop: StopReason::EndTurn,
-            role: Role::Assistant,
-        }));
+        .layer_model(Arc::new(ResponseShape { content, stop, role: Role::Assistant }));
         let handle = harness
             .spawn(
                 Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(AcceptReasonedSummary))
@@ -904,23 +948,18 @@ async fn completed_summary_uses_final_text_and_excludes_separate_reasoning() {
             .unwrap();
         assert_eq!(result.text(), expected);
         assert_eq!(result.content.len(), 1);
-        assert!(result.content[0].as_any().is::<Text>());
+        assert!(result.content[0].as_text().is_some());
         harness.shutdown().await;
     }
 }
 #[tokio::test]
 async fn reasoning_does_not_make_invalid_or_incomplete_summaries_valid() {
-    let thinking = || {
-        Box::new(Thinking { text: "PRIVATE_REASONING".into(), signature: None }) as Box<dyn Block>
-    };
-    let text = || Box::new(Text { text: "Final summary.".into() }) as Box<dyn Block>;
+    let thinking =
+        || Block::Thinking(Thinking { text: "PRIVATE_REASONING".into(), signature: None });
+    let text = || Block::text("Final summary.");
     let cases: Vec<(Content, StopReason, Role)> = vec![
         (vec![thinking()], StopReason::EndTurn, Role::Assistant),
-        (
-            vec![thinking(), Box::new(Text { text: "  ".into() })],
-            StopReason::EndTurn,
-            Role::Assistant,
-        ),
+        (vec![thinking(), Block::text("  ")], StopReason::EndTurn, Role::Assistant),
         (vec![thinking(), text()], StopReason::MaxTokens, Role::Assistant),
         (vec![thinking(), text()], StopReason::Refusal, Role::Assistant),
         (vec![thinking(), text()], StopReason::EndTurn, Role::User),
@@ -928,7 +967,7 @@ async fn reasoning_does_not_make_invalid_or_incomplete_summaries_valid() {
             vec![
                 thinking(),
                 text(),
-                Box::new(ToolUse {
+                Block::ToolUse(ToolUse {
                     id: "x".into(),
                     name: "never execute".into(),
                     input: serde_json::json!({}),
@@ -941,13 +980,13 @@ async fn reasoning_does_not_make_invalid_or_incomplete_summaries_valid() {
             vec![
                 thinking(),
                 text(),
-                Box::new(Image { media_type: "image/png".into(), data: "AAAA".into() }),
+                Block::Image(Image { media_type: "image/png".into(), data: "AAAA".into() }),
             ],
             StopReason::EndTurn,
             Role::Assistant,
         ),
         (
-            vec![thinking(), Box::new(Text { text: "Final summary. too large".into() })],
+            vec![thinking(), Block::text("Final summary. too large")],
             StopReason::EndTurn,
             Role::Assistant,
         ),

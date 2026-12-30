@@ -22,7 +22,7 @@ use crate::subscription::Event;
 /// One journaled event. The journal assigns `seq` and `ts_millis` when it appends the event.
 ///
 /// An unknown event tag loads as [`Event::Unknown`]; any other malformed record is an error.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     /// Position in the journal: opaque and increasing within one journal, possibly with gaps,
     /// from no promised starting value.
@@ -61,15 +61,20 @@ impl Record {
 pub trait Journal: Send + Sync {
     /// Append `events` in order, assigning each the journal's next sequence number. Takes
     /// durable events only (see [`Event::is_durable`]); an implementation may fail with
-    /// [`Error::Journal`] for any other. A failed append may have persisted a prefix of `events`.
-    /// Once it returns `Ok`, `load` and `load_resume` include the events.
+    /// [`Error::Journal`] for any other. Every event it accepts must load again:
+    /// [`Event::to_json`] refuses the ones that would not. Once it returns `Ok`, `load` and
+    /// `load_resume` include the events.
+    ///
+    /// The events are kept together or not at all: whatever stops an append, a failure, a crash
+    /// or its future being dropped, the journal then holds all of `events` or none of them. An
+    /// implementation says when an append that failed may still have kept them.
     ///
     /// An [`AgentSpawned`](crate::event::AgentSpawned) with `resumed: false` starts a new agent.
-    /// When the journal already holds any record of that agent, the append fails with
-    /// [`Error::AlreadyJournaled`] and appends nothing. The check and the append are one step
-    /// with respect to every other append to the journal: of two appends starting the same
-    /// agent, at most one succeeds. A journal several processes share must make that hold across
-    /// them.
+    /// When the journal already holds any record of that agent, or an earlier one of `events`
+    /// belongs to it, the append fails with [`Error::AlreadyJournaled`] and appends nothing. The
+    /// check and the append are one step with respect to every other append to the journal: of two
+    /// appends starting the same agent, at most one succeeds. A journal several processes share
+    /// must make that hold across them.
     async fn append(&self, events: &[Arc<Event>]) -> Result<(), Error>;
 
     /// Every record of `agent`, in sequence order.

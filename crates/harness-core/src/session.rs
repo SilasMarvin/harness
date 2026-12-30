@@ -9,13 +9,12 @@ use tokio::task::JoinError;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+use crate::content::Block;
 use crate::content::Content;
 use crate::content::Message;
 use crate::content::Role;
-use crate::content::Text;
 use crate::content::ToolResult;
 use crate::content::ToolUse;
-use crate::content::clone_content;
 use crate::content::text_content;
 use crate::cx::Cx;
 use crate::error::CancelCause;
@@ -316,7 +315,7 @@ impl Session {
         let interrupted = !reported.is_empty();
         for note in reported {
             if let Some(note) = &note {
-                let message = Arc::new(Message::new(Role::User, clone_content(note)));
+                let message = Arc::new(Message::new(Role::User, note.clone()));
                 let event =
                     MessageAppended { agent, message: message.clone(), usage: None, stop: None };
                 events.push(Arc::new(event.into()));
@@ -405,7 +404,7 @@ impl Session {
             self.history[last].tool_uses().into_iter().cloned().collect();
         for message in &self.history[last + 1..] {
             for block in &message.content {
-                if let Some(result) = block.as_any().downcast_ref::<ToolResult>() {
+                if let Some(result) = block.as_tool_result() {
                     pending.retain(|tu| tu.id != result.id);
                 }
             }
@@ -426,7 +425,7 @@ impl Session {
             .iter()
             .take_while(|m| m.role != Role::Assistant)
             .flat_map(|m| &m.content)
-            .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
+            .filter_map(Block::as_tool_result)
             .collect();
         outcome
             .tool_uses()
@@ -795,7 +794,7 @@ impl Session {
             _ => "cancelled",
         };
         for call in unanswered {
-            let content: Content = vec![Box::new(Text { text: stopped.into() })];
+            let content: Content = vec![Block::text(stopped)];
             self.append_tool_result(call, content, true).await?;
         }
         Err(Error::Cancelled)
@@ -849,7 +848,7 @@ impl Session {
             agent: self.cx.agent_id(),
             tool_use: call.id.clone(),
             name: call.name.clone(),
-            content: clone_content(&content),
+            content: content.clone(),
             is_error,
             origin: ToolCallOrigin::Model,
         };

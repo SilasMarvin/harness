@@ -1,8 +1,33 @@
 //! A durable harness-core journal in SQLite that several processes can share and consumers can
 //! follow.
 //!
-//! Scans are inclusive, and cursors store the next sequence to process. Appends are atomic
-//! transactions, never partial batches.
+//! # What an append guarantees
+//!
+//! - **`Ok` means durable.** An append is one transaction, committed in WAL mode with `synchronous`
+//!   set to `FULL`, so its commit is synced before it returns.
+//! - **All or nothing.** If the process or the machine stops during an append, opening the database
+//!   again finds either all of its events or none of them.
+//! - **Failure keeps nothing.** An append that waits longer than `busy_timeout` for another
+//!   connection's lock fails too. The exception is a commit that fails while it is being synced,
+//!   which its error says: no journal sees its events, and the next append replaces them, but if
+//!   the database is closed or the machine stops before then, opening it again may find all of
+//!   them.
+//! - **Cancel-safe.** Once its future has been polled, an append completes even if the future is
+//!   dropped.
+//!
+//! An append refuses an event [`Event::to_json`] refuses, so what is written loads again. On Unix
+//! it also fails once the database file has been deleted or replaced.
+//!
+//! # The files
+//!
+//! While a journal is open the database is several files: the database, its `-wal`, which holds
+//! the newest records, and its `-shm`. Copy or move them only when every journal is closed. WAL
+//! mode needs all of a database's processes on one machine.
+//!
+//! Opening fails for a file that is not a database, and leaves it as it was. Opening a SQLite
+//! database that holds something else adds this journal's tables to it.
+//!
+//! # Several journals on one file
 //!
 //! Several journals, in this process or others, may append to one file, as long as each agent
 //! runs in one runtime at a time. A journal that appends an agent's `AgentSpawned` holds that
@@ -16,20 +41,31 @@
 //! holds a record of that agent. The check runs in the append's transaction, which holds the
 //! database's write lock, so of several journals in any processes starting one agent, exactly one
 //! succeeds. One that waits longer than its `busy_timeout` for the lock fails with
-//! [`Error::Journal`] instead, which says nothing about whether the agent was started.
+//! [`Error::Journal`] instead, which says nothing about whether another journal started the agent.
 //!
 //! A journal records the agents it holds in the database under an owner id, and holds an
 //! exclusive advisory lock on the owner file `<database>-owners/<id>.lock`. An agent is held while
-//! its owner's file is locked, so the operating system releases a crashed process's agents. Each
+//! its owner's file is locked, so the operating system releases a crashed process's agents. A
+//! deleted owner file reads as released, so leave them alone while journals are open. Each
 //! journal that has spawned an agent keeps one file open, however many agents it runs. On Unix an
 //! owner file is removed when its journal drops, or when a claim finds that its journal crashed;
 //! elsewhere it stays, one empty file per journal that spawned. Where the platform does not
 //! support file locks, appending an `AgentSpawned` fails, so no agent can be spawned.
 //!
-//! A failed commit can leave it unknown whether its batch landed: reopen the journal before
-//! retrying an append whose duplication matters. Reads fetch pages of at most 64 records and hold
-//! no transaction while a consumer waits. `load_resume` finds the newest context checkpoint by an
-//! index, so it reads nothing that checkpoint covers.
+//! # Reading and following
+//!
+//! Reads see committed records only. They fetch pages of at most 64 records and hold no
+//! transaction while a consumer waits; `load_resume` instead reads all it returns from one
+//! committed state, from the newest context checkpoint on, which it finds by an index. A record
+//! that does not load is an error naming its sequence, after the records before it, so a consumer
+//! can scan on from the next one.
+//!
+//! Scans are inclusive, and cursors store the next sequence to process. A journal learns of
+//! another process's commits by polling. A poll that fails, as when the database stays locked past
+//! `busy_timeout`, is reported on `head`, which ends every `tail`; start a new one at the next
+//! sequence.
+//!
+//! # Removing records
 //!
 //! Records are removed only on request. [`SqliteJournal::remove_superseded`] removes the messages,
 //! interrupts and checkpoints an agent's newest context checkpoint supersedes, and may run at any
@@ -40,6 +76,7 @@
 //! keep one complete, remove an agent's records only once that consumer's cursor is past them.
 //! Removed records' pages are reused by later appends; the file does not shrink.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
 use std::path::PathBuf;
@@ -59,12 +96,17 @@ use harness_core::Record;
 use harness_core::now_millis;
 use parking_lot::Mutex;
 use rusqlite::Connection;
+use rusqlite::ErrorCode;
+use rusqlite::OpenFlags;
 use rusqlite::OptionalExtension;
 use rusqlite::TransactionBehavior;
 use rusqlite::params;
 use tokio::sync::watch;
 
 const PAGE: usize = 64;
+
+/// The largest sequence the schema admits.
+const MAX_SEQ: u64 = i64::MAX as u64 - 1;
 
 struct Inner {
     db: Mutex<Connection>,
@@ -77,6 +119,8 @@ struct Inner {
 struct Owners {
     /// The database's canonical path.
     path: PathBuf,
+    /// Which file was there when the journal opened.
+    file: FileId,
     held: Mutex<Option<Owner>>,
 }
 
@@ -87,7 +131,19 @@ struct Owner {
 }
 
 impl Owners {
-    fn file(&self, id: &str) -> PathBuf {
+    /// Fails if the database is no longer the file at its path. SQLite goes on writing to a file
+    /// that has been deleted or replaced, and nothing written there would be found again.
+    fn check_in_place(&self) -> Result<(), Error> {
+        if file_id(&self.path).ok() == Some(self.file) {
+            return Ok(());
+        }
+        Err(error(format!(
+            "{}: the database file has been deleted or replaced; reopen the journal",
+            self.path.display()
+        )))
+    }
+
+    fn owner_file(&self, id: &str) -> PathBuf {
         let mut dir = self.path.clone().into_os_string();
         dir.push("-owners");
         PathBuf::from(dir).join(format!("{id}.lock"))
@@ -116,7 +172,7 @@ impl Owners {
             }
         }
         let id = uuid::Uuid::new_v4().to_string();
-        let path = self.file(&id);
+        let path = self.owner_file(&id);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(error)?;
         }
@@ -136,7 +192,7 @@ impl Owners {
                 self.path.display()
             ))
         })?;
-        let path = self.file(&id.to_string());
+        let path = self.owner_file(&id.to_string());
         let file = match File::options().write(true).open(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -276,9 +332,26 @@ impl Drop for Owners {
             // spawned meanwhile can share the lock a moment past the close, but only on the
             // removed file, which `alive` reads as released.
             #[cfg(unix)]
-            let _ = std::fs::remove_file(self.file(&owner.id));
+            let _ = std::fs::remove_file(self.owner_file(&owner.id));
             drop(owner.file);
         }
+    }
+}
+
+/// Tells a file from every other on Unix; the same for all files elsewhere.
+type FileId = (u64, u64);
+
+fn file_id(path: &Path) -> std::io::Result<FileId> {
+    let metadata = std::fs::metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        Ok((0, 0))
     }
 }
 
@@ -350,6 +423,26 @@ async fn run<T: Send + 'static>(
     .map_err(error)?
 }
 
+/// Puts `db` in WAL mode. Switching a database to it reports a lock another connection holds at
+/// once, without waiting for `busy_timeout`, so this waits here.
+fn use_wal(db: &Connection, busy_timeout: Duration) -> Result<(), Error> {
+    let started = std::time::Instant::now();
+    loop {
+        let mode = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0));
+        match mode {
+            Ok(mode) if mode == "wal" => return Ok(()),
+            Ok(_) => return Err(error("journal requires a file supporting WAL")),
+            Err(e)
+                if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && started.elapsed() < busy_timeout =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(error(e)),
+        }
+    }
+}
+
 impl SqliteJournal {
     /// Open a file-backed journal. WAL and FULL synchronous commits provide durability;
     /// another process's commits appear on `head` within `poll_interval` plus query time.
@@ -377,18 +470,18 @@ impl SqliteJournal {
             return Err(error("a file-backed journal is required"));
         }
         let (inner, owners) = tokio::task::spawn_blocking(move || {
-            let db = Connection::open(&path).map_err(error)?;
+            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let mut db = Connection::open_with_flags(&path, flags).map_err(error)?;
             // Owner files are found by path, so every way of naming the database, through a link
             // or relative to any directory, must find the same ones.
             let path = std::fs::canonicalize(&path).map_err(error)?;
             db.busy_timeout(busy_timeout).map_err(error)?;
-            let mode: String =
-                db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0)).map_err(error)?;
-            if mode != "wal" {
-                return Err(error("journal requires a file supporting WAL"));
-            }
+            use_wal(&db, busy_timeout)?;
             db.pragma_update(None, "synchronous", "FULL").map_err(error)?;
-            db.execute_batch(
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
+            tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS harness_records (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT CHECK(seq > 0 AND seq < 9223372036854775807),
                 agent TEXT NOT NULL, ts_millis INTEGER NOT NULL, event TEXT NOT NULL
@@ -403,8 +496,10 @@ impl SqliteJournal {
             );",
             )
             .map_err(error)?;
+            tx.commit().map_err(error)?;
             let (head, _) = watch::channel(Ok(head_of(&db)?));
-            let owners = Owners { path, held: Mutex::new(None) };
+            let file = file_id(&path).map_err(error)?;
+            let owners = Owners { path, file, held: Mutex::new(None) };
             Ok::<_, Error>((Arc::new(Inner { db: Mutex::new(db), head }), Arc::new(owners)))
         })
         .await
@@ -449,11 +544,16 @@ impl SqliteJournal {
 
     /// Remove the `MessageAppended`, `AgentInterrupted` and `ContextCheckpoint` records of `agent`
     /// that precede its newest `ContextCheckpoint`: the records that checkpoint supersedes.
-    /// Returns how many were removed; 0 when the agent has no checkpoint. Every other record is
-    /// kept, its `AgentSpawned`, `AgentFinished`, `ModelCallCompleted` and custom events
-    /// included, so [`history`](harness_core::history), [`is_open`](harness_core::is_open) and
-    /// `load_resume` return the same for the agent before and after, and a policy still reads
-    /// back what it recorded. Allowed while the agent runs.
+    /// Returns how many were removed; 0 when the agent has no checkpoint. Allowed while the agent
+    /// runs.
+    ///
+    /// Every other record is kept, its `AgentSpawned`, `AgentFinished`, `ModelCallCompleted` and
+    /// custom events included, so [`history`](harness_core::history),
+    /// [`is_open`](harness_core::is_open) and `load_resume` return the same for the agent before
+    /// and after, and a policy still reads back what it recorded. The user messages each run was
+    /// started with, those after an `AgentSpawned` and before anything the agent did, are kept
+    /// too: a policy that reads its records, as `harness-policies`' `Service` does, tells from
+    /// them that a run was given input.
     ///
     /// A reply journaled before model calls were journaled has no `ModelCallCompleted`: its usage
     /// is only on its `MessageAppended`. Removing such replies lowers what
@@ -461,66 +561,110 @@ impl SqliteJournal {
     pub async fn remove_superseded(&self, agent: AgentId) -> Result<u64, Error> {
         run(self.inner.clone(), move |_, db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
-            let removed = tx
-                .execute(
-                    "DELETE FROM harness_records WHERE agent = ?1
-                    AND seq < (SELECT MAX(seq) FROM harness_records WHERE agent = ?1
-                        AND json_extract(event, '$.event') = 'context_checkpoint')
-                    AND json_extract(event, '$.event')
-                        IN ('message_appended', 'interrupted', 'context_checkpoint')",
-                    [agent.to_string()],
-                )
-                .map_err(error)?;
+            let superseded = superseded(&tx, agent).map_err(error)?;
+            {
+                let mut delete =
+                    tx.prepare("DELETE FROM harness_records WHERE seq = ?1").map_err(error)?;
+                for seq in &superseded {
+                    delete.execute([seq]).map_err(error)?;
+                }
+            }
             tx.commit().map_err(error)?;
-            Ok(removed as u64)
+            Ok(superseded.len() as u64)
         })
         .await
     }
 
+    /// The records with sequences from `from` to the newest committed now, of `agent` or of all.
     fn records(
         &self,
         from: u64,
         agent: Option<AgentId>,
-        resume: bool,
     ) -> BoxStream<'static, Result<Record, Error>> {
-        let inner = self.inner.clone();
+        let (inner, path) = (self.inner.clone(), self.owners.path.clone());
         Box::pin(async_stream::try_stream! {
-            let (from, upper) = run(inner.clone(), move |_, db| {
-                if resume {
-                    db.query_row("SELECT COALESCE((SELECT MAX(seq) FROM harness_records
-                        WHERE agent = ?1 AND json_extract(event, '$.event') = 'context_checkpoint'), 0),
-                        (SELECT MAX(seq) FROM harness_records)", [agent.map(|a| a.to_string())],
-                        |r| Ok((r.get::<_, u64>(0)?, r.get::<_, Option<u64>>(1)?))).map_err(error)
-                } else { Ok((from, head_of(db)?)) }
-            }).await?;
-            if let Some(upper) = upper {
-                let mut next = from;
-                while next <= upper {
-                    let page = run(inner.clone(), move |_, db| {
-                        let sql = if agent.is_some() {
-                            "SELECT seq, ts_millis, event FROM harness_records WHERE seq >= ?1 AND seq <= ?2 AND agent = ?3 ORDER BY seq LIMIT ?4"
-                        } else {
-                            "SELECT seq, ts_millis, event FROM harness_records WHERE seq >= ?1 AND seq <= ?2 AND ?3 IS NULL ORDER BY seq LIMIT ?4"
-                        };
-                        let mut query = db.prepare(sql).map_err(error)?;
-                        let rows = query.query_map(params![next, upper, agent.map(|a| a.to_string()), PAGE], |row| {
-                            Ok((row.get::<_,u64>(0)?, row.get::<_,u64>(1)?, row.get::<_,String>(2)?))
-                        }).map_err(error)?;
-                        rows.map(|row| {
-                            let (seq, ts_millis, text) = row.map_err(error)?;
-                            let event: serde_json::Value = serde_json::from_str(&text).map_err(error)?;
-                            serde_json::from_value::<Record>(serde_json::json!({"seq":seq,"ts_millis":ts_millis,"event":event})).map_err(error)
-                        }).collect::<Result<Vec<_>, Error>>()
-                    }).await?;
-                    if page.is_empty() { break; }
-                    for record in page {
-                        next = record.seq + 1;
-                        yield record;
-                    }
+            let upper = run(inner.clone(), |_, db| head_of(db)).await?;
+            let mut next = Some(from);
+            while let (Some(first), Some(upper)) = (next, upper) && first <= upper {
+                let page = run(inner.clone(), move |_, db| {
+                    let filter = if agent.is_some() { "agent = ?3" } else { "?3 IS NULL" };
+                    let sql = format!(
+                        "SELECT seq, ts_millis, event FROM harness_records
+                        WHERE seq >= ?1 AND seq <= ?2 AND {filter} ORDER BY seq LIMIT ?4"
+                    );
+                    rows(db, &sql, params![first, upper, agent.map(|a| a.to_string()), PAGE])
+                })
+                .await?;
+                // Fewer than a page are the last ones.
+                next = page.get(PAGE - 1).and_then(|row| row.seq.checked_add(1));
+                for record in decode(page, &path).await? {
+                    yield record?;
                 }
             }
         })
     }
+}
+
+/// A row of `harness_records`, not yet decoded.
+struct Row {
+    seq: u64,
+    ts_millis: u64,
+    event: String,
+}
+
+fn rows(db: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Row>, Error> {
+    let mut query = db.prepare(sql).map_err(error)?;
+    let rows = query
+        .query_map(params, |row| {
+            Ok(Row { seq: row.get(0)?, ts_millis: row.get(1)?, event: row.get(2)? })
+        })
+        .map_err(error)?;
+    rows.collect::<Result<_, _>>().map_err(error)
+}
+
+/// The records `rows` hold. One that does not decode is an error naming it, in its place. Takes the
+/// database's path and not the journal's `Owners`, which a stream must not keep alive.
+async fn decode(rows: Vec<Row>, path: &Path) -> Result<Vec<Result<Record, Error>>, Error> {
+    let path = path.to_path_buf();
+    let decode = move |Row { seq, ts_millis, event }| match Event::from_json(&event) {
+        Ok(event) => Ok(Record { seq, ts_millis, event: Arc::new(event) }),
+        Err(e) => Err(error(format!("{}: record {seq}: {e}", path.display()))),
+    };
+    tokio::task::spawn_blocking(move || rows.into_iter().map(decode).collect()).await.map_err(error)
+}
+
+/// The sequences of the records of `agent` that [`SqliteJournal::remove_superseded`] removes.
+fn superseded(tx: &rusqlite::Transaction<'_>, agent: AgentId) -> rusqlite::Result<Vec<u64>> {
+    let mut query = tx.prepare(
+        "SELECT seq, json_extract(event, '$.event'), json_extract(event, '$.message.role')
+        FROM harness_records WHERE agent = ?1
+        AND seq < (SELECT MAX(seq) FROM harness_records WHERE agent = ?1
+            AND json_extract(event, '$.event') = 'context_checkpoint')
+        ORDER BY seq",
+    )?;
+    let mut rows = query.query([agent.to_string()])?;
+    let mut superseded = Vec::new();
+    // Whether every record since the latest `AgentSpawned` is one the spawn itself journaled.
+    let mut starting = false;
+    while let Some(row) = rows.next()? {
+        let (tag, role): (String, Option<String>) = (row.get(1)?, row.get(2)?);
+        let remove = match (tag.as_str(), role.as_deref()) {
+            ("message_appended", Some("user")) => !starting,
+            ("message_appended", Some("assistant")) => {
+                starting = false;
+                true
+            }
+            ("message_appended" | "interrupted" | "context_checkpoint", _) => true,
+            (tag, _) => {
+                starting = tag == "agent_spawned";
+                false
+            }
+        };
+        if remove {
+            superseded.push(row.get(0)?);
+        }
+    }
+    Ok(superseded)
 }
 
 async fn poll(weak: Weak<Inner>, interval: Duration) {
@@ -541,10 +685,17 @@ async fn poll(weak: Weak<Inner>, interval: Duration) {
 
 #[async_trait]
 impl Journal for SqliteJournal {
+    /// See the [crate docs](crate#what-an-append-guarantees) for what this guarantees.
+    ///
+    /// Fails with [`Error::Journal`], appending nothing, for an event that is not durable, that
+    /// belongs to no agent, or that [`Event::to_json`] refuses, for an `AgentSpawned` or
+    /// `AgentFinished` of an agent another journal holds, and once the largest sequence number is
+    /// taken.
     async fn append(&self, events: &[Arc<Event>]) -> Result<(), Error> {
         let mut spawned = Vec::new();
         let mut started = Vec::new();
         let mut finished = Vec::new();
+        let mut earlier = HashSet::new();
         let events = events
             .iter()
             .map(|event| {
@@ -557,13 +708,17 @@ impl Journal for SqliteJournal {
                     Event::AgentSpawned(event) => {
                         spawned.push(agent);
                         if !event.resumed {
+                            if earlier.contains(&agent) {
+                                return Err(Error::AlreadyJournaled(agent));
+                            }
                             started.push(agent);
                         }
                     }
                     Event::AgentFinished(_) => finished.push(agent),
                     _ => {}
                 }
-                Ok((agent.to_string(), serde_json::to_string(event.as_ref()).map_err(error)?))
+                earlier.insert(agent);
+                Ok((agent.to_string(), event.to_json()?))
             })
             .collect::<Result<Vec<_>, Error>>()?;
         if events.is_empty() {
@@ -571,6 +726,7 @@ impl Journal for SqliteJournal {
         }
         let owners = self.owners.clone();
         run(self.inner.clone(), move |inner, db| {
+            owners.check_in_place()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
             for agent in started {
                 if has_records(&tx, agent)? {
@@ -579,7 +735,12 @@ impl Journal for SqliteJournal {
             }
             owners.update(&tx, &spawned, &finished)?;
             let committed = insert(&tx, events)?;
-            tx.commit().map_err(error)?;
+            tx.commit().map_err(|e| {
+                error(format!(
+                    "{}: commit failed, and opening the journal again may find its events: {e}",
+                    owners.path.display()
+                ))
+            })?;
             publish(inner, Ok(Some(committed)));
             Ok(())
         })
@@ -587,11 +748,29 @@ impl Journal for SqliteJournal {
     }
 
     fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>> {
-        self.records(0, Some(agent), false)
+        self.records(0, Some(agent))
     }
 
     fn load_resume(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>> {
-        self.records(0, Some(agent), true)
+        let (inner, path) = (self.inner.clone(), self.owners.path.clone());
+        Box::pin(async_stream::try_stream! {
+            // One statement reads one committed state: the checkpoint it finds cannot be removed
+            // before the records after it are read.
+            let resume = run(inner, move |_, db| {
+                rows(
+                    db,
+                    "SELECT seq, ts_millis, event FROM harness_records WHERE agent = ?1
+                    AND seq >= COALESCE((SELECT MAX(seq) FROM harness_records WHERE agent = ?1
+                        AND json_extract(event, '$.event') = 'context_checkpoint'), 0)
+                    ORDER BY seq",
+                    [agent.to_string()],
+                )
+            })
+            .await?;
+            for record in decode(resume, &path).await? {
+                yield record?;
+            }
+        })
     }
 
     fn agents(&self) -> BoxStream<'static, Result<AgentId, Error>> {
@@ -613,6 +792,10 @@ impl Journal for SqliteJournal {
 
 /// Insert `events`, as `(agent, event JSON)` pairs, in `tx`. Returns the last sequence.
 fn insert(tx: &rusqlite::Transaction<'_>, events: Vec<(String, String)>) -> Result<u64, Error> {
+    let head = head_of(tx)?.unwrap_or(0);
+    if head.checked_add(events.len() as u64).is_none_or(|last| last > MAX_SEQ) {
+        return Err(error("no sequence numbers are left"));
+    }
     let timestamp = now_millis();
     for (agent, event) in events {
         tx.execute(
@@ -626,7 +809,7 @@ fn insert(tx: &rusqlite::Transaction<'_>, events: Vec<(String, String)>) -> Resu
 
 impl JournalRead for SqliteJournal {
     fn scan(&self, from_seq: u64) -> BoxStream<'static, Result<Record, Error>> {
-        self.records(from_seq, None, false)
+        self.records(from_seq, None)
     }
     fn head(&self) -> watch::Receiver<Result<Option<u64>, Error>> {
         self.inner.head.subscribe()

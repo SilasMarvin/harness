@@ -6,8 +6,10 @@
 
 use std::sync::Arc;
 
+use futures::FutureExt;
 use futures::stream::StreamExt;
 use futures::stream::{self};
+use harness_core::Block;
 use harness_core::Delta;
 use harness_core::Image;
 use harness_core::Message;
@@ -17,16 +19,16 @@ use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::RedactedThinking;
 use harness_core::Role;
-use harness_core::Text;
 use harness_core::Thinking;
 use harness_core::ToolChoice;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolUse;
+use harness_provider_http::Reader;
 use serde_json::json;
 
 use crate::OpenAI;
-use crate::streaming::assemble;
+use crate::streaming::Reply;
 use crate::wire::AssistantContent;
 use crate::wire::ContentPart;
 use crate::wire::ImageUrlRef;
@@ -70,13 +72,8 @@ fn request(messages: Vec<Arc<Message>>) -> ModelRequest {
     }
 }
 
-fn sse(data: &str) -> eventsource_stream::Event {
-    eventsource_stream::Event {
-        event: String::new(),
-        data: data.to_string(),
-        id: String::new(),
-        retry: None,
-    }
+fn sse(data: &str) -> String {
+    data.to_string()
 }
 
 /// Every `Delta::ToolInput` in `events`, as (tool use, name, json).
@@ -103,7 +100,7 @@ async fn tool_input_deltas_skip_empty_fragments() {
         ),
         sse("[DONE]"),
     ];
-    let received: Vec<_> = assemble(sse_stream(events)).collect().await;
+    let received: Vec<_> = assemble(events).collect().await;
     assert_eq!(tool_input_deltas(&received), [("t".into(), "echo".into(), "{}".into())]);
     assert!(matches!(received.last(), Some(ProviderEvent::Done { .. })));
 }
@@ -119,7 +116,7 @@ async fn tool_input_that_arrives_before_the_name_streams_once_the_name_is_known(
         ),
         sse("[DONE]"),
     ];
-    let received: Vec<_> = assemble(sse_stream(events)).collect().await;
+    let received: Vec<_> = assemble(events).collect().await;
     assert_eq!(tool_input_deltas(&received), [("t".into(), "echo".into(), r#"{"text":1}"#.into())]);
 }
 
@@ -134,14 +131,19 @@ async fn tool_input_that_arrives_before_the_id_streams_once_the_id_is_known() {
         ),
         sse("[DONE]"),
     ];
-    let received: Vec<_> = assemble(sse_stream(events)).collect().await;
+    let received: Vec<_> = assemble(events).collect().await;
     assert_eq!(tool_input_deltas(&received), [("t".into(), "echo".into(), r#"{"text":1}"#.into())]);
 }
 
-fn sse_stream(
-    events: Vec<eventsource_stream::Event>,
-) -> impl futures::Stream<Item = Result<eventsource_stream::Event, harness_core::ProviderError>> {
-    stream::iter(events.into_iter().map(Ok))
+/// What the provider reads from a response whose events hold `events`.
+fn assemble(events: Vec<String>) -> stream::Iter<std::vec::IntoIter<ProviderEvent>> {
+    let mut reader = Reader::new(Reply::default());
+    let mut out = Vec::new();
+    for data in events {
+        out.extend(reader.feed(format!("data: {data}\n\n").as_bytes()));
+    }
+    out.extend(reader.end());
+    stream::iter(out)
 }
 
 #[test]
@@ -297,12 +299,10 @@ fn user_and_assistant_messages_emit_one_object_each() {
 #[test]
 fn single_tool_result_message_emits_one_flat_object() {
     let p = provider();
-    let tr = ToolResult {
-        id: "c1".into(),
-        content: vec![Box::new(Text { text: "echoed: ping".into() })],
-        is_error: false,
-    };
-    let req = request(vec![Arc::new(Message { role: Role::Tool, content: vec![Box::new(tr)] })]);
+    let tr =
+        ToolResult { id: "c1".into(), content: vec![Block::text("echoed: ping")], is_error: false };
+    let req =
+        request(vec![Arc::new(Message { role: Role::Tool, content: vec![Block::ToolResult(tr)] })]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
     let msgs = v["messages"].as_array().expect("messages is array");
@@ -318,19 +318,11 @@ fn single_tool_result_message_emits_one_flat_object() {
 #[test]
 fn multi_tool_result_message_emits_one_object_per_result() {
     let p = provider();
-    let t1 = ToolResult {
-        id: "a".into(),
-        content: vec![Box::new(Text { text: "first".into() })],
-        is_error: false,
-    };
-    let t2 = ToolResult {
-        id: "b".into(),
-        content: vec![Box::new(Text { text: "second".into() })],
-        is_error: true,
-    };
+    let t1 = ToolResult { id: "a".into(), content: vec![Block::text("first")], is_error: false };
+    let t2 = ToolResult { id: "b".into(), content: vec![Block::text("second")], is_error: true };
     let req = request(vec![Arc::new(Message {
         role: Role::Tool,
-        content: vec![Box::new(t1), Box::new(t2)],
+        content: vec![Block::ToolResult(t1), Block::ToolResult(t2)],
     })]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
@@ -347,8 +339,10 @@ fn multi_tool_result_message_emits_one_object_per_result() {
 fn assistant_tool_use_splits_content_and_tool_calls() {
     let p = provider();
     let tu = ToolUse { id: "c1".into(), name: "echo".into(), input: json!({"text": "ping"}) };
-    let req =
-        request(vec![Arc::new(Message { role: Role::Assistant, content: vec![Box::new(tu)] })]);
+    let req = request(vec![Arc::new(Message {
+        role: Role::Assistant,
+        content: vec![Block::ToolUse(tu)],
+    })]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
     let entry = &v["messages"][0];
@@ -388,10 +382,10 @@ fn assistant_thinking_is_sent_as_reasoning_content() {
     let req = request(vec![message(
         Role::Assistant,
         vec![
-            Box::new(Thinking { text: "First, ".into(), signature: None }),
-            Box::new(Thinking { text: "check the weather.".into(), signature: None }),
-            Box::new(Text { text: "Checking.".into() }),
-            Box::new(ToolUse { id: "c1".into(), name: "echo".into(), input: json!({}) }),
+            Block::Thinking(Thinking { text: "First, ".into(), signature: None }),
+            Block::Thinking(Thinking { text: "check the weather.".into(), signature: None }),
+            Block::text("Checking."),
+            Block::ToolUse(ToolUse { id: "c1".into(), name: "echo".into(), input: json!({}) }),
         ],
     )]);
     let v = serde_json::to_value(p.build_wire(&req).unwrap()).unwrap();
@@ -415,8 +409,8 @@ fn user_image_emits_image_url_data_block() {
     let req = request(vec![Arc::new(Message {
         role: Role::User,
         content: vec![
-            Box::new(Text { text: "what is in this image?".into() }),
-            Box::new(Image { media_type: "image/png".into(), data: "AAAA".into() }),
+            Block::text("what is in this image?"),
+            Block::Image(Image { media_type: "image/png".into(), data: "AAAA".into() }),
         ],
     })]);
     let wire = p.build_wire(&req).unwrap();
@@ -433,12 +427,10 @@ fn user_image_emits_image_url_data_block() {
 #[test]
 fn text_only_tool_result_keeps_string_content() {
     let p = provider();
-    let tr = ToolResult {
-        id: "c1".into(),
-        content: vec![Box::new(Text { text: "echoed: ping".into() })],
-        is_error: false,
-    };
-    let req = request(vec![Arc::new(Message { role: Role::Tool, content: vec![Box::new(tr)] })]);
+    let tr =
+        ToolResult { id: "c1".into(), content: vec![Block::text("echoed: ping")], is_error: false };
+    let req =
+        request(vec![Arc::new(Message { role: Role::Tool, content: vec![Block::ToolResult(tr)] })]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
     let entry = &v["messages"][0];
@@ -450,10 +442,13 @@ fn text_only_tool_result_keeps_string_content() {
 fn json_tool_result_is_sent_as_its_json_text() {
     let tr = ToolResult {
         id: "c1".into(),
-        content: vec![Box::new(harness_core::Json { value: serde_json::json!({"sum": 5}) })],
+        content: vec![harness_core::Block::Json(harness_core::Json {
+            value: serde_json::json!({"sum": 5}),
+        })],
         is_error: false,
     };
-    let req = request(vec![Arc::new(Message { role: Role::Tool, content: vec![Box::new(tr)] })]);
+    let req =
+        request(vec![Arc::new(Message { role: Role::Tool, content: vec![Block::ToolResult(tr)] })]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     assert_eq!(v["messages"][0]["content"], r#"{"sum":5}"#);
 }
@@ -464,12 +459,13 @@ fn multimodal_tool_result_emits_array_content() {
     let tr = ToolResult {
         id: "c1".into(),
         content: vec![
-            Box::new(Text { text: "see attached".into() }),
-            Box::new(Image { media_type: "image/png".into(), data: "BBBB".into() }),
+            Block::text("see attached"),
+            Block::Image(Image { media_type: "image/png".into(), data: "BBBB".into() }),
         ],
         is_error: false,
     };
-    let req = request(vec![Arc::new(Message { role: Role::Tool, content: vec![Box::new(tr)] })]);
+    let req =
+        request(vec![Arc::new(Message { role: Role::Tool, content: vec![Block::ToolResult(tr)] })]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
     let entry = &v["messages"][0];
@@ -546,7 +542,7 @@ async fn assembler_emits_text_deltas_and_done() {
         sse(r#"[DONE]"#),
     ];
 
-    let mut s = std::pin::pin!(assemble(sse_stream(chunks)));
+    let mut s = std::pin::pin!(assemble(chunks));
     let mut text = String::new();
     let mut done = None;
     while let Some(ev) = s.next().await {
@@ -579,12 +575,12 @@ async fn assembler_accepts_null_fields() {
         ),
         sse(r#"[DONE]"#),
     ];
-    let events: Vec<ProviderEvent> = assemble(sse_stream(chunks)).collect().await;
+    let events: Vec<ProviderEvent> = assemble(chunks).collect().await;
     assert!(matches!(&events[0], ProviderEvent::Delta(Delta::Text(t)) if t == "Hi"));
     let Some(ProviderEvent::Done { content, usage, .. }) = events.last() else {
         panic!("expected Done last: {events:?}");
     };
-    let tool_use = content[1].as_any().downcast_ref::<ToolUse>().expect("tool_use block");
+    let tool_use = content[1].as_tool_use().expect("tool_use block");
     assert_eq!(tool_use.name, "echo");
     assert_eq!((usage.input_tokens, usage.output_tokens), (5, 0));
 }
@@ -609,7 +605,7 @@ async fn assembler_streams_reasoning_and_puts_thinking_first() {
         sse(r#"{"id":"x","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#),
         sse("[DONE]"),
     ];
-    let mut s = std::pin::pin!(assemble(sse_stream(chunks)));
+    let mut s = std::pin::pin!(assemble(chunks));
     let mut thinking_deltas = Vec::new();
     let mut text_deltas = Vec::new();
     let mut done = None;
@@ -627,11 +623,11 @@ async fn assembler_streams_reasoning_and_puts_thinking_first() {
     let (content, stop) = done.expect("Done event");
     assert_eq!(stop, StopReason::ToolUse);
     assert_eq!(content.len(), 3);
-    let thinking = content[0].as_any().downcast_ref::<Thinking>().expect("thinking first");
+    let thinking = content[0].as_thinking().expect("thinking first");
     assert_eq!(thinking.text, "Let me think.");
     assert_eq!(thinking.signature, None);
-    assert_eq!(content[1].as_any().downcast_ref::<Text>().expect("text").text, "Answer");
-    assert_eq!(content[2].as_any().downcast_ref::<ToolUse>().expect("tool use").id, "call_1");
+    assert_eq!(content[1].as_text().expect("text").text, "Answer");
+    assert_eq!(content[2].as_tool_use().expect("tool use").id, "call_1");
 }
 
 #[tokio::test]
@@ -652,7 +648,7 @@ async fn assembler_stitches_partial_tool_call_args() {
         sse(r#"[DONE]"#),
     ];
 
-    let received: Vec<_> = assemble(sse_stream(chunks)).collect().await;
+    let received: Vec<_> = assemble(chunks).collect().await;
     assert_eq!(
         tool_input_deltas(&received),
         [
@@ -665,7 +661,7 @@ async fn assembler_stitches_partial_tool_call_args() {
     };
     assert_eq!(stop, StopReason::ToolUse);
     assert_eq!(content.len(), 1);
-    let tu = content[0].as_any().downcast_ref::<ToolUse>().expect("tool_use block");
+    let tu = content[0].as_tool_use().expect("tool_use block");
     assert_eq!(tu.id, "call_1");
     assert_eq!(tu.name, "get_weather");
     assert_eq!(tu.input, json!({"location": "NYC"}));
@@ -682,7 +678,7 @@ async fn assembler_preserves_usage_when_provider_sends_it() {
         ),
         sse(r#"[DONE]"#),
     ];
-    let mut s = std::pin::pin!(assemble(sse_stream(chunks)));
+    let mut s = std::pin::pin!(assemble(chunks));
     let mut usage = None;
     while let Some(ev) = s.next().await {
         if let ProviderEvent::Done { usage: u, .. } = ev {
@@ -710,7 +706,7 @@ async fn assembler_handles_multiple_tool_calls_in_one_completion() {
         sse(r#"{"id":"x","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#),
         sse(r#"[DONE]"#),
     ];
-    let received: Vec<_> = assemble(sse_stream(chunks)).collect().await;
+    let received: Vec<_> = assemble(chunks).collect().await;
     assert_eq!(
         tool_input_deltas(&received),
         [
@@ -723,8 +719,8 @@ async fn assembler_handles_multiple_tool_calls_in_one_completion() {
     };
     assert_eq!(stop, StopReason::ToolUse);
     assert_eq!(content.len(), 2);
-    let a = content[0].as_any().downcast_ref::<ToolUse>().unwrap();
-    let b = content[1].as_any().downcast_ref::<ToolUse>().unwrap();
+    let a = content[0].as_tool_use().unwrap();
+    let b = content[1].as_tool_use().unwrap();
     assert_eq!(a.id, "call_a");
     assert_eq!(a.name, "f1");
     assert_eq!(b.id, "call_b");
@@ -735,7 +731,7 @@ async fn assembler_handles_multiple_tool_calls_in_one_completion() {
 #[tokio::test]
 async fn assembler_yields_error_on_malformed_chunk() {
     let chunks = vec![sse("not json")];
-    let mut s = std::pin::pin!(assemble(sse_stream(chunks)));
+    let mut s = std::pin::pin!(assemble(chunks));
     let mut got = None;
     while let Some(ev) = s.next().await {
         if let ProviderEvent::Error(e) = ev {
@@ -746,18 +742,9 @@ async fn assembler_yields_error_on_malformed_chunk() {
     assert_eq!(got.expect("expected Error for malformed chunk").kind, ProviderErrorKind::Stream);
 }
 
-/// A block type no provider knows.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct Custom;
-
-#[typetag::serde(name = "openai_test_custom")]
-impl harness_core::Block for Custom {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-    fn clone_box(&self) -> Box<dyn harness_core::Block> {
-        Box::new(self.clone())
-    }
+/// An application's block, which no provider knows.
+fn custom() -> Block {
+    Block::Custom(harness_core::Custom::new("test.custom", json!({})).unwrap())
 }
 
 fn message(role: Role, content: harness_core::Content) -> Arc<Message> {
@@ -779,7 +766,7 @@ fn every_role_maps_to_its_wire_role() {
         Arc::new(Message::assistant("hello")),
         Arc::new(Message::tool_results(vec![ToolResult {
             id: "c1".into(),
-            content: vec![Box::new(Text { text: "ok".into() })],
+            content: vec![Block::text("ok")],
             is_error: false,
         }])),
     ]);
@@ -814,27 +801,27 @@ fn request_without_stream_usage_sends_no_stream_options() {
 fn signed_and_redacted_thinking_are_unsupported() {
     let thinking = Thinking { text: "hmm".into(), signature: Some("sig".into()) };
     assert_unsupported(
-        vec![message(Role::Assistant, vec![Box::new(thinking)])],
+        vec![message(Role::Assistant, vec![Block::Thinking(thinking)])],
         "signed `thinking`",
     );
     let redacted = RedactedThinking { data: "x".into() };
     assert_unsupported(
-        vec![message(Role::Assistant, vec![Box::new(redacted)])],
+        vec![message(Role::Assistant, vec![Block::RedactedThinking(redacted)])],
         "`redacted_thinking`",
     );
 }
 
 #[test]
 fn unknown_block_is_unsupported() {
-    assert_unsupported(vec![message(Role::User, vec![Box::new(Custom)])], "`openai_test_custom`");
+    assert_unsupported(vec![message(Role::User, vec![custom()])], "`test.custom`");
 }
 
 #[test]
 fn non_media_tool_result_block_is_unsupported() {
     let nested = ToolUse { id: "x".into(), name: "y".into(), input: json!({}) };
-    let tr = ToolResult { id: "c1".into(), content: vec![Box::new(nested)], is_error: false };
+    let tr = ToolResult { id: "c1".into(), content: vec![Block::ToolUse(nested)], is_error: false };
     assert_unsupported(
-        vec![message(Role::Tool, vec![Box::new(tr)])],
+        vec![message(Role::Tool, vec![Block::ToolResult(tr)])],
         "`tool_use` block in a tool result message",
     );
 }
@@ -842,7 +829,7 @@ fn non_media_tool_result_block_is_unsupported() {
 #[test]
 fn non_tool_result_block_in_tool_message_is_unsupported() {
     assert_unsupported(
-        vec![message(Role::Tool, vec![Box::new(Text { text: "loose".into() })])],
+        vec![message(Role::Tool, vec![Block::text("loose")])],
         "`text` block in a tool message",
     );
 }
@@ -850,14 +837,17 @@ fn non_tool_result_block_in_tool_message_is_unsupported() {
 #[test]
 fn tool_use_outside_assistant_is_unsupported() {
     let tu = ToolUse { id: "x".into(), name: "y".into(), input: json!({}) };
-    assert_unsupported(vec![message(Role::User, vec![Box::new(tu)])], "`tool_use` block in a user");
+    assert_unsupported(
+        vec![message(Role::User, vec![Block::ToolUse(tu)])],
+        "`tool_use` block in a user",
+    );
 }
 
 #[test]
 fn non_text_system_block_is_unsupported() {
     let img = Image { media_type: "image/png".into(), data: "AAAA".into() };
     assert_unsupported(
-        vec![message(Role::System, vec![Box::new(img)])],
+        vec![message(Role::System, vec![Block::Image(img)])],
         "`image` block in a system",
     );
 }
@@ -868,7 +858,7 @@ async fn unsupported_request_errors_without_sending() {
 
     // Nothing listens on port 1: a request that reached the network would fail with `Transport`.
     let p = provider_at("http://127.0.0.1:1");
-    let mut s = p.complete(request(vec![message(Role::User, vec![Box::new(Custom)])]));
+    let mut s = p.complete(request(vec![message(Role::User, vec![custom()])]));
     match s.next().await {
         Some(ProviderEvent::Error(e)) => assert_eq!(e.kind, ProviderErrorKind::Unsupported),
         other => panic!("expected Unsupported error, got {other:?}"),
@@ -900,9 +890,9 @@ async fn http_error_includes_status_and_response_body() {
 }
 
 async fn assemble_result(
-    chunks: Vec<eventsource_stream::Event>,
+    chunks: Vec<String>,
 ) -> Result<harness_core::StopReason, harness_core::ProviderError> {
-    assemble_result_from(sse_stream(chunks)).await
+    assemble_result_from(assemble(chunks)).await
 }
 
 #[tokio::test]
@@ -954,7 +944,7 @@ async fn assembler_classifies_in_stream_errors() {
         (r#"{"message":"m","code":503}"#, ProviderErrorKind::Overloaded),
         (r#"{"message":"m","type":"invalid_request_error"}"#, ProviderErrorKind::InvalidRequest),
         (r#"{"message":"m","code":"invalid_api_key"}"#, ProviderErrorKind::Auth),
-        (r#"{"message":"m","code":"insufficient_quota"}"#, ProviderErrorKind::Stream),
+        (r#"{"message":"m","code":"insufficient_quota"}"#, ProviderErrorKind::Other),
         (r#""bare string""#, ProviderErrorKind::Stream),
     ] {
         let chunk = format!(r#"{{"error":{error}}}"#);
@@ -975,12 +965,12 @@ async fn in_stream_error_code_takes_precedence_over_type() {
 fn error_tool_result_is_prefixed_once() {
     let tr = ToolResult {
         id: "c1".into(),
-        content: vec![Box::new(Text { text: "boom".into() }), Box::new(Text { text: "!".into() })],
+        content: vec![Block::text("boom"), Block::text("!")],
         is_error: true,
     };
-    let req = request(vec![message(Role::Tool, vec![Box::new(tr)])]);
+    let req = request(vec![message(Role::Tool, vec![Block::ToolResult(tr)])]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
-    assert_eq!(v["messages"][0]["content"], "Error: boom!");
+    assert_eq!(v["messages"][0]["content"], "Error: boom\n!");
 }
 
 #[test]
@@ -988,12 +978,12 @@ fn error_tool_result_with_image_gets_a_leading_error_part() {
     let tr = ToolResult {
         id: "c1".into(),
         content: vec![
-            Box::new(Text { text: "see".into() }),
-            Box::new(Image { media_type: "image/png".into(), data: "AAAA".into() }),
+            Block::text("see"),
+            Block::Image(Image { media_type: "image/png".into(), data: "AAAA".into() }),
         ],
         is_error: true,
     };
-    let req = request(vec![message(Role::Tool, vec![Box::new(tr)])]);
+    let req = request(vec![message(Role::Tool, vec![Block::ToolResult(tr)])]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     let parts = v["messages"][0]["content"].as_array().expect("parts");
     assert_eq!(parts.len(), 3);
@@ -1016,7 +1006,7 @@ async fn assembler_keeps_refusal_text_and_stops_with_refusal() {
         sse(r#"{"id":"x","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#),
         sse("[DONE]"),
     ];
-    let mut s = std::pin::pin!(assemble(sse_stream(chunks)));
+    let mut s = std::pin::pin!(assemble(chunks));
     let mut deltas = String::new();
     let mut done = None;
     while let Some(ev) = s.next().await {
@@ -1032,32 +1022,13 @@ async fn assembler_keeps_refusal_text_and_stops_with_refusal() {
     assert_eq!(deltas, "I can't help.");
     assert_eq!(stop, StopReason::Refusal);
     assert_eq!(content.len(), 1);
-    assert_eq!(content[0].as_any().downcast_ref::<Text>().expect("text").text, "I can't help.");
-}
-
-#[test]
-fn sse_transport_errors_are_retryable_transport_and_parse_errors_are_stream() {
-    use eventsource_stream::EventStreamError;
-
-    let err = crate::sse_error(EventStreamError::Transport("connection reset"));
-    assert_eq!((err.kind, err.is_retryable()), (ProviderErrorKind::Transport, true));
-
-    let utf8 = String::from_utf8(vec![0xff]).unwrap_err();
-    let err = crate::sse_error(EventStreamError::<&str>::Utf8(utf8));
-    assert_eq!((err.kind, err.is_retryable()), (ProviderErrorKind::Stream, false));
-}
-
-#[tokio::test]
-async fn assembler_passes_classified_sse_errors_through() {
-    let events = futures::stream::iter(vec![Err(harness_core::ProviderError::transport("reset"))]);
-    let err = assemble_result_from(events).await.unwrap_err();
-    assert_eq!(err.kind, ProviderErrorKind::Transport);
+    assert_eq!(content[0].as_text().expect("text").text, "I can't help.");
 }
 
 async fn assemble_result_from(
-    events: impl futures::Stream<Item = Result<eventsource_stream::Event, harness_core::ProviderError>>,
+    events: impl futures::Stream<Item = ProviderEvent>,
 ) -> Result<harness_core::StopReason, harness_core::ProviderError> {
-    let mut s = std::pin::pin!(assemble(events));
+    let mut s = std::pin::pin!(events);
     while let Some(ev) = s.next().await {
         match ev {
             ProviderEvent::Done { stop, .. } => return Ok(stop),
@@ -1068,7 +1039,7 @@ async fn assemble_result_from(
     panic!("stream ended without Done or Error");
 }
 
-fn tool_call_chunks(id: Option<&str>, arguments: &str) -> Vec<eventsource_stream::Event> {
+fn tool_call_chunks(id: Option<&str>, arguments: &str) -> Vec<String> {
     let call = match id {
         Some(id) => json!({"index": 0, "id": id, "type": "function",
                            "function": {"name": "echo", "arguments": arguments}}),
@@ -1081,13 +1052,13 @@ fn tool_call_chunks(id: Option<&str>, arguments: &str) -> Vec<eventsource_stream
 }
 
 async fn assembled_tool_input(
-    chunks: Vec<eventsource_stream::Event>,
+    chunks: Vec<String>,
 ) -> Result<serde_json::Value, harness_core::ProviderError> {
-    let mut s = std::pin::pin!(assemble(sse_stream(chunks)));
+    let mut s = std::pin::pin!(assemble(chunks));
     while let Some(ev) = s.next().await {
         match ev {
             ProviderEvent::Done { content, .. } => {
-                let tu = content[0].as_any().downcast_ref::<ToolUse>().expect("tool_use block");
+                let tu = content[0].as_tool_use().expect("tool_use block");
                 return Ok(tu.input.clone());
             }
             ProviderEvent::Error(e) => return Err(e),
@@ -1098,11 +1069,237 @@ async fn assembled_tool_input(
 }
 
 #[tokio::test]
-async fn assembler_keeps_arguments_that_are_not_an_object_as_the_raw_string() {
+async fn finished_arguments_that_are_not_an_object_are_kept_as_their_text() {
     for raw in [r#"{"text": "unterminated"#, "[1, 2]", "\"just a string\""] {
         let input = assembled_tool_input(tool_call_chunks(Some("c1"), raw)).await.unwrap();
-        assert_eq!(input, json!(raw), "{raw}");
+        assert_eq!(input, json!(raw));
+
+        let tu = ToolUse { id: "c1".into(), name: "echo".into(), input };
+        let req = request(vec![message(Role::Assistant, vec![Block::ToolUse(tu)])]);
+        let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+        let sent = v["messages"][0]["tool_calls"][0]["function"]["arguments"].as_str().unwrap();
+        let sent: serde_json::Value = serde_json::from_str(sent).unwrap();
+        assert_eq!(sent, json!({"raw_arguments": raw}));
     }
+}
+
+#[tokio::test]
+async fn the_default_client_follows_no_redirect() {
+    use harness_core::Provider;
+
+    let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = format!("http://{}", other.local_addr().unwrap());
+    let (url, server) =
+        harness_testing::serve_once(&format!("307 Moved\r\nlocation: {to}/v2"), "").await;
+    let req = request(vec![Arc::new(Message::user("hi"))]);
+    let events: Vec<_> = tokio::select! {
+        events = provider_at(&url).complete(req).collect() => events,
+        _ = other.accept() => panic!("the other host was sent the request"),
+    };
+    server.await.unwrap();
+    let [ProviderEvent::Error(err)] = events.as_slice() else { panic!("{events:?}") };
+    assert!(!err.is_retryable() && err.message.contains(&to), "{err}");
+}
+
+/// A stream of the deltas in `deltas`, then `finish_reason`.
+fn delta_chunks(deltas: &[serde_json::Value], finish_reason: &str) -> Vec<String> {
+    let chunk = |delta: &serde_json::Value, finish: Option<&str>| {
+        json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}).to_string()
+    };
+    let mut chunks: Vec<String> = deltas.iter().map(|delta| chunk(delta, None)).collect();
+    chunks.push(chunk(&json!({}), Some(finish_reason)));
+    chunks.push("[DONE]".into());
+    chunks
+}
+
+/// The tool uses, as (id, name, input), of the reply that `pieces` of tool calls make.
+fn calls_of(
+    pieces: &[serde_json::Value],
+    finish_reason: &str,
+) -> Result<Vec<(String, String, serde_json::Value)>, harness_core::ProviderError> {
+    let deltas: Vec<_> = pieces.iter().map(|piece| json!({"tool_calls": [piece]})).collect();
+    match assemble(delta_chunks(&deltas, finish_reason))
+        .collect::<Vec<_>>()
+        .now_or_never()
+        .unwrap()
+        .pop()
+    {
+        Some(ProviderEvent::Done { content, .. }) => Ok(Message::new(Role::Assistant, content)
+            .tool_uses()
+            .into_iter()
+            .map(|t| (t.id.clone(), t.name.clone(), t.input.clone()))
+            .collect()),
+        Some(ProviderEvent::Error(e)) => Err(e),
+        other => panic!("expected Done or Error last, got {other:?}"),
+    }
+}
+
+#[test]
+fn calls_whose_index_is_missing_or_shared_are_kept_apart_by_their_id() {
+    for index in [json!({}), json!({"index": null}), json!({"index": 0})] {
+        let piece = |fields: serde_json::Value| {
+            let mut piece = index.clone();
+            piece.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            piece
+        };
+        let calls = calls_of(
+            &[
+                piece(json!({"id": "a", "function": {"name": "read", "arguments": "{\"p\""}})),
+                piece(json!({"function": {"arguments": ":1}"}})),
+                piece(json!({"id": "b", "function": {"name": "write", "arguments": ""}})),
+                piece(json!({"id": "b", "function": {"arguments": "{\"p\""}})),
+                piece(json!({"function": {"arguments": ":2}"}})),
+            ],
+            "tool_calls",
+        )
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                ("a".into(), "read".into(), json!({"p": 1})),
+                ("b".into(), "write".into(), json!({"p": 2})),
+            ],
+            "{index}"
+        );
+    }
+}
+
+#[test]
+fn interleaved_calls_without_an_index_are_assembled_by_id() {
+    let calls = calls_of(
+        &[
+            json!({"id": "a", "function": {"name": "f", "arguments": "{"}}),
+            json!({"id": "b", "function": {"name": "g", "arguments": "{\"x\""}}),
+            json!({"id": "a", "function": {"arguments": "}"}}),
+            json!({"id": "b", "function": {"arguments": ":1}"}}),
+        ],
+        "tool_calls",
+    )
+    .unwrap();
+    assert_eq!(
+        calls,
+        [("a".into(), "f".into(), json!({})), ("b".into(), "g".into(), json!({"x": 1}))]
+    );
+}
+
+#[test]
+fn interleaved_calls_are_assembled_by_index() {
+    let calls = calls_of(
+        &[
+            json!({"index": 7, "id": "a", "function": {"name": "f", "arguments": "{"}}),
+            json!({"index": u64::MAX, "id": "b", "function": {"name": "g", "arguments": "{\"x\""}}),
+            json!({"index": 7, "function": {"arguments": "}"}}),
+            json!({"index": u64::MAX, "function": {"arguments": ":1}"}}),
+        ],
+        "stop",
+    )
+    .unwrap();
+    assert_eq!(
+        calls,
+        [("a".into(), "f".into(), json!({})), ("b".into(), "g".into(), json!({"x": 1}))]
+    );
+}
+
+#[test]
+fn calls_that_cannot_be_told_apart_or_answered_are_errors() {
+    let call = |index: u64, id: &str, name: &str| json!({"index": index, "id": id, "function": {"name": name, "arguments": "{}"}});
+    for (pieces, needle) in [
+        (vec![call(0, "a", "f"), call(1, "a", "f")], "two tool calls have the id `a`"),
+        (vec![call(0, "a", "")], "`a` has no name"),
+        (vec![json!({"function": {"name": "f"}})], "neither an index nor an id"),
+        (vec![json!({"index": 0, "id": "a", "type": "custom"})], "type `custom`"),
+    ] {
+        let err = calls_of(&pieces, "tool_calls").unwrap_err();
+        assert!(err.message.contains(needle), "{err} must mention {needle}");
+        assert!(!err.is_retryable());
+    }
+}
+
+#[test]
+fn a_reply_cut_short_keeps_no_tool_uses() {
+    for arguments in ["", "{\"path\":\"a", "{\"path\":\"a\"}"] {
+        let piece =
+            json!({"index": 0, "id": "a", "function": {"name": "write", "arguments": arguments}});
+        for finish_reason in ["length", "content_filter", "some_future_reason"] {
+            assert_eq!(calls_of(std::slice::from_ref(&piece), finish_reason).unwrap(), []);
+        }
+    }
+}
+
+#[test]
+fn missing_arguments_are_empty_only_when_the_model_finished_calling() {
+    let piece = json!({"index": 0, "id": "a", "function": {"name": "now"}});
+    let calls = calls_of(std::slice::from_ref(&piece), "tool_calls").unwrap();
+    assert_eq!(calls, [("a".into(), "now".into(), json!({}))]);
+    // `stop` is also what a reply cut off by a stop sequence reports.
+    let calls = calls_of(&[piece], "stop").unwrap();
+    assert_eq!(calls, [("a".into(), "now".into(), json!(""))]);
+}
+
+#[tokio::test]
+async fn output_there_is_no_block_for_is_an_error() {
+    for (delta, needle) in [
+        (json!({"function_call": {"name": "f", "arguments": "{}"}}), "`function_call`"),
+        (json!({"audio": {"id": "a"}}), "`audio`"),
+        (json!({"annotations": [{"type": "url_citation"}]}), "`annotations`"),
+        (json!({"role": "user", "content": "x"}), "role `user`"),
+    ] {
+        let err = assemble_result(delta_chunks(&[delta], "stop")).await.unwrap_err();
+        assert!(err.message.contains(needle), "{err} must mention {needle}");
+    }
+    let harmless = json!({"role": "", "content": "x", "annotations": [], "audio": null});
+    assemble_result(delta_chunks(&[harmless], "stop")).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_second_choice_is_unsupported() {
+    let chunk = json!({"choices": [
+        {"index": 0, "delta": {"content": "The "}},
+        {"index": 1, "delta": {"content": "No, "}},
+    ]});
+    let err = assemble_result(vec![chunk.to_string()]).await.unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::Unsupported);
+}
+
+#[tokio::test]
+async fn a_response_that_ends_before_done_is_a_retryable_error() {
+    let mut chunks = delta_chunks(&[json!({"content": "hi"})], "stop");
+    chunks.pop();
+    let err = assemble_result(chunks).await.unwrap_err();
+    assert_eq!((err.kind, err.is_retryable()), (ProviderErrorKind::Transport, true));
+}
+
+#[test]
+fn an_exhausted_balance_and_an_overloaded_model_are_told_from_their_status() {
+    for (status, error, kind) in [
+        (429, json!({"code": "slow_down", "type": "rate_limit_error"}), "RateLimited"),
+        (429, json!({"code": "credit_balance_exhausted"}), "Other"),
+        (429, json!({"code": null, "type": "insufficient_quota"}), "Other"),
+        (503, json!({"code": "server_is_overloaded"}), "Overloaded"),
+        (503, json!({}), "Server"),
+        (400, json!({"code": "context_length_exceeded"}), "InvalidRequest"),
+    ] {
+        let body = json!({"error": error}).to_string();
+        let err = crate::classify(harness_core::ProviderError::http(status, &body), &body);
+        assert_eq!(format!("{:?}", err.kind), kind, "{status} {body}");
+    }
+    let err = crate::classify(harness_core::ProviderError::http(502, "<html>"), "<html>");
+    assert_eq!(err.kind, ProviderErrorKind::Server);
+}
+
+#[test]
+fn an_assistant_message_with_no_blocks_is_omitted() {
+    let req = request(vec![Arc::new(Message::user("q")), message(Role::Assistant, vec![])]);
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    assert_eq!(v["messages"].as_array().unwrap().len(), 1, "{v}");
+}
+
+#[test]
+fn a_temperature_json_cannot_hold_is_unsupported() {
+    let mut req = request(vec![Arc::new(Message::user("hi"))]);
+    req.params = ModelParams::new().temperature(f32::NAN);
+    let err = provider().build_wire(&req).unwrap_err();
+    assert_eq!(err.kind, ProviderErrorKind::Unsupported);
 }
 
 #[tokio::test]
@@ -1118,16 +1315,6 @@ async fn assembler_errors_on_a_tool_call_without_an_id() {
         assert_eq!(err.kind, ProviderErrorKind::Stream, "{id:?}");
         assert!(err.message.contains("no id"), "{err}");
     }
-}
-
-#[test]
-fn raw_tool_arguments_are_sent_back_verbatim() {
-    let raw = r#"{"text": "unterminated"#;
-    let tu = ToolUse { id: "c1".into(), name: "echo".into(), input: json!(raw) };
-    let req =
-        request(vec![Arc::new(Message { role: Role::Assistant, content: vec![Box::new(tu)] })]);
-    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
-    assert_eq!(v["messages"][0]["tool_calls"][0]["function"]["arguments"], raw);
 }
 
 #[test]

@@ -3,8 +3,6 @@
 #![allow(dead_code)]
 
 use harness_core::Block;
-use harness_core::Json;
-use harness_core::Text;
 use harness_core::ToolError;
 use harness_core::ToolValue;
 use serde_json::Value;
@@ -12,23 +10,23 @@ use serde_json::json;
 
 /// A result as the model sees it: content blocks from the history, or a tool's value.
 pub trait Shown {
-    fn content(&self) -> Vec<Box<dyn Block>>;
+    fn content(&self) -> Vec<Block>;
 }
 
-impl Shown for [Box<dyn Block>] {
-    fn content(&self) -> Vec<Box<dyn Block>> {
-        harness_core::clone_content(self)
+impl Shown for [Block] {
+    fn content(&self) -> Vec<Block> {
+        self.to_vec()
     }
 }
 
-impl Shown for Vec<Box<dyn Block>> {
-    fn content(&self) -> Vec<Box<dyn Block>> {
-        harness_core::clone_content(self)
+impl Shown for Vec<Block> {
+    fn content(&self) -> Vec<Block> {
+        self.clone()
     }
 }
 
 impl Shown for ToolValue {
-    fn content(&self) -> Vec<Box<dyn Block>> {
+    fn content(&self) -> Vec<Block> {
         self.clone().into_content()
     }
 }
@@ -39,10 +37,8 @@ pub fn shown(result: &(impl Shown + ?Sized)) -> String {
         .content()
         .iter()
         .filter_map(|block| {
-            let any = block.as_any();
-            any.downcast_ref::<Text>()
-                .map(|t| t.text.clone())
-                .or_else(|| any.downcast_ref::<Json>().map(|j| j.value.to_string()))
+            let text = block.as_text().map(|t| t.text.clone());
+            text.or_else(|| block.as_json().map(|j| j.value.to_string()))
         })
         .collect()
 }

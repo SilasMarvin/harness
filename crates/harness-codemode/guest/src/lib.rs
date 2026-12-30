@@ -235,6 +235,11 @@ fn drive(
                 .map_err(|e| describe(&cx, &api, e))
         })?;
         if pending == 0 {
+            // What rejected may be why nothing settles the promise.
+            context.with(|cx| {
+                let api = api.clone().restore(&cx).map_err(|e| e.to_string())?;
+                check_rejections(&cx, &api, rejected, rejection_overflow)
+            })?;
             return Err(
                 "The program waits on a Promise that cannot settle; no tool call is in flight"
                     .into(),

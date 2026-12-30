@@ -20,7 +20,6 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::content::Content;
-use crate::content::clone_content;
 use crate::content::render_text;
 use crate::error::Error;
 use crate::error::Result;
@@ -34,7 +33,7 @@ use crate::subscription::EventBus;
 /// Content sent to an agent's inbox, built by [`Cx::send`](crate::Cx::send),
 /// [`Cx::request`](crate::Cx::request), [`Cx::reply`](crate::Cx::reply), or the same methods on
 /// [`Endpoint`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Delivery {
     from: AgentId,
     content: Content,
@@ -95,19 +94,6 @@ impl Delivery {
     /// A reply answers a request: it carries the request's correlation and asks for no reply.
     fn is_reply(&self) -> bool {
         self.correlation.is_some() && !self.request
-    }
-}
-
-impl Clone for Delivery {
-    fn clone(&self) -> Self {
-        Self {
-            from: self.from,
-            content: clone_content(&self.content),
-            correlation: self.correlation,
-            request: self.request,
-            error: self.error.clone(),
-            withdrawn: self.withdrawn.clone(),
-        }
     }
 }
 
@@ -648,10 +634,9 @@ impl std::fmt::Debug for Endpoint {
 mod tests {
     use super::*;
     use crate::content::Block;
-    use crate::content::Text;
 
     fn text(t: &str) -> Content {
-        vec![Box::new(Text { text: t.into() }) as Box<dyn Block>]
+        vec![Block::text(t)]
     }
 
     fn delivery(t: &str) -> Delivery {

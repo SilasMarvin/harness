@@ -205,7 +205,7 @@ pub struct StreamChunk {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ChunkChoice {
     #[serde(default, deserialize_with = "null_as_default")]
-    pub index: usize,
+    pub index: u64,
     #[serde(default, deserialize_with = "null_as_default")]
     pub delta: StreamDelta,
     #[serde(default)]
@@ -227,6 +227,15 @@ pub struct StreamDelta {
     pub reasoning_content: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub tool_calls: Vec<ToolCallDelta>,
+    /// The deprecated form of a tool call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function_call: Option<Value>,
+    /// Generated audio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<Value>,
+    /// Citations of the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<Value>,
 }
 
 /// A field that compatible servers may send as `null` in place of its default.
@@ -240,8 +249,9 @@ where
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ToolCallDelta {
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub index: usize,
+    /// Which call of the reply this is a piece of. Some compatible servers leave it out.
+    #[serde(default)]
+    pub index: Option<u64>,
     #[serde(default)]
     pub id: Option<String>,
     #[serde(rename = "type", default)]

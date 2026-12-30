@@ -4,13 +4,13 @@
 //! express such as bounds and patterns, become `//` comments above the properties.
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use harness_core::DynTool;
 use harness_core::Image;
 use harness_core::ToolOutput;
-use harness_core::ToolSpec;
 use serde_json::Value;
 
 use crate::VmLimits;
@@ -19,9 +19,9 @@ use crate::VmLimits;
 /// description.
 const MAX_DEPTH: usize = 32;
 
-/// The longest argument type, in characters with its aliases, before it is written without
+/// The longest argument or result type, in bytes with its aliases, before it is written without
 /// constraint tags, and then as `unknown`.
-const MAX_INPUT_CHARS: usize = 16_000;
+const MAX_TYPE_BYTES: usize = 16_000;
 
 /// The longest constraint tag; longer ones, such as large defaults and long patterns, are left
 /// out.
@@ -137,12 +137,12 @@ pub(crate) fn description(tools: &[Arc<dyn DynTool>], limits: &VmLimits) -> Stri
 fn section(tool: &dyn DynTool, aliases: &mut Aliases) -> String {
     let spec = tool.spec();
     let prefix = pascal_case(&spec.name);
-    let input = input_type(&spec, &prefix, aliases);
+    let input = bounded_type(&spec.input_schema, &spec.name, "input", &prefix, aliases);
     let schema = tool.output_schema();
     let output = if schema == <Image as ToolOutput>::schema() {
         "NativeImage".into()
     } else {
-        Printer::new(&schema, &spec.name, "output", &prefix, aliases, true).render()
+        bounded_type(&schema, &spec.name, "output", &prefix, aliases)
     };
     let mut declaration = String::new();
     for name in std::mem::take(&mut aliases.created) {
@@ -180,17 +180,18 @@ fn takes_no_arguments(schema: &Value) -> bool {
     object && !required && !combined
 }
 
-/// The type of a tool's arguments: with constraint tags if it fits [`MAX_INPUT_CHARS`], without
-/// them if that fits, and `unknown` otherwise.
-fn input_type(spec: &ToolSpec, prefix: &str, aliases: &mut Aliases) -> String {
+/// The type `schema` describes, the `which` (input or output) of `tool`: with constraint tags if it
+/// fits [`MAX_TYPE_BYTES`], without them if that fits, and `unknown` otherwise.
+fn bounded_type(
+    schema: &Value,
+    tool: &str,
+    which: &str,
+    prefix: &str,
+    aliases: &mut Aliases,
+) -> String {
     for tags in [true, false] {
         let before = aliases.clone();
-        let ty =
-            Printer::new(&spec.input_schema, &spec.name, "input", prefix, aliases, tags).render();
-        let added = aliases.created[before.created.len()..].iter();
-        let size = ty.len()
-            + added.map(|name| aliases.bodies[name].as_ref().map_or(0, String::len)).sum::<usize>();
-        if size <= MAX_INPUT_CHARS {
+        if let Some(ty) = Printer::new(schema, tool, which, prefix, aliases, tags).render() {
             return ty;
         }
         *aliases = before;
@@ -203,7 +204,7 @@ fn input_type(spec: &ToolSpec, prefix: &str, aliases: &mut Aliases) -> String {
 struct Aliases {
     /// Each alias's name, by the schema it was found in and the reference to it.
     names: HashMap<(String, String), String>,
-    /// Each alias's body by name, `None` while it is being rendered.
+    /// Each alias's body by name, `None` until it is rendered.
     bodies: HashMap<String, Option<String>>,
     /// The aliases not yet declared, in the order they were created.
     created: Vec<String>,
@@ -240,6 +241,10 @@ struct Printer<'a> {
     aliases: &'a mut Aliases,
     /// Whether property comments include constraint tags.
     tags: bool,
+    /// The aliases whose bodies are not rendered yet, with the definitions they stand for. One is
+    /// rendered after another, not inside it, so a long chain of definitions takes no more stack
+    /// than a short one.
+    pending: VecDeque<(String, &'a Value)>,
 }
 
 impl<'a> Printer<'a> {
@@ -251,13 +256,22 @@ impl<'a> Printer<'a> {
         aliases: &'a mut Aliases,
         tags: bool,
     ) -> Self {
-        Self { root, scope: format!("{tool}\0{which}"), prefix, aliases, tags }
+        let pending = VecDeque::new();
+        Self { root, scope: format!("{tool}\0{which}"), prefix, aliases, tags, pending }
     }
 
-    /// The type of the whole schema, as a tool's argument or result.
-    fn render(&mut self) -> String {
-        let root = self.root;
-        self.ty(root, 1, 0)
+    /// The type of the whole schema, as a tool's argument or result, with every alias it needs
+    /// added; or `None` if they are longer than [`MAX_TYPE_BYTES`] together.
+    fn render(mut self) -> Option<String> {
+        let ty = self.ty(self.root, 1, 0);
+        let mut size = ty.len();
+        while size <= MAX_TYPE_BYTES {
+            let Some((name, definition)) = self.pending.pop_front() else { return Some(ty) };
+            let body = self.ty(definition, 0, 0);
+            size += body.len();
+            self.aliases.bodies.insert(name, Some(body));
+        }
+        None
     }
 
     /// The TypeScript type of `schema`, written at nesting `indent`.
@@ -433,8 +447,8 @@ impl<'a> Printer<'a> {
         lines
     }
 
-    /// The alias for the definition `reference` points to, rendering it the first time. Only
-    /// references within the schema resolve.
+    /// The alias for the definition `reference` points to. Only references within the schema
+    /// resolve.
     fn reference(&mut self, reference: &str) -> String {
         let key = (self.scope.clone(), reference.to_string());
         if let Some(name) = self.aliases.names.get(&key) {
@@ -452,9 +466,7 @@ impl<'a> Printer<'a> {
         self.aliases.names.insert(key, name.clone());
         self.aliases.bodies.insert(name.clone(), None);
         self.aliases.created.push(name.clone());
-        // Each alias is rendered once, so its body starts at depth 0 wherever it is first used.
-        let body = self.ty(target, 0, 0);
-        self.aliases.bodies.insert(name.clone(), Some(body));
+        self.pending.push_back((name.clone(), target));
         name
     }
 }
@@ -676,6 +688,7 @@ mod tests {
     use harness_core::ToolOutput;
     use harness_core::ToolSpec;
     use harness_core::ToolValue;
+    use hegel::generators as gs;
     use serde_json::Value;
     use serde_json::json;
 
@@ -1121,5 +1134,82 @@ declare const tools: {
         // The aliases of the rejected attempts are neither declared nor take names.
         assert!(!actual.contains("type BigD"), "{actual}");
         assert!(actual.contains("type NextD = string;"), "{actual}");
+    }
+
+    #[test]
+    fn a_long_chain_of_definitions_does_not_overflow_the_stack() {
+        for (len, declared) in [(100, true), (100_000, false)] {
+            let mut definitions = json!({});
+            for i in 0..len {
+                let next = json!({"$ref": format!("#/definitions/d{}", i + 1)});
+                definitions[format!("d{i}")] = json!({"type": "array", "items": next});
+            }
+            definitions[format!("d{len}")] = json!({"type": "string"});
+            let schema = with(json!({"$ref": "#/definitions/d0"}), definitions);
+            let actual = declare("t", schema.clone(), Some(schema));
+            let types =
+                if declared { ("{ p: TD0; }", "{ p: TD02; }") } else { ("unknown", "unknown") };
+            let call = format!("  t(args: {}): Promise<{}>;", types.0, types.1);
+            assert!(actual.contains(&call), "{}", &actual[actual.len() - 500..]);
+            assert_eq!(actual.contains("type TD99 = Array<TD100>;"), declared);
+        }
+    }
+
+    #[test]
+    fn a_large_result_type_becomes_unknown() {
+        let huge: serde_json::Map<String, Value> =
+            (0..2000).map(|i| (format!("property{i}"), json!({"type": "string"}))).collect();
+        let output = json!({"type": "object", "properties": huge});
+        let actual = declare("t", json!({"type": "object"}), Some(output));
+        assert!(
+            actual.contains("  t(args?: Record<string, unknown>): Promise<unknown>;"),
+            "{actual}"
+        );
+    }
+
+    /// A schema up to `depth` levels deep that may refer to the definitions `a`, `b` and `c`.
+    fn schema(tc: &hegel::TestCase, depth: usize) -> Value {
+        let kinds = ["string", "ref", "bad ref", "enum", "false"];
+        let nested = ["array", "tuple", "object", "record", "allOf", "anyOf"];
+        let nested = if depth > 0 { nested.as_slice() } else { &[] };
+        let kind = tc.draw(gs::sampled_from([kinds.as_slice(), nested].concat()));
+        let two = || json!([schema(tc, depth - 1), schema(tc, depth - 1)]);
+        let mut schema = match kind {
+            "string" => json!({"type": ["string", "null"], "maxLength": 3}),
+            "ref" => {
+                let name = tc.draw(gs::sampled_from(vec!["a", "b", "c"]));
+                json!({"$ref": format!("#/definitions/{name}")})
+            }
+            "bad ref" => json!({"$ref": "#/definitions/none"}),
+            "enum" => json!({"enum": ["// x", 1, null]}),
+            "false" => return json!(false),
+            "array" => json!({"type": "array", "items": two()[0]}),
+            "tuple" => json!({"type": "array", "items": two()}),
+            "object" => json!({"properties": {"x": two()[0], "y z": two()[1]}, "required": ["x"]}),
+            "record" => json!({"type": "object", "additionalProperties": two()[0]}),
+            union => json!({union: two()}),
+        };
+        if tc.draw(gs::booleans()) {
+            schema["description"] = json!("Two\nlines.");
+        }
+        schema
+    }
+
+    #[hegel::test(test_cases = 500)]
+    fn each_alias_a_declaration_uses_is_declared_once(tc: hegel::TestCase) {
+        let definitions = json!({"a": schema(&tc, 2), "b": schema(&tc, 2), "c": schema(&tc, 2)});
+        let input = with(schema(&tc, 2), definitions.clone());
+        let output = with(schema(&tc, 2), definitions);
+        let actual = declare("t", input, Some(output));
+        let declarations = &actual[actual.rfind("```ts").unwrap()..];
+        let count = |text: &str| declarations.matches(text).count();
+        for name in ["TA", "TB", "TC", "TA2", "TB2", "TC2"] {
+            let word = |c: char| c.is_ascii_alphanumeric();
+            let uses = declarations.split(|c| !word(c)).filter(|w| *w == name).count();
+            assert_eq!(count(&format!("type {name} =")), uses.min(1), "{name} in {declarations}");
+        }
+        for (open, close) in [("{", "}"), ("(", ")"), ("[", "]"), ("<", ">")] {
+            assert_eq!(count(open), count(close), "{open}{close} in {declarations}");
+        }
     }
 }
