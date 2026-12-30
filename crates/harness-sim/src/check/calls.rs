@@ -162,7 +162,8 @@ impl Checker<'_> {
     /// Whether anything, an interrupt and a failed write included, may have stopped a call of
     /// `life` before `at`.
     pub(super) fn may_stop(&self, life: &Life, at: usize) -> bool {
-        let interrupted = self.between(life.from, at).any(|(_, what)| match what {
+        // One can come as soon as the agent is being started.
+        let interrupted = self.between(life.asked, at).any(|(_, what)| match what {
             What::Stopping { stop: Stopping::Interrupt(agent, ..), .. }
             | What::SessionDropped { agent, .. } => *agent == life.agent,
             _ => false,
