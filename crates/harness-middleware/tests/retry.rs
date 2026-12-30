@@ -3,14 +3,22 @@
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
+use futures::StreamExt;
+use futures::stream::BoxStream;
 use harness_core::Agent;
+use harness_core::Delta;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::ModelRequest;
 use harness_core::NoopJournal;
+use harness_core::Provider;
 use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
+use harness_core::ProviderEvent;
 use harness_middleware::Budget;
 use harness_middleware::Retry;
 use harness_policies::Chat;
@@ -129,6 +137,50 @@ async fn a_spent_budget_inside_a_retry_ends_the_call_at_once() {
     assert!(matches!(result, Err(harness_core::Error::BudgetExceeded { .. })), "got: {result:?}");
     assert_eq!(provider.calls(), 0);
     harness.shutdown().await;
+}
+
+/// Streams a word and then fails as an overloaded provider does, `failures` times, then replies.
+struct BreaksOff {
+    failures: AtomicUsize,
+}
+
+impl Provider for BreaksOff {
+    fn model(&self) -> &str {
+        "breaks-off"
+    }
+
+    fn complete(&self, request: ModelRequest) -> BoxStream<'static, ProviderEvent> {
+        let fails = |left: usize| left.checked_sub(1);
+        if self.failures.try_update(SeqCst, SeqCst, fails).is_err() {
+            return ScriptedProvider::new([Step::text("ok")]).complete(request);
+        }
+        let error = ProviderError::new(ProviderErrorKind::Overloaded, "busy");
+        let delta = ProviderEvent::Delta(Delta::Text("discarded".into()));
+        futures::stream::iter([delta, ProviderEvent::Error(error)]).boxed()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_text_a_failed_attempt_streamed_stays_out_of_the_history() {
+    for interrupted in [true, false] {
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
+        let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
+        let hour = Duration::from_secs(3600);
+        let slow = Retry::new(NonZeroU32::new(3).unwrap(), hour, Duration::MAX);
+        let provider = Arc::new(BreaksOff { failures: AtomicUsize::new(1) });
+        let agent = Agent::new(provider, Arc::new(Chat::new(turns()))).layer_model(Arc::new(slow));
+        let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        while !matches!(&*events.recv().await.unwrap(), Event::ModelAttemptFailed(_)) {}
+        if interrupted {
+            handle.interrupt(None).unwrap();
+        }
+        let result = handle.join().await;
+        assert_eq!(result.is_err(), interrupted, "{result:?}");
+        let history = &handle.snapshot().history;
+        let texts: Vec<String> = history.iter().map(|message| message.text()).collect();
+        assert_eq!(texts, if interrupted { vec!["go"] } else { vec!["go", "ok"] });
+        harness.shutdown().await;
+    }
 }
 
 fn turns() -> Turns {
