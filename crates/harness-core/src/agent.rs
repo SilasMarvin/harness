@@ -125,7 +125,8 @@ impl Agent {
     /// them `cancelled` like any other call, the last also when the policy returns right after
     /// it. A resume with an agent that keeps them leaves them open too, for its policy to
     /// dispatch again; one with an agent that does not answers them like any other call left
-    /// unanswered.
+    /// unanswered. A call that runs again must park again before it acts; see
+    /// [`Cx::parked`](crate::Cx::parked).
     ///
     /// The policy must start by dispatching the tool uses it finds unanswered
     /// ([`Session::unanswered_tool_uses`](crate::Session::unanswered_tool_uses)), as

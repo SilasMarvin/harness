@@ -481,6 +481,11 @@ impl Cx {
     /// started again. A call that awaits several things parks around each in turn, or around all of
     /// them at once.
     ///
+    /// A call that a resumed agent runs again counts as parked from its start until this returns in
+    /// that run. So it must park again before it acts, also if it finds that what it waited for has
+    /// come. One that acts without that is still taken to have done nothing: if a shutdown stops it
+    /// or the process ends before its result is journaled, the next resumed agent runs it again.
+    ///
     /// Fails with [`Error::Failed`] if the agent does not keep parked calls, if the call is parked
     /// already, or if this `Cx` was not handed to a call that answers the model, as one made with
     /// [`invoke_tool`](Self::invoke_tool) does not; with [`Error::Cancelled`] if the call was
