@@ -250,17 +250,26 @@ struct Checker<'a> {
     found: Vec<Violation>,
 }
 
-/// Whether `agent` has finished, is about to, or failed to start in `runtime`.
+/// Whether `agent` has not started in `runtime`, has finished, or is about to.
 pub fn is_ending(w: &State, agent: AgentId, runtime: usize) -> bool {
     let mut ending = false;
     for seen in w.seen.iter().filter(|s| s.phase == w.phase) {
         match &seen.what {
             What::Append { runtime: r, agent: a, events } if *a == agent && *r == runtime => {
-                ending = events.iter().any(|e| matches!(&**e, Event::AgentFinished(_)));
+                ending = events.iter().any(|e| {
+                    matches!(&**e, Event::AgentSpawned(_) | Event::AgentFinished(_))
+                });
             }
-            What::Appended { append, ok: false } => {
-                if let What::Append { agent: a, .. } = &w.seen[*append].what {
-                    ending |= *a == agent;
+            What::Appended { append, ok } => {
+                if let What::Append { runtime: r, agent: a, events } = &w.seen[*append].what
+                    && *a == agent
+                {
+                    let starts = events.iter().any(|e| matches!(&**e, Event::AgentSpawned(_)));
+                    if !ok {
+                        ending = true;
+                    } else if starts && *r == runtime {
+                        ending = false;
+                    }
                 }
             }
             What::PolicyEnded { agent: a, .. } if *a == agent => ending = true,
