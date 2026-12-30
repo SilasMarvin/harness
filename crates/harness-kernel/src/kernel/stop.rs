@@ -48,12 +48,18 @@ impl State {
             }
             _ => {}
         }
+        let interrupt = match &self.interrupt {
+            Some(interrupt) => Some(interrupt.op),
+            None => None,
+        };
         let mut samples = Vec::new();
         for sample in self.samples.iter() {
             if !sample.cut && !sample.ended {
                 out.push(Effect::Abort { op: sample.op, cause });
+                samples.push(Sample { op: sample.op, cut: true, by: interrupt, ended: false });
+            } else {
+                samples.push(*sample);
             }
-            samples.push(Sample { op: sample.op, cut: true, ended: sample.ended });
         }
         self.samples = samples;
         self.abort_calls(cause, out);
@@ -80,7 +86,7 @@ impl State {
             && matches!(self.phase, Phase::New | Phase::Starting | Phase::Running)
     }
 
-    /// Interrupt the current work, if nothing has.
+    /// Interrupt the current work, unless an interrupt of it is pending.
     pub(super) fn interrupt_work(&mut self, interrupt: Interrupt, out: &mut Vec<Effect>) {
         if self.interrupt.is_some() {
             tell(out, interrupt.op, Ok(Outcome::Ignored));
@@ -120,8 +126,38 @@ impl State {
         false
     }
 
-    /// No operation will report the interrupts there are.
+    /// Forget the interrupts nobody is left to be told of. The next then belongs to the work that
+    /// follows.
+    pub(super) fn forget_untold(&mut self) {
+        let mut untold = Vec::new();
+        for interrupt in self.untold.iter() {
+            if self.is_to_be_told(*interrupt) {
+                untold.push(*interrupt);
+            }
+        }
+        self.untold = untold;
+    }
+
+    /// An operation waits for the report of `interrupt`, or a sample it cut has yet to end.
+    fn is_to_be_told(&self, interrupt: Ticket) -> bool {
+        if self.is_reporting(interrupt) && !self.telling.is_empty() {
+            return true;
+        }
+        for sample in self.samples.iter() {
+            if !sample.ended && matches!(sample.by, Some(by) if by == interrupt) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn is_reporting(&self, interrupt: Ticket) -> bool {
+        matches!(self.op, Op::Reporting { interrupt: reporting } if reporting == interrupt)
+    }
+
+    /// No operation will report the interrupts that wait, and no more are taken.
     pub(super) fn forget_interrupts(&mut self, out: &mut Vec<Effect>) {
+        self.untold = Vec::new();
         self.forget_interrupt(out);
         for mark in self.marks.iter() {
             tell(out, mark.interrupt.op, Ok(Outcome::Ignored));

@@ -91,13 +91,22 @@ pub struct World {
     pub delivered: u64,
     pub taken: u64,
     pub closed: bool,
-    /// The interrupt of the current work, and perhaps one of the next work: the current work ends
-    /// when the report of its interrupt is queued, which shows only once it is written.
-    pending: Vec<u64>,
+    /// The interrupt of the current work, until its report is queued, which ends the work.
+    pending: Option<u64>,
+    /// Interrupts nobody has been told of, pending or not, while someone is left to be told.
+    untold: Vec<u64>,
+    /// The interrupt that cut each sample, until the sample ends.
+    cuts: BTreeMap<u64, u64>,
+    /// Interrupts of which someone was told.
+    heard: Vec<u64>,
+    /// The interrupt journaled last.
+    reported: u64,
     /// Interrupts of deliveries not taken.
     marks: Vec<(u64, u64)>,
-    /// The policy waited for input and has not worked since.
+    /// The policy waits for input, or was told of a delivery and has not gone on.
     idle: bool,
+    /// The waits that told it, but for those dropped since.
+    pub ready: Vec<u64>,
     /// Deliveries taken when the current work began.
     before: u64,
     /// The operation begun last, whether its model reply is durable, and whether its future was
@@ -136,9 +145,14 @@ impl World {
             delivered: 0,
             taken: 0,
             closed: false,
-            pending: Vec::new(),
+            pending: None,
+            untold: Vec::new(),
+            cuts: BTreeMap::new(),
+            heard: Vec::new(),
+            reported: 0,
             marks: Vec::new(),
             idle: false,
+            ready: Vec::new(),
             before: 0,
             last: 0,
             replied: false,
@@ -173,7 +187,7 @@ impl World {
     }
 
     fn waits(&self) -> bool {
-        self.asked.values().any(|a| matches!(a.want, Want::Receive(Receive::Ready)))
+        self.asked.values().any(|a| a.want == Want::Receive(Receive::Ready))
     }
 
     pub fn feed(&mut self, input: Input) -> Check {
@@ -185,6 +199,7 @@ impl World {
             return Ok(());
         }
         let expected = self.expect(&input);
+        let interrupts = matches!(expected.asked, Some(Asked { want: Want::Interrupt, .. }));
         let effects = step(&mut self.state, input.clone());
         if let Some(asked) = expected.asked {
             self.asked.insert(self.ticket, asked);
@@ -196,7 +211,17 @@ impl World {
             ensure!(effects.is_empty(), "{input:?} did {effects:?}");
             ensure!(self.state == before.state, "{input:?} changed the state");
         }
+        if interrupts {
+            // It waits for its report, or for its delivery, if and only if it is to be reported.
+            let op = self.ticket;
+            let counts = self.pending == Some(op) || self.marks.iter().any(|m| m.1 == op);
+            ensure!(self.asked.contains_key(&op) == counts, "it counts: {counts}, {effects:?}");
+        }
         self.check_interrupts()?;
+        self.end_reported();
+        if matches!(input, Input::Drop(_)) {
+            self.forget_untold()?;
+        }
         self.rest_if_idle();
         self.check_state()?;
         self.after(&before, &effects)
@@ -228,13 +253,67 @@ impl World {
     fn rest(&mut self) {
         self.idle = true;
         self.before = self.taken;
-        self.pending.clear();
+        self.pending = None;
+        self.untold.clear();
     }
 
+    fn wake(&mut self) {
+        self.idle = false;
+        self.ready.clear();
+    }
+
+    /// The report of the pending interrupt was queued in this step, which ends the work. A stop
+    /// tells: it answers at once an interrupt whose report is not queued.
+    fn end_reported(&mut self) {
+        let Some(op) = self.pending else { return };
+        let effects = step(&mut self.state.clone(), Input::Stop(Cause::Cancelled));
+        if !effects.contains(&Effect::Reply { op, reply: Ok(Outcome::Ignored) }) {
+            self.pending = None;
+            self.before = self.taken;
+        }
+    }
+
+    /// Forget the interrupts of which nobody is left to be told: which are reported, and to nobody,
+    /// if nothing but what is outstanding happens.
+    fn forget_untold(&mut self) -> Check {
+        if self.untold.iter().all(|op| self.pending == Some(*op)) {
+            return Ok(());
+        }
+        let mut later = self.clone();
+        later.settle(0)?;
+        let left = |op: &u64| later.asked.contains_key(op) || later.heard.contains(op);
+        self.untold.retain(left);
+        Ok(())
+    }
+
+    /// Operation `op` learned of an interrupt: the one that cut it, or the one just journaled.
+    fn told(&mut self, op: u64, asked: &Asked) -> Check {
+        let interrupt = match self.cuts.remove(&op) {
+            Some(cut) => {
+                let durable = !self.asked.contains_key(&cut);
+                ensure!(durable, "{op} was told of {cut}, which is not journaled");
+                cut
+            }
+            None => {
+                ensure!(self.reports() > asked.reports, "no interrupt journaled");
+                self.reported
+            }
+        };
+        self.untold.retain(|i| *i != interrupt);
+        self.heard.push(interrupt);
+        Ok(())
+    }
+
+    /// An interrupt of the current work, if none is pending.
     fn work(&mut self, interrupt: u64) {
-        if self.pending.len() < 2 {
-            self.pending.push(interrupt);
+        if self.pending.is_none() {
+            self.pending = Some(interrupt);
+            self.untold.push(interrupt);
             for op in self.chains.keys() {
+                let sample = Want::Op(Request::Sample);
+                if self.asked.get(op).is_some_and(|a| a.want == sample) {
+                    self.cuts.entry(*op).or_insert(interrupt);
+                }
                 if let Some(asked) = self.asked.get_mut(op) {
                     asked.interrupted = true;
                 }
@@ -272,6 +351,12 @@ impl World {
         }
         ensure!(count <= usize::from(!self.failed), "{count} interrupts wait for nothing");
         Ok(())
+    }
+
+    fn forget_interrupts(&mut self) {
+        self.pending = None;
+        self.untold.clear();
+        self.marks.clear();
     }
 
     fn may_interrupt(&self) -> bool {
@@ -327,7 +412,7 @@ impl World {
             }
             Input::Begin { op, request } => {
                 self.ticket = *op;
-                self.idle = false;
+                self.wake();
                 self.unseen = false;
                 self.last = *op;
                 self.replied = false;
@@ -351,12 +436,12 @@ impl World {
             }
             Input::Receive { op, how } => {
                 self.ticket = *op;
-                // A closed inbox keeps the interrupt for whoever waits.
+                // A closed inbox keeps the interrupt for whoever waits, and such a wait is at work.
                 if *how == Receive::Ready
                     && self.running()
                     && self.may_interrupt()
                     && !self.in_op()
-                    && !(self.closed && !self.pending.is_empty())
+                    && !(self.closed && (self.pending.is_some() || self.waits()))
                 {
                     self.rest();
                 }
@@ -366,7 +451,8 @@ impl World {
                 self.ticket = *op;
                 let valid = note.as_ref().is_none_or(|n| n.role == Role::User && n.uses.is_empty());
                 let started = self.state.phase() != Phase::New;
-                if valid && started && self.may_interrupt() && !self.idle {
+                let told = self.untold.is_empty();
+                if valid && started && self.may_interrupt() && !self.idle && told {
                     self.work(*op);
                 }
                 return ask(Want::Interrupt);
@@ -392,6 +478,16 @@ impl World {
                     self.abandoned = (view(&self.journal).open, self.journal.len());
                 }
                 self.chains.remove(op);
+                self.cuts.remove(op);
+                let ready = Want::Receive(Receive::Ready);
+                let waited = self.asked.get(op).is_some_and(|a| a.want == ready);
+                if self.idle && (waited || self.ready.contains(op)) {
+                    self.ready.retain(|r| r != op);
+                    let waits = self.asked.iter().any(|(o, a)| o != op && a.want == ready);
+                    if !waits && self.ready.is_empty() {
+                        self.wake();
+                    }
+                }
             }
             Input::ContextEnded { op, .. } | Input::ModelEnded { op, .. } => {
                 nothing = self.chains.remove(op).is_none();
@@ -412,8 +508,7 @@ impl World {
                 nothing = self.stop.is_some() || ended;
                 if !nothing {
                     self.stop = Some(*cause);
-                    self.pending.clear();
-                    self.marks.clear();
+                    self.forget_interrupts();
                     let busy: Vec<u64> = self
                         .chains
                         .keys()
@@ -444,8 +539,7 @@ impl World {
                         let spawns = items.iter().any(|i| matches!(i.entry, Entry::Spawned { .. }));
                         self.refused = *written == Written::Refused && spawns;
                         self.failed = true;
-                        self.pending.clear();
-                        self.marks.clear();
+                        self.forget_interrupts();
                         self.owed.clear();
                     }
                 }
@@ -457,8 +551,8 @@ impl World {
                 if !nothing {
                     self.returned = true;
                     self.closed = true;
-                    self.pending.clear();
-                    self.marks.clear();
+                    self.wake();
+                    self.forget_interrupts();
                     self.chains.clear();
                 }
             }
@@ -487,7 +581,7 @@ impl World {
             );
             ensure!(late, "{effect:?} after the agent was over");
         }
-        let halted = self.stop.is_some() || self.failed || !self.pending.is_empty();
+        let halted = self.is_halted();
         match effect {
             Effect::Write(items) => {
                 ensure!(self.writing.is_none(), "a write while one is unacknowledged");
@@ -507,12 +601,6 @@ impl World {
                     ensure!(self.recovering.is_empty(), "a write before every recovery ended");
                 }
                 self.check_items(items)?;
-                for item in items {
-                    if let Source::Interrupt(op) = item.source {
-                        // The next work begins.
-                        self.pending.retain(|p| *p != op);
-                    }
-                }
                 self.writing = Some(items.clone());
             }
             Effect::Reply { op, reply } => {
@@ -621,6 +709,12 @@ impl World {
         Ok(())
     }
 
+    /// A stop, a failure, or an interrupt that is not journaled yet.
+    fn is_halted(&self) -> bool {
+        let unreported = |op: &u64| self.asked.contains_key(op);
+        self.stop.is_some() || self.failed || self.untold.iter().any(unreported)
+    }
+
     fn check_cause(&self, cause: Cause) -> Check {
         let expected = self.stop.unwrap_or(Cause::Cancelled);
         ensure!(cause == expected || self.failed, "told {cause:?}, not {expected:?}");
@@ -715,12 +809,11 @@ impl World {
             (_, Err(Error::Dropped)) => {}
             (Want::Interrupt, Ok(Outcome::Reported)) => {
                 ensure!(self.reports() > asked.reports, "{op} reported, and not journaled");
+                self.reported = op;
             }
             (Want::Interrupt, Ok(Outcome::Ignored)) => {
-                let current = self.pending.first() == Some(&op);
-                ensure!(!current, "the interrupt of current work ignored");
+                ensure!(self.pending != Some(op), "the interrupt of current work ignored");
                 ensure!(!asked.reporting || self.failed, "an interrupt ignored late");
-                self.pending.retain(|p| *p != op);
                 ensure!(self.marks.iter().all(|m| m.1 != op), "a queued delivery's was ignored");
             }
             (Want::Interrupt, Err(Error::Invalid(_) | Error::UnknownDelivery)) => {}
@@ -740,7 +833,7 @@ impl World {
             }
             (Want::Op(request), Err(Error::Interrupted)) => {
                 ensure!(!asked.stopped, "{request:?} hid a stop behind an interrupt");
-                ensure!(self.reports() > asked.reports, "no interrupt journaled");
+                self.told(op, &asked)?;
                 let quiet = matches!(request, Request::Push(_) | Request::Checkpoint(_));
                 ensure!(!quiet, "{request:?} reported an interrupt");
             }
@@ -749,7 +842,7 @@ impl World {
                     self.taken += 1;
                     ensure!(n == self.taken && n <= self.delivered, "took {n} out of order");
                     ensure!(*how == Receive::Take, "{how:?} took");
-                    self.idle = false;
+                    self.wake();
                     if let Some(at) = self.marks.iter().position(|m| m.0 == n) {
                         let mark = self.marks.remove(at);
                         self.work(mark.1);
@@ -758,6 +851,12 @@ impl World {
                 Ok(Outcome::Ready) => {
                     ensure!(self.taken < self.delivered, "ready with nothing queued");
                     ensure!(self.stop.is_none(), "ready after a stop");
+                    if *how == Receive::Ready {
+                        self.check_hides_none()?;
+                        if self.idle {
+                            self.ready.push(op);
+                        }
+                    }
                 }
                 Ok(Outcome::Empty) => {
                     ensure!(self.taken == self.delivered && *how == Receive::Take, "empty")
@@ -765,9 +864,14 @@ impl World {
                 Err(Error::Closed) => {
                     let drained = self.closed && self.taken == self.delivered;
                     ensure!(drained || !self.running(), "closed with deliveries queued");
+                    if *how == Receive::Ready {
+                        self.check_hides_none()?;
+                        self.wake();
+                    }
                 }
                 Err(Error::Interrupted) => {
-                    ensure!(self.closed && self.reports() > asked.reports, "a wait interrupted");
+                    ensure!(self.closed && *how == Receive::Ready, "a wait interrupted");
+                    self.told(op, &asked)?;
                 }
                 other => return Err(format!("{how:?} answered {other:?}")),
             },
@@ -854,6 +958,13 @@ impl World {
         Ok(())
     }
 
+    /// A wait for input ends without a word of the pending interrupt, which someone else reports.
+    fn check_hides_none(&self) -> Check {
+        let other = self.in_op() || self.waits();
+        ensure!(self.pending.is_none() || other, "a wait hid {:?}", self.pending);
+        Ok(())
+    }
+
     fn after(&self, before: &World, effects: &[Effect]) -> Check {
         ensure!(self.state.stop() == self.stop, "the recorded cause changed");
         ensure!(before.stop.is_none() || self.stop == before.stop, "the first cause was replaced");
@@ -894,8 +1005,7 @@ impl World {
         }
         let left = |c: &Running| !self.asked.contains_key(&c.dispatch);
         ensure!(self.calls.iter().all(|c| c.aborted || !left(c)), "a dropped dispatch runs on");
-        let halted = self.stop.is_some() || self.failed || !self.pending.is_empty();
-        if halted {
+        if self.is_halted() {
             ensure!(self.chains.values().all(|aborted| *aborted), "a chain not told to stop");
             ensure!(self.calls.iter().all(|c| c.aborted), "a call not told to stop");
         }
