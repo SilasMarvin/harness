@@ -703,6 +703,25 @@ impl Checker<'_> {
         })
     }
 
+    /// Whether a start of the recipient of `message` that was not over at `finished`, where the
+    /// recipient had finished, may have got it: it was still on its way then.
+    fn started_again(&self, message: &Message<'_>, finished: usize) -> bool {
+        let begun = self.at(message.begun);
+        self.between(0, self.w.seen.len()).any(|(asked, what)| {
+            let (What::Resuming { runtime, agent, .. } | What::Abandoning { runtime, agent, .. }) =
+                what
+            else {
+                return false;
+            };
+            (*agent, *runtime) == (message.to, message.runtime)
+                && self.w.seen[asked].phase == message.phase
+                && self.at(asked) <= begun
+                && self
+                    .returned(asked)
+                    .is_none_or(|(returned, _)| returned > finished && self.at(returned) >= begun)
+        })
+    }
+
     /// A request ends as its outcome says, and no later than its timeout and its recipient do.
     fn outcome(&self, token: &str, message: &Message<'_>) -> Option<(String, String)> {
         let request = message.request.as_ref()?;
@@ -732,14 +751,8 @@ impl Checker<'_> {
         if let Some(finish) = life.and_then(|life| life.finish)
             && let Some((finished, _)) = self.appends[&finish].done
             && self.at(finished) < over
-            // Whoever ran the agent next may have got one that was still on its way.
             && message.taken.is_none_or(|taken| taken < finished)
-            && !self.lives.iter().any(|next| {
-                (next.agent, next.phase, next.runtime)
-                    == (message.to, message.phase, message.runtime)
-                    && next.from > finished
-                    && self.at(next.from) == begun
-            })
+            && !self.started_again(message, finished)
             && polled
             && message.queued != Some(false)
             && (message.ended.is_some() || good)
