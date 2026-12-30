@@ -79,6 +79,9 @@ impl Policy for Watched {
 /// What a run calls the push of a message that no history may hold.
 pub const REFUSED_PUSH: &str = "refused push";
 
+/// What a run calls a wait through the agent's `Cx`, which is no operation of its session.
+pub const WAIT: &str = "wait";
+
 /// Makes the moves of a plan.
 pub struct Moves {
     pub world: Arc<World>,
@@ -210,16 +213,18 @@ impl Moves {
             Move::PushEmptyResults => {
                 self.push_refused(session, Message::new(Role::Tool, Vec::new())).await;
             }
-            Move::Compact => {
-                let Some(kept) = rules::compact(session.history()) else { return Ok(()) };
-                let made = self.call(agent, "checkpoint", session.checkpoint_context(kept)).await;
-                if !matches!(made, Err(Error::StaleCheckpoint)) {
-                    return made;
+            Move::WaitThroughCx(patience) => {
+                let cx = session.cx().clone();
+                let waited = self.call(agent, WAIT, cx.wait_for_delivery());
+                if let Some(waited) = race(waited, world.sim().wait(*patience)).await {
+                    waited?;
                 }
-                // The session now shows what the first replacement would have lost.
-                if let Some(kept) = rules::compact(session.history()) {
-                    self.call(agent, "checkpoint", session.checkpoint_context(kept)).await?;
-                }
+            }
+            Move::Compact => self.compact(session).await?,
+            Move::CompactAndWatch(wait) => {
+                let cx = session.cx().clone();
+                let watch = race(cx.wait_for_delivery(), world.wait(*wait));
+                futures::join!(self.compact(session), watch).0?;
             }
             Move::IgnoreInterrupts => {}
             Move::Do(act) => {
@@ -229,6 +234,19 @@ impl Moves {
             Move::Panic => panic!("sim: the policy panicked"),
         }
         Ok(())
+    }
+
+    /// Checkpoint the latest part of the history. If that is refused, as the session did not show
+    /// all of it, do so with what it then shows.
+    async fn compact(&self, session: &mut Session) -> Result<()> {
+        let agent = session.cx().agent_id();
+        let Some(kept) = rules::compact(session.history()) else { return Ok(()) };
+        let made = self.call(agent, "checkpoint", session.checkpoint_context(kept)).await;
+        if !matches!(made, Err(Error::StaleCheckpoint)) {
+            return made;
+        }
+        let Some(kept) = rules::compact(session.history()) else { return Ok(()) };
+        self.call(agent, "checkpoint", session.checkpoint_context(kept)).await
     }
 }
 

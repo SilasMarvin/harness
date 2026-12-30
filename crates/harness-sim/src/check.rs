@@ -22,6 +22,7 @@ use crate::plan::Micros;
 use crate::plan::Plan;
 use crate::plan::PolicyPlan;
 use crate::policy::REFUSED_PUSH;
+use crate::policy::WAIT;
 use crate::rules;
 use crate::run::Probe;
 use crate::sched::End;
@@ -759,15 +760,7 @@ impl Checker<'_> {
                 let name = self.name(life.agent);
                 let excused =
                     life.failure.is_some_and(|f| f < at) || life.dropped.is_some_and(|d| d < at);
-                // It waits for its inbox through its `Cx`, and an interrupt which that reports
-                // shows once an operation of the session returns.
-                let waits =
-                    matches!(self.policy(life.agent), Some(PolicyPlan::Collaborative { .. }));
-                let excused = excused
-                    || waits
-                        && records
-                            .last()
-                            .is_some_and(|r| matches!(&*r.event, Event::AgentInterrupted(_)));
+                let excused = excused || self.waited_through_cx(life, at);
                 if let Some(difference) = differs(state, &records, &latest, excused) {
                     let detail = format!("{name} at #{at}: {difference}");
                     found.push(("live-state", self.write_tag(life.agent), detail));
@@ -862,13 +855,33 @@ impl Checker<'_> {
         Some(&self.plan.agents[entry].policy)
     }
 
+    /// Whether the last thing that `life` journaled before `at` is an interrupt that a wait through
+    /// the policy's `Cx` can have reported, which only an operation of the session then shows. A
+    /// wait reports one if the inbox is closed. The moves of the simulator's own policy are seen,
+    /// so it needs no such guess.
+    fn waited_through_cx(&self, life: &Life, at: usize) -> bool {
+        let last = self.appends.range(life.from..at).rfind(|(_, a)| a.agent == life.agent);
+        let Some((&append, last)) = last else { return false };
+        let interrupts =
+            last.events.iter().any(|event| matches!(&**event, Event::AgentInterrupted(_)));
+        let closed = self.w.seen[..append].iter().any(|seen| {
+            matches!(&seen.what,
+                What::Stopping { stop: Stopping::CloseInbox(a), .. } if *a == life.agent)
+        });
+        interrupts
+            && closed
+            && matches!(self.policy(life.agent), Some(PolicyPlan::Collaborative { .. }))
+    }
+
     /// When the session of `agent` last had to show the history as it was, before `at`. `None` if
     /// its policy is not the simulator's own.
     fn shown(&self, agent: AgentId, at: usize) -> Option<usize> {
         let mut own = false;
         for (i, seen) in self.w.seen[..at].iter().enumerate().rev() {
             match &seen.what {
-                What::SessionEnded { agent: a, .. } if *a == agent => return Some(i),
+                What::SessionEnded { agent: a, call, .. } if *a == agent && *call != WAIT => {
+                    return Some(i);
+                }
                 What::PolicyStarted { agent: a, .. } if *a == agent => return own.then_some(i),
                 What::Session { agent: a, .. } if *a == agent => own = true,
                 _ => {}
