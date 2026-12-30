@@ -5,16 +5,20 @@ mod common;
 
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::task::Poll;
 use std::time::Duration;
 
 use common::policy;
 use common::provider;
 use futures::FutureExt;
+use futures::future::BoxFuture;
 use futures::poll;
 use harness_core::Agent;
 use harness_core::Error;
+use harness_core::Executor;
 use harness_core::Harness;
 use harness_core::Message;
+use harness_core::TokioExecutor;
 use harness_core::text_content;
 use harness_testing::MemoryJournal;
 
@@ -46,6 +50,42 @@ async fn a_reply_and_a_timeout_at_once_agree_on_which_came_first() {
             }
         }
     }
+}
+
+/// Runs `at_timeout` as a timer ends, before whoever waits for it learns of that.
+struct Interposes(Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>);
+
+impl Executor for Interposes {
+    fn spawn(&self, task: BoxFuture<'static, ()>) {
+        TokioExecutor.spawn(task);
+    }
+
+    fn sleep(&self, _: Duration) -> BoxFuture<'static, ()> {
+        let at_timeout = self.0.clone();
+        std::future::poll_fn(move |_| match at_timeout.lock().unwrap().take() {
+            Some(run) => {
+                run();
+                Poll::Ready(())
+            }
+            None => Poll::Pending,
+        })
+        .boxed()
+    }
+}
+
+#[tokio::test]
+async fn a_reply_that_arrives_as_the_timer_ends_is_returned() {
+    let at_timeout = Arc::new(Mutex::new(None));
+    let executor = Arc::new(Interposes(at_timeout.clone()));
+    let harness = Harness::builder(Arc::new(MemoryJournal::new())).executor(executor).build();
+    let (asker, answerer) = (harness.endpoint(), harness.endpoint());
+    let mut request = asker.request(answerer.id(), text_content("q"), SECOND).boxed();
+    assert!(poll!(&mut request).is_pending());
+    let asked = answerer.recv().await.unwrap();
+    *at_timeout.lock().unwrap() = Some(Box::new(move || {
+        answerer.reply(&asked, text_content("a")).unwrap();
+    }));
+    assert_eq!(request.await.unwrap().text(), "a");
 }
 
 #[tokio::test]
