@@ -30,7 +30,6 @@ use crate::driver::ROOT;
 use crate::driver::ScopeId;
 use crate::driver::answer;
 use crate::driver::checked_value;
-use crate::driver::start_pump;
 use crate::error::CancelCause;
 use crate::error::Error;
 use crate::error::Result;
@@ -456,14 +455,12 @@ impl Cx {
     ///
     /// Fails with [`Error::Serde`] if `event` cannot be represented as JSON, or its JSON nests more
     /// than 127 levels deep, and with [`Error::Closed`] once the agent has finished: its policy has
-    /// returned, and so have the calls and sub-agents it started.
+    /// returned, and so have the calls and sub-agents it started. An agent made by
+    /// [`for_test`](Self::for_test) never finishes, and this fails so once a shutdown of the
+    /// harness has begun.
     pub async fn record<E: CustomEvent>(&self, event: &E) -> Result<()> {
         let body = Body::Event(self.custom(event, true)?);
-        let driver = &self.inner.driver;
-        let recorded = driver.ask(Asked::Record, vec![body], |op, _| Input::Record { op });
-        // An agent made by `for_test` has a pump only while it records.
-        start_pump(driver);
-        recorded.await.map(drop)
+        self.inner.driver.record(body)?.await.map(drop)
     }
 
     /// Run `wait`, a wait for something outside the agent, such as a person's approval, with the

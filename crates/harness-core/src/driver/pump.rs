@@ -18,12 +18,15 @@ use harness_kernel::Ticket;
 use harness_kernel::Written;
 
 use super::Answer;
+use super::Asked;
+use super::Body;
 use super::CallScope;
 use super::Driver;
 use super::Failure;
 use super::Inner;
 use super::Pump;
 use super::Start;
+use super::Waiting;
 use super::Work;
 use super::batch::Batch;
 use super::batch::checked_result;
@@ -206,6 +209,18 @@ impl Inner {
 }
 
 impl Driver {
+    /// Ask for the event `body` to be journaled. An agent that `Cx::for_test` made has a pump only
+    /// while it records, so nothing of it but that keeps a shutdown waiting: it fails with
+    /// [`Error::Closed`] once one has begun.
+    pub(crate) fn record(self: &Arc<Self>, body: Body) -> Result<Waiting> {
+        let test = self.inner.lock().test;
+        // Until its pump does so.
+        let _running = test.then(|| self.rt.enter()).transpose().map_err(|_| Error::Closed)?;
+        let recorded = self.ask(Asked::Record, vec![body], |op, _| Input::Record { op });
+        start_pump(self);
+        Ok(recorded)
+    }
+
     /// Run `task` as one the runtime waits for when it shuts down.
     fn run_task(&self, task: impl Future<Output = ()> + Send + 'static) {
         let task = Tracked { task: Guarded::new(Box::pin(task)), _running: self.rt.track() };
