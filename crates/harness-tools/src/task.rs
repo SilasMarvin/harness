@@ -616,11 +616,13 @@ mod tests {
         use harness_core::Event;
         use harness_core::Journal;
         use harness_core::Lineage;
+        use harness_core::ToolResult;
         use harness_core::ToolUse;
         use harness_core::event::AgentFinished;
         use harness_core::event::AgentSpawned;
         use harness_core::event::MessageAppended;
         use harness_core::render_text;
+        use harness_core::text_content;
         use harness_testing::MemoryJournal;
         use serde_json::Value;
 
@@ -705,6 +707,33 @@ mod tests {
             assert!(!is_error);
             let value: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(value, json!({"agent_id": child, "reply": "child reply"}));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_resumed_parent_ignores_the_child_of_an_earlier_call_with_the_same_id() {
+            let journal = Arc::new(MemoryJournal::new());
+            let parent = parent(&journal).await;
+            let child = AgentId::new();
+            let done = finished(child, Some("earlier reply"), None);
+            let lineage = Lineage::root().child(parent);
+            journal_agent(&journal, child, lineage, Some("t1"), vec![], Some(done)).await;
+            let result = ToolResult {
+                id: "t1".into(),
+                content: text_content("earlier reply"),
+                is_error: false,
+            };
+            let call =
+                ToolUse { id: "t1".into(), name: "task".into(), input: json!({"prompt": "q"}) };
+            let calling = Message::new(Role::Assistant, vec![Block::ToolUse(call)]);
+            for message in [Message::tool_results(vec![result]), calling] {
+                let message = Arc::new(message);
+                let appended = MessageAppended { agent: parent, message, usage: None, stop: None };
+                journal.append(&[Arc::new(appended.into())]).await.unwrap();
+            }
+
+            let (text, is_error) = resumed_result(journal, parent).await;
+            assert!(is_error);
+            assert!(text.starts_with("unknown outcome:"), "{text}");
         }
 
         #[tokio::test(flavor = "multi_thread")]
