@@ -47,6 +47,7 @@ use harness_policies::Served;
 use harness_policies::Service;
 use harness_policies::Turns;
 use harness_testing::EchoTool;
+use harness_testing::PreservedThinking;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use serde_json::json;
@@ -193,6 +194,7 @@ fn agent(provider: Arc<dyn Provider>) -> Agent {
         max_turns: NonZeroU32::new(2),
         max_tool_concurrency: NonZeroUsize::new(4).unwrap(),
     };
+    let provider = Arc::new(PreservedThinking::new(provider));
     Agent::new(provider, Arc::new(Service::new(Arc::new(Chat::new(turns)))))
         .instructions("Be brief.")
         .tool(Arc::new(EchoTool))

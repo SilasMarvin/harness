@@ -1,9 +1,9 @@
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
+use std::path::Path;
 use std::sync::Arc;
 
 use harness_core::Agent;
-use harness_core::AgentId;
 use harness_core::Block;
 use harness_core::Cx;
 use harness_core::Lifetime;
@@ -24,8 +24,10 @@ use harness_tools::ReadFileOptions;
 use harness_tools::ReadFileTool;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use tokio::sync::watch;
 
 use crate::broadcast::BroadcastTool;
+use crate::broadcast::Peer;
 use crate::finish_review::FinishReviewTool;
 use crate::finish_review::extract_summary;
 use crate::repo_context;
@@ -87,12 +89,16 @@ impl Tool for ReviewTool {
         let m1 = cx.reserve_inbox();
         let m2 = cx.reserve_inbox();
         let (name1, name2) = ("reviewer-1", "reviewer-2");
-        let a1 = build_agent(name1, self.provider.clone(), policy.clone(), m2.id())?;
-        let a2 = build_agent(name2, self.provider.clone(), policy.clone(), m1.id())?;
+        let (done1, finished1) = watch::channel(false);
+        let (done2, finished2) = watch::channel(false);
+        let peer1 = Peer { id: m1.id(), finished: finished1 };
+        let peer2 = Peer { id: m2.id(), finished: finished2 };
+        let a1 = build_agent(name1, self.provider.clone(), policy.clone(), peer2)?;
+        let a2 = build_agent(name2, self.provider.clone(), policy.clone(), peer1)?;
 
         // The kickoff is each agent's prompt, so it is the first message its model sees, whatever
         // the other agent has already sent.
-        let ctx = repo_context::load();
+        let ctx = repo_context::load(Path::new("."));
         let kickoff =
             format!("{}\n\nTask: {}{}", self.system_prompt, task, repo_context::render(&ctx));
 
@@ -100,11 +106,19 @@ impl Tool for ReviewTool {
         let h2 = cx.spawn(a2, Lifetime::Call).prompt(kickoff).inbox(&m2).execute().await?;
 
         // The Collaborative policy finishes when the agent dispatches finish_review. Wait for both;
-        // if either fails, this call returns, which cancels the other.
-        let (m1_msg, m2_msg) =
-            tokio::try_join!(async { h1.join().await.map_err(|e| join_error(name1, e)) }, async {
-                h2.join().await.map_err(|e| join_error(name2, e))
-            })?;
+        // if either fails, this call returns, which cancels the other. One that has finished ends
+        // the other's wait for a message from it.
+        let join1 = async {
+            let joined = h1.join().await;
+            done1.send_replace(true);
+            joined.map_err(|e| join_error(name1, e))
+        };
+        let join2 = async {
+            let joined = h2.join().await;
+            done2.send_replace(true);
+            joined.map_err(|e| join_error(name2, e))
+        };
+        let (m1_msg, m2_msg) = tokio::try_join!(join1, join2)?;
 
         let s1 = extract_summary(&m1_msg);
         let s2 = extract_summary(&m2_msg);
@@ -139,7 +153,7 @@ fn build_agent(
     name: &str,
     provider: Arc<dyn Provider>,
     policy: Arc<dyn Policy>,
-    peer: AgentId,
+    peer: Peer,
 ) -> Result<Agent, ToolError> {
     let cwd = std::env::current_dir().map_err(ToolError::message)?;
     Ok(Agent::new(provider, policy)
@@ -182,6 +196,8 @@ fn describe_last(msg: &Message) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use harness_core::Block;
     use harness_core::Content;
     use harness_core::Cx;
@@ -191,6 +207,7 @@ mod tests {
     use harness_core::NoopJournal;
     use harness_core::Role;
     use harness_core::ToolUse;
+    use harness_testing::PreservedThinking;
     use harness_testing::ScriptedProvider;
     use harness_testing::Step;
     use serde_json::json;
@@ -256,6 +273,7 @@ mod tests {
             Step::tool_use("t", "finish_review", json!({ "summary": "summary 2" }))
                 .text_before("summary 2"),
         ]));
+        let combined = Arc::new(PreservedThinking::new(combined));
         let tool = ReviewTool::new(combined, DEFAULT_REVIEW_SYSTEM_PROMPT);
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let cx = Cx::for_test(&harness);
@@ -267,6 +285,31 @@ mod tests {
         assert!(text.contains("--- Agent 1 ---"), "got: {text}");
         assert!(text.contains("--- Agent 2 ---"), "got: {text}");
         harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_reviewer_stops_waiting_for_one_that_has_finished() {
+        // The first reviewer to call the model finishes; the other asks it something and waits,
+        // in turn after it has finished and while it is still at work.
+        for (finishes_after, asks_after) in [(0, 100), (100, 0)] {
+            let after = |ms| tokio::time::sleep(Duration::from_millis(ms));
+            let finish =
+                |summary| Step::tool_use("f", "finish_review", json!({ "summary": summary }));
+            let ask = json!({ "content": "What do you think?", "wait_for_response": true });
+            let provider = Arc::new(ScriptedProvider::new([
+                finish("Looks fine.").after(after(finishes_after)),
+                Step::tool_use("b", "broadcast_message", ask).after(after(asks_after)),
+                finish("Fine here too."),
+            ]));
+            let checked = Arc::new(PreservedThinking::new(provider.clone()));
+            let tool = ReviewTool::new(checked, DEFAULT_REVIEW_SYSTEM_PROMPT);
+            let harness = Harness::builder(Arc::new(NoopJournal)).build();
+            let review = tool.invoke(json!({ "task": "review it" }), Cx::for_test(&harness));
+            let review = tokio::time::timeout(Duration::from_secs(10), review).await;
+            harness.shutdown().await;
+            let review = review.expect("the review hangs").unwrap().to_string();
+            assert!(review.contains("Looks fine.") && review.contains("Fine here too."));
+        }
     }
 
     #[tokio::test]

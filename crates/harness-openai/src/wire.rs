@@ -227,6 +227,9 @@ pub struct StreamDelta {
     /// Reasoning text, sent by compatible servers (not by OpenAI itself).
     #[serde(default)]
     pub reasoning_content: Option<String>,
+    /// The same, as vLLM, OpenRouter and Ollama name it. A server may send both.
+    #[serde(default)]
+    pub reasoning: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub tool_calls: Vec<ToolCallDelta>,
     /// The deprecated form of a tool call.

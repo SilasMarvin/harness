@@ -87,7 +87,7 @@ async fn a_resumed_structured_output_checks_its_journaled_reply_before_asking_ag
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn new_states_the_schema_in_every_request_but_not_in_the_history() {
+async fn new_states_the_schema_at_the_same_place_in_every_request_but_not_in_the_history() {
     let provider =
         Arc::new(ScriptedProvider::new(vec![Step::text("three"), Step::text("{\"n\": 3}")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -98,9 +98,9 @@ async fn new_states_the_schema_in_every_request_but_not_in_the_history() {
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
     for request in &requests {
-        let last = request.messages.last().unwrap();
-        assert_eq!(last.role, Role::System);
-        let schema = last.text();
+        assert_eq!(request.messages[0].text(), "count");
+        assert_eq!(request.messages[1].role, Role::System);
+        let schema = request.messages[1].text();
         assert!(schema.contains("JSON Schema") && schema.contains("\"How many.\""), "{schema}");
     }
     let history = handle.snapshot().history.clone();
@@ -137,7 +137,7 @@ where
     let handle = harness.spawn(agent).prompt("answer").execute().await.unwrap();
     let accepted = handle.join().await.expect("the reply is accepted");
     harness.shutdown().await;
-    let note = provider.requests()[0].messages.last().unwrap().text();
+    let note = provider.requests()[0].messages[0].text();
     let (_, schema) = note.split_once("JSON Schema: ").unwrap();
     (serde_json::from_str(schema).unwrap(), StructuredOutput::<T>::parse(&accepted.text()).unwrap())
 }

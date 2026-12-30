@@ -39,6 +39,7 @@ pub use read::GrepInput;
 pub use read::GrepTool;
 pub use read::ListInput;
 pub use read::ListTool;
+use read::clip;
 use read::run;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -123,18 +124,24 @@ impl Team {
             .tool(Arc::new(BashTool::new(&self.dir, BashOptions::default())?)))
     }
 
-    /// Run the shell `command` in the repository; its exit code and combined output, cut to
-    /// `max` bytes.
-    async fn sh(&self, command: &str, max: usize, cx: &Cx) -> Result<(i32, String), ToolError> {
-        run(&self.dir, "sh", &["-c", command], max, cx).await
-    }
-
     /// The working tree's tree id, staged in a scratch index so the repository's own index is
     /// left alone.
     async fn snapshot(&self, cx: &Cx) -> Result<String, ToolError> {
-        match self.sh(SNAPSHOT, usize::MAX, cx).await? {
-            (0, tree) => Ok(tree.trim().to_string()),
-            (_, err) => Err(ToolError::message(format!("git snapshot failed: {err}"))),
+        let ran = run(&self.dir, "sh", &["-c", SNAPSHOT], cx).await?;
+        match ran.code {
+            0 => Ok(ran.stdout.trim().to_string()),
+            _ => Err(ToolError::message(format!("git snapshot failed: {}", ran.stderr))),
+        }
+    }
+
+    /// What changed from tree `base` to tree `tree`: the stat, then the diff.
+    async fn diff(&self, base: &str, tree: &str, cx: &Cx) -> Result<String, ToolError> {
+        let args = ["diff", "--stat", "--patch", base, tree];
+        let ran = run(&self.dir, "git", &args, cx).await?;
+        match ran.code {
+            0 if ran.stdout.is_empty() => Ok("(no changes)".into()),
+            0 => Ok(clip(&ran.stdout, DIFF_MAX)),
+            _ => Err(ToolError::message(format!("git diff failed: {}", ran.stderr))),
         }
     }
 }
@@ -366,13 +373,11 @@ impl Tool for Build {
         let report = report(handle).await?;
 
         let tree = self.team.snapshot(&cx).await?;
-        let diff = format!("git diff --stat {base} {tree}; git diff {base} {tree}");
-        let (_, diff) = self.team.sh(&diff, DIFF_MAX, &cx).await?;
-        let diff = if diff.trim().is_empty() { "(no changes)".to_string() } else { diff };
-        let (code, output) = self.team.sh(&self.team.test, usize::MAX, &cx).await?;
-        let verdict = if code == 0 { "passed" } else { "FAILED" };
-        let lines: Vec<&str> = output.lines().collect();
-        let tail = lines[lines.len().saturating_sub(if code == 0 { 4 } else { 30 })..].join("\n");
+        let diff = self.team.diff(&base, &tree, &cx).await?;
+        let test = run(&self.team.dir, "sh", &["-c", &self.team.test], &cx).await?;
+        let (verdict, shown) = if test.code == 0 { ("passed", 4) } else { ("FAILED", 30) };
+        let lines: Vec<&str> = test.stdout.lines().chain(test.stderr.lines()).collect();
+        let tail = lines[lines.len().saturating_sub(shown)..].join("\n");
         Ok(format!(
             "{name} on step {}:\n{report}\n\nDiff of step {} so far:\n{diff}\n\nTests \
              (`{}`): {verdict}\n{tail}",

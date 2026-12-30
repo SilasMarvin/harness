@@ -70,7 +70,8 @@ impl Agent {
     /// Give the agent instructions, a system message. A spawn puts it at the head of the agent's
     /// history, as a [`Message::system`] journaled with the rest of the seed. A resume whose
     /// restored history does not start with this message replaces its leading system message
-    /// with it, or inserts it when there is none, and journals the result as a
+    /// with it, or inserts it when there is none, takes out the reasoning
+    /// [bound](crate::without_bound_thinking) to what was there, and journals the result as a
     /// [`ContextCheckpoint`](crate::event::ContextCheckpoint) before the seed; while calls it left
     /// [parked](crate::Cx::parked) are open, that waits for the first
     /// [`Session::build_request`](crate::Session::build_request) after they are answered. An agent

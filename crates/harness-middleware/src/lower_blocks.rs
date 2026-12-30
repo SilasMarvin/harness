@@ -26,6 +26,11 @@ type Lower = dyn Fn(&Block) -> Option<Content> + Send + Sync;
 /// takes only text there. Only the request is rewritten; the history and
 /// journal keep the original blocks, so the agent can be resumed and the blocks lowered differently
 /// later.
+///
+/// The function must do the same to the same block in every request of a conversation: a provider
+/// that [binds reasoning](harness_core::without_bound_thinking) to what came before it refuses a
+/// request in which that has changed. Reasoning bound to a block of its own message that is
+/// rewritten is left out of the request, since the model wrote it after the original.
 pub struct LowerBlocks {
     lower: Box<Lower>,
 }
@@ -50,6 +55,8 @@ impl LowerBlocks {
     /// `content` rewritten, or `None` if nothing in it changed.
     fn content(&self, content: &[Block]) -> Option<Content> {
         let mut changed = false;
+        // Whether what a reasoning block after this was written after has changed.
+        let mut unbound = false;
         let mut out: Content = Vec::with_capacity(content.len());
         for block in content {
             let lowered = (self.lower)(block).or_else(|| match block {
@@ -67,14 +74,26 @@ impl LowerBlocks {
             });
             match lowered {
                 Some(blocks) => {
+                    // No signature covers whether there was other reasoning.
+                    unbound |= !(is_thinking(block) && blocks.is_empty());
                     out.extend(blocks);
                     changed = true;
                 }
+                None if unbound && is_bound(block) => {}
                 None => out.push(block.clone()),
             }
         }
         changed.then_some(out)
     }
+}
+
+fn is_thinking(block: &Block) -> bool {
+    matches!(block, Block::Thinking(_) | Block::RedactedThinking(_))
+}
+
+/// Whether `block` is reasoning a provider bound to what came before it.
+fn is_bound(block: &Block) -> bool {
+    is_thinking(block) && block.as_thinking().is_none_or(|thinking| thinking.signature.is_some())
 }
 
 #[async_trait]

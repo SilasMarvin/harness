@@ -1,6 +1,6 @@
 # harness-middleware
 
-Reference middleware for harness-core: Budget, TurnLimit, Retry, Summarize, LowerBlocks and
+Reference middleware for harness-core: Budget, TurnLimit, TurnWarning, Retry, Summarize, LowerBlocks and
 SchemaValidation.
 
 The guide is the crate documentation, at <https://docs.rs/harness-middleware> or, in a checkout of
