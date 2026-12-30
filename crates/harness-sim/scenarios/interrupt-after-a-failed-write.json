@@ -1,0 +1,55 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Do": {
+              "Background": [
+                {
+                  "AwaitDelivery": 5000
+                },
+                {
+                  "AwaitDelivery": 0
+                },
+                {
+                  "Interrupt": {
+                    "to": "Me",
+                    "note": "None"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "Do": {
+              "Background": [
+                {
+                  "AwaitDelivery": 5000
+                }
+              ]
+            }
+          },
+          "Step"
+        ]
+      }
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached",
+          "join": 1000
+        }
+      }
+    ]
+  ],
+  "faults": {
+    "Listed": {
+      "append a0 1": "Panic"
+    }
+  },
+  "append_takes": 50
+}

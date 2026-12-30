@@ -663,7 +663,7 @@ impl Checker<'_> {
                     && self.at(op.begun) <= self.at(it.ended)
                     && op.ended.is_none_or(|ended| self.at(ended) >= self.at(it.begun))
             });
-            if sure && !waiting && !self.is_stopped(life, it.ended) || waiting && !maybe {
+            if sure && !waiting && !self.is_over(life, it.ended) || waiting && !maybe {
                 let detail =
                     format!("{name} is listed as waiting for input at #{}: {waiting}", it.begun);
                 found.push(("waiting", detail));
