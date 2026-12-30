@@ -21,6 +21,7 @@ use crate::plan::Io;
 use crate::plan::Micros;
 use crate::plan::Plan;
 use crate::plan::PolicyPlan;
+use crate::policy::REFUSED_PUSH;
 use crate::rules;
 use crate::run::Probe;
 use crate::sched::End;
@@ -1064,6 +1065,12 @@ impl Checker<'_> {
                         _ => None,
                     }) == Some("recv");
                     (*agent, error.clone())
+                }
+                // The checks of the journal and of the live history see that it changed neither.
+                What::SessionEnded { call: REFUSED_PUSH, error: Some(Error::Failed(why)), .. }
+                    if why.starts_with("the message cannot be appended: ") =>
+                {
+                    continue;
                 }
                 What::SessionEnded { agent, call, error: Some(error) } => {
                     waits = *call == "recv";

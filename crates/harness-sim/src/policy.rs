@@ -75,6 +75,9 @@ impl Policy for Watched {
     }
 }
 
+/// What a run calls the push of a message that no history may hold.
+pub const REFUSED_PUSH: &str = "refused push";
+
 /// Makes the moves of a plan.
 pub struct Moves {
     pub world: Arc<World>,
@@ -127,6 +130,12 @@ impl Moves {
     async fn push(&self, session: &mut Session, message: Message) -> Result<()> {
         let agent = session.cx().agent_id();
         self.call(agent, "push", session.push(message)).await
+    }
+
+    /// Push `message`, which no history may hold.
+    async fn push_refused(&self, session: &mut Session, message: Message) {
+        let agent = session.cx().agent_id();
+        let _ = self.call(agent, REFUSED_PUSH, session.push(message)).await;
     }
 
     async fn receive(&self, session: &mut Session, patience: Micros) -> Result<()> {
@@ -195,10 +204,10 @@ impl Moves {
             Move::PushOrphanResult => {
                 let content = text_content("orphan");
                 let result = ToolResult { id: "orphan".into(), content, is_error: false };
-                let _ = self.push(session, Message::tool_results(vec![result])).await;
+                self.push_refused(session, Message::tool_results(vec![result])).await;
             }
             Move::PushEmptyResults => {
-                let _ = self.push(session, Message::new(Role::Tool, Vec::new())).await;
+                self.push_refused(session, Message::new(Role::Tool, Vec::new())).await;
             }
             Move::Compact => {
                 if let Some(kept) = rules::compact(session.history()) {
