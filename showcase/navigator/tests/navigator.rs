@@ -98,12 +98,14 @@ async fn an_edit_reaches_the_navigator_and_its_note_the_drivers_next_turn() {
         Step::text("ok"),
         Step::text("ok"),
     ]));
-    // The driver's second call waits for the navigator's note, so its third turn is the first
-    // that can see it.
+    // The navigator starts once the driver has made its second call, which waits for the
+    // navigator's note. So the note comes during that call, and the driver's next turn is its third.
     let reviewed = navigator.clone();
     let held = gate(&driver, 1, Arc::new(move || reviewed.calls() >= 2));
+    let called = held.clone();
+    let after = gate(&navigator, 0, Arc::new(move || called.calls.load(Ordering::SeqCst) >= 2));
 
-    let report = pair(repo.path(), held, navigator.clone()).await;
+    let report = pair(repo.path(), held, after).await;
 
     let (role, edit) = last_message(&navigator, 0);
     assert_eq!(role, Role::User);
