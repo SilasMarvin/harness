@@ -131,7 +131,7 @@ fn a_stop_is_never_reported_as_an_interrupt_or_a_failure() {
             for _ in 0..ROUNDS {
                 let (error, events) = stop_during(stop, operation);
                 assert!(matches!(error, Some(Error::Cancelled)), "{stop:?} {operation}: {error:?}");
-                assert!(!events.contains(&"agent_interrupted".into()), "{events:?}");
+                assert!(!events.contains(&"interrupted".into()), "{events:?}");
                 let cause = match stop {
                     Stop::Cancel => "finished Cancelled",
                     Stop::ShutDown => "finished ShutDown",
@@ -200,7 +200,7 @@ fn joining(lifetime: Lifetime) -> Agent {
         }
         .boxed()
     });
-    looping([calls("join", &["a", "b"])]).tool(join)
+    looping([calls("join", &["a", "b", "c", "d"])]).tool(join)
 }
 
 #[test]
@@ -208,11 +208,13 @@ fn a_shutdown_stops_the_sub_agents_of_a_call_as_shut_down() {
     for _ in 0..ROUNDS {
         let (harness, journal) = harness();
         block_on(async {
-            harness.spawn(joining(Lifetime::Call)).prompt("go").execute().await.unwrap();
-            wait_for_waiting(&harness, 2);
+            for _ in 0..4 {
+                harness.spawn(joining(Lifetime::Call)).prompt("go").execute().await.unwrap();
+            }
+            wait_for_waiting(&harness, 16);
             harness.shutdown().await;
         });
-        check_causes(&journal, 3, CancelCause::ShutDown);
+        check_causes(&journal, 20, CancelCause::ShutDown);
     }
 }
 

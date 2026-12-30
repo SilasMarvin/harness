@@ -3,13 +3,13 @@
 #[allow(dead_code)]
 mod common;
 
-use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 use std::pin::pin;
 use std::sync::Arc;
 
 use common::FaultyJournal;
 use common::Gate;
+use common::ONE;
 use common::brief;
 use common::brief_history;
 use common::check_settled;
@@ -31,8 +31,6 @@ use harness_core::text_content;
 use harness_testing::MemoryJournal;
 use harness_testing::Step;
 use tokio::sync::watch;
-
-const ONE: NonZeroUsize = NonZeroUsize::MIN;
 
 /// The append that is held, and the agent it is of.
 struct Held {

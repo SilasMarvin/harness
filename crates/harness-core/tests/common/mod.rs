@@ -161,6 +161,8 @@ impl Policy for PolicyFn {
     }
 }
 
+pub const ONE: NonZeroUsize = NonZeroUsize::MIN;
+
 /// A policy that does what `run` does.
 pub fn policy(
     run: impl for<'a> Fn(&'a mut Session) -> BoxFuture<'a, harness_core::Result<Arc<Message>>>
@@ -378,6 +380,11 @@ pub async fn journaled(journal: &MemoryJournal, agent: AgentId) -> Vec<Arc<Messa
 /// Shut `harness` down and check what it leaves: nothing runs, and each agent that started has
 /// finished, last, with a valid history that answers every call.
 pub async fn check_settled(harness: &Harness, journal: &MemoryJournal) {
+    check_settled_after(0, harness, journal).await;
+}
+
+/// The same for a journal whose agent stopped without a finish `crashes` times.
+pub async fn check_settled_after(crashes: usize, harness: &Harness, journal: &MemoryJournal) {
     harness.shutdown().await;
     assert!(harness.live_agents().is_empty());
     let mut agents: Vec<AgentId> = Vec::new();
@@ -389,11 +396,11 @@ pub async fn check_settled(harness: &Harness, journal: &MemoryJournal) {
     for agent in agents {
         let events = journal.events_of(agent);
         let brief = brief(&events);
-        let mut running = false;
+        let (mut running, mut open) = (false, 0);
         for event in &events {
             match &**event {
                 Event::AgentSpawned(_) => {
-                    assert!(!std::mem::replace(&mut running, true), "{brief:?}")
+                    open += usize::from(std::mem::replace(&mut running, true))
                 }
                 Event::AgentFinished(_) => {
                     assert!(std::mem::replace(&mut running, false), "{brief:?}")
@@ -401,6 +408,7 @@ pub async fn check_settled(harness: &Harness, journal: &MemoryJournal) {
                 _ => assert!(running, "{brief:?}"),
             }
         }
+        assert_eq!(open, crashes, "{brief:?}");
         assert!(!running, "left open: {brief:?}");
         let history = journaled(journal, agent).await;
         check_tool_pairing(&history).unwrap_or_else(|why| panic!("{why}: {brief:?}"));
