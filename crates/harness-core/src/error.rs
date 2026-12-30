@@ -101,6 +101,12 @@ pub enum Error {
     #[error("the journal already holds agent {0}")]
     AlreadyJournaled(AgentId),
 
+    /// The agent changed in the journal after a resume read it: another runtime sharing the
+    /// journal wrote to it or removed it. The resume journaled nothing. Resume the agent again to
+    /// read its current records.
+    #[error("agent {0} changed in the journal while it was being resumed; resume it again")]
+    StaleResume(AgentId),
+
     /// The journal holds nothing for this id, so it cannot be resumed, abandoned, or removed.
     #[error("the journal holds nothing for agent {0}")]
     NotJournaled(AgentId),

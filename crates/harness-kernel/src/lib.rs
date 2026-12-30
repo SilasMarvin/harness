@@ -8,6 +8,12 @@ mod ids;
 mod io;
 mod kernel;
 mod rules;
+#[cfg(test)]
+mod tests;
+
+// Its specification of a journal is shared with the integration tests.
+#[cfg(test)]
+extern crate self as harness_kernel;
 
 pub use ids::CallId;
 pub use ids::DeliveryId;
@@ -22,7 +28,6 @@ pub use io::Outcome;
 pub use io::Receive;
 pub use io::Reply;
 pub use io::Request;
-pub use io::Reread;
 pub use io::Source;
 pub use io::Written;
 pub use kernel::Phase;

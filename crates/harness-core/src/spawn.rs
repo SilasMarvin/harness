@@ -169,52 +169,8 @@ fn first_lineage(records: &[Record]) -> Lineage {
 fn resume_context(records: &[Record], agent: AgentId) -> Result<Resume> {
     let Replay { history, last_reply, turn, interrupted } = replay(records, Some(agent))?;
     let unanswered = unanswered(agent, &history)?;
-    let read = ResumeRead {
-        first: records.iter().map(|r| r.seq).min().unwrap_or(0),
-        through: records.iter().map(|r| r.seq).max().unwrap_or(0),
-    };
-    Ok(Resume { history, unanswered, last_reply, turn, interrupted, read })
-}
-
-/// The sequences of the first and last records a resume read.
-#[derive(Clone, Copy)]
-pub(crate) struct ResumeRead {
-    first: u64,
-    through: u64,
-}
-
-/// Fails if the records a resume of `agent` reads have changed since `read`, but for the
-/// `AgentSpawned` the resume has just journaled: another runtime wrote to the agent, or its
-/// records were removed, between the resume's read and its `AgentSpawned`, so the history it read
-/// is stale.
-pub(crate) async fn check_unchanged(
-    runtime: &RuntimeShared,
-    agent: AgentId,
-    read: ResumeRead,
-) -> Result<()> {
-    let records = load_records(runtime, agent).await?;
-    let mut later = records.iter().filter(|r| r.seq > read.through);
-    match (later.next(), later.next()) {
-        (Some(only), None) if matches!(*only.event, Event::AgentSpawned(_)) => {}
-        (None, _) => {
-            return Err(Error::Journal(format!(
-                "agent {agent}: the journal did not return the resume's AgentSpawned after \
-                 appending it"
-            )));
-        }
-        _ => {
-            return Err(Error::Journal(format!(
-                "agent {agent} was written to by another runtime while it was being resumed; \
-                 resume it again"
-            )));
-        }
-    }
-    if records.first().map(|r| r.seq) != Some(read.first) {
-        return Err(Error::Journal(format!(
-            "agent {agent}'s records were removed while it was being resumed; resume it again"
-        )));
-    }
-    Ok(())
+    let after = records.last().map(|r| r.seq);
+    Ok(Resume { history, unanswered, last_reply, turn, interrupted, after })
 }
 
 /// `history` with its leading system message replaced by `instructions`, or with `instructions`
@@ -301,14 +257,15 @@ pub(crate) async fn recovered_results(
 }
 
 /// A resumed agent's journaled history, the tool uses it left unanswered, its latest reply, its
-/// turn count, and whether its latest work ended in an interrupt.
+/// turn count, whether its latest work ended in an interrupt, and the sequence of the newest record
+/// read.
 struct Resume {
     history: Vec<Arc<Message>>,
     unanswered: Vec<ToolUse>,
     last_reply: Option<LastReply>,
     turn: u32,
     interrupted: bool,
-    read: ResumeRead,
+    after: Option<u64>,
 }
 
 /// Where a new agent sits in the agent tree: its lineage, what ends it, the scope its own is a
@@ -355,10 +312,10 @@ async fn run_spawn(
     }
     let chain = compose(&runtime.spawn_mw, &agent.spawn_mw, runtime.spawn_terminal.clone());
     let (reservation, live_agents) = runtime.reserve_live();
-    let (resumed, unanswered, last_reply, resumed_turn, resumed_read, resumed_interrupted) =
+    let (resumed, unanswered, last_reply, resumed_turn, resumed_after, resumed_interrupted) =
         match resume {
-            Some(Resume { history, unanswered, last_reply, turn, interrupted, read }) => {
-                (Some(history), unanswered, last_reply, Some(turn), Some(read), interrupted)
+            Some(Resume { history, unanswered, last_reply, turn, interrupted, after }) => {
+                (Some(history), unanswered, last_reply, Some(turn), after, interrupted)
             }
             None => (None, Vec::new(), None, None, None, false),
         };
@@ -369,7 +326,7 @@ async fn run_spawn(
         unanswered,
         last_reply,
         resumed_turn,
-        resumed_read,
+        resumed_after,
         resumed_interrupted,
         lineage: parent.lineage,
         lifetime: parent.lifetime,
@@ -494,16 +451,15 @@ impl<'a> ResumeBuilder<'a> {
     /// Fails with [`Error::DuplicateAgent`] while the id is registered (the agent is still
     /// running or its inbox is reserved), with [`Error::NotJournaled`] when the journal holds
     /// nothing for it, and with [`Error::ShutDown`] once [`Harness::shutdown`] has been called.
-    /// Also fails with [`Error::Journal`] when another runtime sharing the journal wrote to the
-    /// agent, or the agent's records were removed, after this resume read it; the resume then
-    /// journals only its `AgentSpawned` and an `AgentFinished` holding the error, and resuming
-    /// again reads the newer records.
+    /// Also fails with [`Error::StaleResume`], journaling nothing, when another runtime sharing
+    /// the journal wrote to the agent or removed it after this resume read it; resuming again
+    /// reads its current records.
     pub async fn execute(self) -> Result<AgentHandle> {
         let Self { harness, id, agent, seed } = self;
         let shared = &harness.shared;
         // Claim the id before reading its journal, so nothing in this runtime appends to it
-        // between the read and the claim. Another runtime sharing the journal is caught by
-        // `check_unchanged` once the resume is journaled.
+        // between the read and the claim. The journal refuses the resume's `AgentSpawned` if
+        // another runtime has appended since.
         let events = Some(Arc::downgrade(&shared.events));
         let reservation = InboxReservation::adopt(shared.router.clone(), id, events)?;
         let records = load_records(shared, id).await?;

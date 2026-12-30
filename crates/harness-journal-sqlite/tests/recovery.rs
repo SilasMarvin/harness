@@ -239,6 +239,7 @@ async fn a_resumed_service_serves_the_same_with_and_without_superseded_records()
             policy: "p".into(),
             name: None,
             resumed,
+            after: None,
             tool_use: None,
             lifetime: None,
         }))

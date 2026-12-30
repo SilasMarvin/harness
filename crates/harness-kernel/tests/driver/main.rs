@@ -1,9 +1,8 @@
 //! An asynchronous driver small enough to read, and what a harness needs of it.
 
-#[path = "../common/mod.rs"]
-mod common;
-
 mod agent;
+#[path = "../../src/tests/history.rs"]
+mod history;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,8 +15,9 @@ use agent::Session;
 use agent::Tool;
 use agent::Work;
 use agent::said;
-use common::history::first_fault;
 use harness_kernel::*;
+use history::first_fault;
+use history::first_fault_read;
 use tokio::sync::oneshot;
 use tokio::time::sleep;
 use tokio::time::timeout;
@@ -57,6 +57,7 @@ async fn never() -> Said {
 fn check(journal: &Journal) {
     let entries = journal.entries();
     assert_eq!(first_fault(&entries), None, "{entries:?}");
+    assert_eq!(first_fault_read(&entries), None, "{entries:?}");
 }
 
 async fn run<F>(journal: &Journal, tools: Tool, policy: impl FnOnce(Session) -> F) -> Agent
@@ -248,6 +249,26 @@ async fn a_parked_call_survives_a_shutdown_and_a_resume() {
     ];
     assert_eq!(journal.texts(), told);
     check(&journal);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_of_two_starts_from_the_same_journal_is_refused() {
+    let journal = Journal::new(TICK);
+    for (error, spawns) in [(Error::AlreadyJournaled, 1), (Error::Stale, 2)] {
+        let start = || {
+            let policy = |mut s: Session| async move {
+                s.call("", model(&[], "done")).await.unwrap();
+            };
+            Agent::start(journal.clone(), true, slow(), vec![user("go")], policy)
+        };
+        let (first, second) = tokio::join!(start(), start());
+        first.unwrap().join().await;
+        assert_eq!(second.err(), Some(error));
+        let entries = journal.entries();
+        let spawned = entries.iter().filter(|e| matches!(e, Entry::Spawned { .. })).count();
+        assert_eq!((spawned, entries.len()), (spawns, spawns * 4));
+        check(&journal);
+    }
 }
 
 #[tokio::test(start_paused = true)]

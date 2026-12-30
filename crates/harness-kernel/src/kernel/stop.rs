@@ -27,11 +27,11 @@ impl State {
         self.abort(cause, out);
         self.forget_interrupts(out);
         self.end_waits(Error::Stopped(cause), out);
-        if let Some(resume) = &mut self.resume
-            && !resume.recovering.is_empty()
-        {
-            resume.recovering = Vec::new();
+        if let Some(resume) = self.resume.take() {
+            // Nothing of it is journaled, so the agent can be resumed again.
             out.push(Effect::StopRecovery);
+            tell(out, resume.op, Err(Error::Stopped(cause)));
+            self.over(false, out);
         }
     }
 

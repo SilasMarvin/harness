@@ -40,6 +40,16 @@ impl Journal {
         Journal { lines: Arc::default(), delay, fail: None }
     }
 
+    /// Append all of `lines`, or none if the journal does not have the length `claimed`.
+    fn append(&self, new: Vec<Line>, claimed: Option<usize>) -> Written {
+        let mut lines = self.lines.lock().unwrap();
+        if claimed.is_some_and(|length| length != lines.len()) {
+            return Written::Refused;
+        }
+        lines.extend(new);
+        Written::Durable
+    }
+
     pub fn entries(&self) -> Vec<Entry> {
         self.lines.lock().unwrap().iter().map(|l| l.0.clone()).collect()
     }
@@ -121,14 +131,14 @@ impl Agent {
             children: vec![],
         };
         let agent = Agent { inner: Arc::new(Mutex::new(inner)), over, ends: Arc::new(ends) };
-        tokio::spawn(agent.clone().write(journal.clone(), writes));
         let read = journal.entries();
+        tokio::spawn(agent.clone().write(journal.clone(), read.len(), writes));
         let (shapes, texts) = split(seed);
         let start = agent.ask(texts, |op| {
             if read.is_empty() {
                 Input::Spawn { op, seed: shapes }
             } else {
-                Input::Resume { op, first: 0, journal: read, seed: shapes }
+                Input::Resume { op, journal: read, seed: shapes }
             }
         });
         start.reply().await?;
@@ -143,16 +153,23 @@ impl Agent {
     }
 
     /// The one writer. Appends are made in the order the kernel asks for them.
-    async fn write(self, journal: Journal, mut writes: mpsc::UnboundedReceiver<Vec<Line>>) {
+    /// The first, a spawn, claims a journal of `read` entries.
+    async fn write(
+        self,
+        journal: Journal,
+        read: usize,
+        mut writes: mpsc::UnboundedReceiver<Vec<Line>>,
+    ) {
         let mut at = 0;
         while let Some(lines) = writes.recv().await {
             tokio::time::sleep(journal.delay).await;
-            let fails = journal.fail == Some(at);
+            let written = if journal.fail == Some(at) {
+                Written::Failed
+            } else {
+                journal.append(lines, (at == 0).then_some(read))
+            };
             at += 1;
-            if !fails {
-                journal.lines.lock().unwrap().extend(lines);
-            }
-            self.input(Input::Written(if fails { Written::Failed } else { Written::Durable }));
+            self.input(Input::Written(written));
         }
     }
 
@@ -249,10 +266,6 @@ impl Inner {
             Effect::Refused(error) => assert_eq!(error, Error::Closed),
             Effect::Queued(delivery) => self.queued = delivery,
             Effect::StopRecovery => {}
-            // Nobody else writes this journal.
-            Effect::Reread => {
-                Self::answer(agent, async { Input::Reread(Some(Reread { first: 0, later: 1 })) });
-            }
             Effect::Recover(call) => {
                 Self::answer(agent, async move { Input::Recovered(call) });
             }

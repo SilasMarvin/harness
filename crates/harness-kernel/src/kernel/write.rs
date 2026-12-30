@@ -2,7 +2,6 @@
 
 use super::Op;
 use super::Phase;
-use super::Stage;
 use super::State;
 use super::Then;
 use super::Write;
@@ -39,9 +38,18 @@ impl State {
         }
     }
 
-    /// Do what the input made possible.
+    /// Do what the input made possible, then what a lost write made possible.
     pub(super) fn settle(&mut self, out: &mut Vec<Effect>) {
-        self.finish_resume(out);
+        self.advance(out);
+        if !self.write_next(out) {
+            self.advance(out);
+            self.write_next(out);
+        }
+    }
+
+    /// Take every step that waits for nothing.
+    pub(super) fn advance(&mut self, out: &mut Vec<Effect>) {
+        self.finish_resume();
         self.dispatch(out);
         self.begin_pending(out);
         if !self.is_engaged() && self.waits_for_input() {
@@ -49,9 +57,6 @@ impl State {
         }
         if self.phase == Phase::Finishing && self.children_closed && matches!(self.op, Op::None) {
             self.finish();
-        }
-        if !self.write_next(out) {
-            self.write_next(out);
         }
     }
 
@@ -104,12 +109,6 @@ impl State {
         self.history = writing.after;
         match writing.then {
             Then::Spawned { op } | Then::Resumed { op } => self.run(op, out),
-            Then::Claimed { .. } => {
-                if let Some(resume) = &mut self.resume {
-                    resume.stage = Stage::Rereading;
-                    out.push(Effect::Reread);
-                }
-            }
             Then::Done { op, reply, landed } => {
                 let landed = landed && !self.history.open().is_empty();
                 if self.dropped && landed {
@@ -154,16 +153,23 @@ impl State {
 
     pub(super) fn write_failed(&mut self, refused: bool, out: &mut Vec<Effect>) {
         let Some(writing) = self.writing.take() else { return };
-        if refused && let Then::Spawned { op } = writing.then {
-            tell(out, op, Err(Error::AlreadyJournaled));
+        let refusal = match writing.then {
+            Then::Spawned { op } if refused => Some((op, Error::AlreadyJournaled)),
+            Then::Resumed { op } if refused => Some((op, Error::Stale)),
+            _ => None,
+        };
+        if let Some((op, error)) = refusal {
+            tell(out, op, Err(error));
             self.over(false, out);
         } else {
             self.lose(writing.then, out);
         }
     }
 
-    /// A write failed. The journal may no longer match the history, so nothing more is written but
-    /// the finish, and not even that for a resume that has not shown the agent to be its own.
+    /// A write failed, and may be durable nevertheless. The journal may not match the history, so
+    /// nothing more is written but the finish, and not even that for a resume. If its write is not
+    /// durable, another runtime may have resumed the agent, whose journal would take the finish.
+    /// Without one the agent stays open, and can be resumed whether the write is durable or not.
     pub(super) fn lose(&mut self, then: Then, out: &mut Vec<Effect>) {
         self.failed = true;
         match then {
@@ -171,14 +177,13 @@ impl State {
                 self.over(false, out);
                 return;
             }
-            Then::Claimed { op } => {
+            Then::Resumed { op } => {
                 tell(out, op, Err(Error::Journal));
                 self.over(false, out);
                 return;
             }
-            Then::Spawned { op } | Then::Resumed { op } => {
+            Then::Spawned { op } => {
                 tell(out, op, Err(Error::Journal));
-                self.resume = None;
                 self.phase = Phase::Closing;
             }
             _ => self.unwritten(then, out),
@@ -219,6 +224,8 @@ impl State {
             return;
         }
         self.phase = Phase::Finishing;
+        // The finish answers its calls.
+        self.landed = None;
         self.close_inbox(out);
         for waiting in drain(&mut self.pending) {
             if !waiting.dropped {
@@ -258,7 +265,6 @@ impl State {
     pub(super) fn over(&mut self, journaled: bool, out: &mut Vec<Effect>) {
         self.forget_interrupts(out);
         self.phase = Phase::Over;
-        self.resume = None;
         self.inbox_closed = true;
         out.push(Effect::Over { journaled });
     }

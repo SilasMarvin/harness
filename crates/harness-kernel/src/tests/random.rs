@@ -1,19 +1,17 @@
 //! Long random lives, from fixed seeds, with everything allowed at once.
 
-mod common;
-
-use common::play::CAUSES;
-use common::play::Menu;
-use common::play::choices;
-use common::play::user;
-use common::world::World;
-use harness_kernel::*;
+use super::play::CAUSES;
+use super::play::Menu;
+use super::play::choices;
+use super::play::user;
+use super::world::World;
+use crate::*;
 
 /// Marsaglia's xorshift64.
-struct Random(u64);
+pub struct Random(pub u64);
 
 impl Random {
-    fn below(&mut self, n: usize) -> usize {
+    pub fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -21,7 +19,7 @@ impl Random {
     }
 }
 
-const MENU: Menu = Menu {
+pub const MENU: Menu = Menu {
     ops: true,
     samples: true,
     dispatch: &[1, 2],
@@ -43,8 +41,7 @@ fn ends(input: &Input) -> bool {
         Input::Stop(_)
             | Input::Returned
             | Input::CloseInbox
-            | Input::Written(Written::Failed | Written::AlreadyJournaled)
-            | Input::Reread(None | Some(Reread { first: 8, .. } | Reread { later: 2, .. }))
+            | Input::Written(Written::Failed | Written::Refused)
     )
 }
 
@@ -72,7 +69,7 @@ fn live(seed: u64, steps: usize) -> usize {
         let mut next = if journal.is_empty() {
             Input::Spawn { op: 1, seed: given }
         } else {
-            Input::Resume { op: 1, first: 7, journal, seed: given }
+            Input::Resume { op: 1, journal, seed: given }
         };
         let mut path = Vec::new();
         for step in 0..steps {
