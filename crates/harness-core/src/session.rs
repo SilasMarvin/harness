@@ -205,7 +205,8 @@ impl Session {
     /// model reply must still end in an assistant message, and `replacement` cannot hold more
     /// assistant messages than the agent has had turns. Which messages to keep is up to the caller.
     /// Fails with [`Error::UnansweredToolUses`] while the current history has unanswered tool uses,
-    /// or if `replacement` has; a rejected replacement leaves the session unchanged.
+    /// or if `replacement` has, and with [`Error::Failed`] if it breaks another of these rules or
+    /// nests more than 127 levels deep; a rejected replacement leaves the session unchanged.
     ///
     /// The checkpoint is journaled before the history changes. Dropping the future leaves it in
     /// place if its write had been asked for, as for [`push`](Self::push).
@@ -573,8 +574,8 @@ impl Session {
     }
 
     /// The next delivery to this agent's inbox, waiting for one. Fails with [`Error::Closed`]
-    /// once the inbox is closed and drained, and with [`Error::Cancelled`] if the agent is
-    /// cancelled first.
+    /// once the inbox is closed and drained, with [`Error::Cancelled`] if the agent is
+    /// cancelled first, and with [`Error::Journal`] once a write of the agent has failed.
     ///
     /// It is a wait for input, which ends the agent's current work: while the inbox is open, an
     /// [`interrupt`](crate::AgentHandle::interrupt) during it does nothing, and an interrupt

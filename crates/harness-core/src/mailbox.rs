@@ -389,9 +389,10 @@ impl Endpoint {
     ///
     /// Fails with [`Error::NoReply`] if the recipient stops without replying or drops the request
     /// unanswered, [`Error::ErrorReply`] if it answers with
-    /// [`reply_error`](crate::Cx::reply_error), [`Error::TimedOut`] once `timeout` expires, and
-    /// [`Error::Failed`] for content that nests more than 127 levels deep. A reply that arrives
-    /// after a failure is refused.
+    /// [`reply_error`](crate::Cx::reply_error), and [`Error::TimedOut`] once `timeout` expires. A
+    /// reply that arrives after a failure is refused. Fails at once, sending nothing, with
+    /// [`Error::Unreachable`] when nothing at `to` accepts deliveries, and with [`Error::Failed`]
+    /// for content that nests more than 127 levels deep.
     pub async fn request(
         &self,
         to: AgentId,

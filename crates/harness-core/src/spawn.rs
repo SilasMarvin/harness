@@ -443,9 +443,20 @@ impl<'a> SpawnBuilder<'a> {
     }
 
     /// Spawn the agent. Returns the [`AgentHandle`] for the new agent. Fails with
-    /// [`Error::ShutDown`] once [`Harness::shutdown`] has been called, with
-    /// [`Error::AlreadyJournaled`] when the journal already holds records of the reservation's id,
-    /// and as [`Cx::spawn`](crate::Cx::spawn) says for a sub-agent.
+    /// [`Error::ShutDown`] once [`Harness::shutdown`] has been called, as
+    /// [`Cx::spawn`](crate::Cx::spawn) says for a sub-agent, and, journaling nothing, with:
+    ///
+    /// - [`Error::AlreadyJournaled`] when the journal already holds records of the reservation's id
+    /// - [`Error::InvalidTools`] when the agent's tools cannot form a [`ToolSet`]
+    /// - [`Error::InvalidSpawn`] when a history cannot start with the seed, when the seed or the
+    ///   model params nest more than 127 levels deep, or as [`InboxReservation`] says
+    ///
+    /// Fails with [`Error::Journal`] when writing the agent's start fails. The journal may hold it
+    /// nevertheless, seed included. As it may, an `AgentFinished` is then written, which the
+    /// journal can hold without the start. To go on with an id you chose, reserve it again and
+    /// spawn again. If that fails with `AlreadyJournaled`, the journal holds one of the two, so
+    /// [resume](Harness::resume) the agent. If its [`history`](crate::history) in the journal is
+    /// empty, the start was not kept, and the resume has to bring the seed.
     ///
     /// Dropping the future before the agent's `AgentSpawned` is being journaled gives the spawn up
     /// and journals nothing. Dropped later, the agent starts and runs as it would have.
@@ -512,14 +523,19 @@ impl<'a> ResumeBuilder<'a> {
     /// running or its inbox is reserved), but waits for a start of it that was dropped before it
     /// journaled anything to be cleared away. Fails with [`Error::NotJournaled`] when the journal
     /// holds nothing for it, and with [`Error::ShutDown`] once [`Harness::shutdown`] has been
-    /// called. Also fails with [`Error::StaleResume`], journaling nothing, when another runtime
-    /// sharing the journal wrote to the agent or removed it after this resume read it; resuming
-    /// again reads its current records.
+    /// called. Fails with [`Error::InvalidTools`] and [`Error::InvalidSpawn`], journaling nothing,
+    /// for tools, params and a seed that [`SpawnBuilder::execute`] refuses, the seed judged as what
+    /// follows the restored history. Also fails with [`Error::StaleResume`], journaling nothing,
+    /// when another runtime sharing the journal wrote to the agent or removed it after this resume
+    /// read it; resuming again reads its current records.
     ///
-    /// All a resume appends is one write. If that fails with an [`Error::Journal`], the journal may
-    /// hold it nevertheless, and nothing more is written: another runtime may have resumed the
-    /// agent by then. The agent stays open, and resuming it again is allowed; if the write was
-    /// kept, the seed is then in the history twice.
+    /// Fails with [`Error::Journal`] when reading the agent's records fails, which journals
+    /// nothing, and when writing its start fails, which may have journaled it. All a resume appends
+    /// is that one write, and nothing more is written after it fails: another runtime may have
+    /// resumed the agent by then. After either, resume the agent again, which reads what the
+    /// journal holds by then. If the write was kept, a seed given again is in the history
+    /// twice. Records that break a rule of the history, or that this build cannot read, fail
+    /// every resume with `Error::Journal`.
     ///
     /// Dropping the future before that write is being made gives the resume up and journals
     /// nothing; [`Tool::recover`](crate::Tool::recover) is stopped. Dropped later, the agent starts
