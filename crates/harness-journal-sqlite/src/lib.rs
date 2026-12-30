@@ -15,8 +15,8 @@
 //! - **Cancel-safe.** Once its future has been polled, an append completes even if the future is
 //!   dropped, and before any append of the same journal polled after it.
 //!
-//! An append refuses an event [`Event::to_json`] refuses, so what is written loads again. On Unix
-//! it also fails once the database file has been deleted or replaced.
+//! An append refuses an event [`Event::to_json`] refuses, so what is written loads again. It also
+//! fails once another program has emptied the database file or, on Unix, deleted or replaced it.
 //!
 //! # The files
 //!
@@ -221,14 +221,16 @@ impl Owners {
         Ok(())
     }
 
-    /// Fails if the database is no longer the file at its path. SQLite goes on writing to a file
-    /// that has been deleted or replaced, and nothing written there would be found again.
+    /// Fails if the database is no longer the file at its path, or that file is empty. SQLite goes
+    /// on writing, and nothing written then would be found again: it takes an empty file for a
+    /// new database.
     fn check_in_place(&self) -> Result<(), Error> {
-        if file_id(&self.path).ok() == Some(self.file) {
+        let emptied = std::fs::metadata(&self.path).is_ok_and(|metadata| metadata.len() == 0);
+        if !emptied && file_id(&self.path).ok() == Some(self.file) {
             return Ok(());
         }
         Err(error(format!(
-            "{}: the database file has been deleted or replaced; reopen the journal",
+            "{}: the database file has been emptied, deleted or replaced; reopen the journal",
             self.path.display()
         )))
     }
