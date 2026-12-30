@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
@@ -45,6 +47,33 @@ pub fn render_text(content: &[Block]) -> String {
         })
         .collect();
     lines.join("\n")
+}
+
+/// `messages` without the reasoning a provider bound to what came before it: every
+/// [`RedactedThinking`] block, and every [`Thinking`] block with a signature. Messages that hold
+/// none are shared, and one that held nothing else is left empty.
+///
+/// Whatever changes a message in a history, or takes one out, has to take this reasoning out of
+/// every message after it. A signature covers the instructions, the tools and all messages that the
+/// model saw before it reasoned, and a provider that checks it refuses a request in which any of
+/// that differs. It also covers the reasoning before it, so of a history's reasoning only the
+/// oldest, the newest or all of it may be left out, and what is left out once stays out. The model
+/// goes on without having read it again. Reasoning without a signature is bound to nothing, and
+/// some providers refuse a history that has lost it.
+pub fn without_bound_thinking(messages: &[Arc<Message>]) -> Vec<Arc<Message>> {
+    let bound = |block: &Block| match block {
+        Block::Thinking(thinking) => thinking.signature.is_some(),
+        Block::RedactedThinking(_) => true,
+        _ => false,
+    };
+    let unbind = |message: &Arc<Message>| {
+        if !message.content.iter().any(bound) {
+            return message.clone();
+        }
+        let content = message.content.iter().filter(|block| !bound(block)).cloned();
+        Arc::new(Message::new(message.role, content.collect()))
+    };
+    messages.iter().map(unbind).collect()
 }
 
 macro_rules! blocks {
@@ -242,7 +271,8 @@ pub struct ToolResult {
 }
 
 /// Model reasoning. `signature` is the provider's opaque integrity token, which must be sent back
-/// unchanged for the block to be accepted on a later turn.
+/// unchanged for the block to be accepted on a later turn, as must all that came before the block;
+/// see [`without_bound_thinking`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thinking {
     /// The reasoning text.
@@ -252,7 +282,7 @@ pub struct Thinking {
 }
 
 /// Model reasoning the provider returned encrypted. `data` is opaque and must be sent back
-/// unchanged.
+/// unchanged, as must all that came before the block; see [`without_bound_thinking`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedactedThinking {
     /// The encrypted reasoning.
@@ -432,6 +462,28 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn only_bound_thinking_is_taken_out() {
+        let thinking = |signature: Option<&str>| {
+            let (text, signature) = ("hm".into(), signature.map(str::to_string));
+            Block::Thinking(Thinking { text, signature })
+        };
+        let redacted = || Block::RedactedThinking(RedactedThinking { data: "x".into() });
+        let reply = |content| Arc::new(Message::new(Role::Assistant, content));
+        let messages = [
+            Arc::new(Message::user("q")),
+            reply(vec![thinking(Some("sig")), Block::text("a"), redacted(), Block::text("b")]),
+            reply(vec![thinking(None), Block::text("c")]),
+            reply(vec![thinking(Some("sig"))]),
+        ];
+        let left = without_bound_thinking(&messages);
+        assert_eq!(left[1], reply(vec![Block::text("a"), Block::text("b")]));
+        assert_eq!(left[3], reply(vec![]));
+        for i in [0, 2] {
+            assert!(Arc::ptr_eq(&left[i], &messages[i]));
+        }
+    }
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct Score {

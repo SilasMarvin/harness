@@ -21,6 +21,7 @@ use crate::content::Role;
 use crate::content::ToolResult;
 use crate::content::ToolUse;
 use crate::content::text_content;
+use crate::content::without_bound_thinking;
 use crate::error::Error;
 use crate::event::AgentFinished;
 use crate::event::AgentInterrupted;
@@ -469,7 +470,7 @@ impl Batch {
 }
 
 /// `history` with its leading system message replaced by `instructions`, or with `instructions` at
-/// its head when it does not start with one.
+/// its head when it does not start with one. Reasoning bound to the head it had is left out.
 pub(crate) fn with_instructions(
     history: &[Arc<Message>],
     instructions: &Arc<Message>,
@@ -478,7 +479,7 @@ pub(crate) fn with_instructions(
         Some(first) if first.role == Role::System => &history[1..],
         _ => history,
     };
-    std::iter::once(instructions.clone()).chain(kept.iter().cloned()).collect()
+    std::iter::once(instructions.clone()).chain(without_bound_thinking(kept)).collect()
 }
 
 /// `result` as the agent reports it, unless its message nests too deep.
