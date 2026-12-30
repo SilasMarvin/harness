@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+#MISE description="Translate harness-kernel to Lean and check the proofs about it (x86_64 Linux)"
+#USAGE flag "--update" help="Rewrite the checked-in translation instead of comparing with it"
+set -euo pipefail
+
+REPO_ROOT="${MISE_PROJECT_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
+PROOFS="${REPO_ROOT}/proofs"
+cd "${REPO_ROOT}"
+
+UPDATE="${usage_update:-false}"
+if [ "${1:-}" = --update ]; then UPDATE=true; fi
+
+if [ "$(uname -sm)" != "Linux x86_64" ]; then
+  echo "error: the pinned proof tools are x86_64 Linux builds; this is $(uname -sm)" >&2
+  exit 1
+fi
+for tool in curl flock git rustup sha256sum tar zstd; do
+  command -v "${tool}" >/dev/null || { echo "error: prove needs ${tool} on the PATH" >&2; exit 1; }
+done
+
+# Aeneas's release holds Charon and Aeneas's Lean library too. The Rust nightly is the one Charon is
+# built against, and Lean is the one the library is built with.
+AENEAS_TAG="nightly-2026.12.29-f06cd91"
+AENEAS_SHA256="03284ffecef9af04e1c1b2c253d02cf15fc344729e9892caf8ebb828af529ad8"
+CHARON_RUST="nightly-2026-11-25"
+LEAN_VERSION="4.38.0-rc2"
+LEAN_SHA256="b812fbdacc61221f732a61f451e5a67a334e271a634272d4fca2f537a2e4f84a"
+
+CACHE="${HARNESS_PROVE_CACHE:-${XDG_CACHE_HOME:-${HOME}/.cache}/harness-prove}"
+AENEAS="${CACHE}/aeneas-${AENEAS_TAG}"
+LEAN="${CACHE}/lean-${LEAN_VERSION}"
+RUST="${CACHE}/rustup-${CHARON_RUST}"
+PACKAGES="${CACHE}/packages-$(sha256sum "${PROOFS}/lake-manifest.json" | cut -c1-16)"
+
+if [ "$(cat "${PROOFS}/lean-toolchain")" != "leanprover/lean4:v${LEAN_VERSION}" ]; then
+  echo "error: proofs/lean-toolchain does not name Lean ${LEAN_VERSION}" >&2
+  exit 1
+fi
+
+# A directory under the cache appears under its final name only once it is complete.
+WORK="$(mktemp -d)"
+trap 'rm -rf "${WORK}"' EXIT
+mkdir -p "${CACHE}"
+
+# fetch <url> <sha256> <directory> <tar options>: unpack a checked download into the directory.
+fetch() {
+  local url="$1" sha256="$2" into="$3"
+  shift 3
+  [ -d "${into}" ] && return
+  echo "==> ${url}" >&2
+  local part="${into}.part"
+  rm -rf "${part}" && mkdir -p "${part}"
+  curl --fail --location --silent --show-error --retry 3 --output "${part}.archive" "${url}"
+  echo "${sha256}  ${part}.archive" | sha256sum --check --quiet
+  tar --extract --file "${part}.archive" --directory "${part}" "$@"
+  rm "${part}.archive"
+  mv "${part}" "${into}"
+}
+
+# rustup checks what it downloads against the nightly's manifest.
+fetch_rust() {
+  [ -d "${RUST}" ] && return
+  echo "==> Rust ${CHARON_RUST}" >&2
+  rm -rf "${RUST}.part"
+  RUSTUP_HOME="${RUST}.part" rustup --quiet toolchain install "${CHARON_RUST}" --no-self-update \
+    --profile minimal --component rustc-dev --component llvm-tools --component rust-src
+  mv "${RUST}.part" "${RUST}"
+}
+
+export PATH="${LEAN}/bin:${AENEAS}:${PATH}"
+unset LEAN_PATH LEAN_SYSROOT LEAN_SRC_PATH ELAN_TOOLCHAIN
+# Lake compares each package's remote with the manifest, which a user's `insteadOf` would change.
+export GIT_CONFIG_GLOBAL=/dev/null
+
+# The Lean packages the manifest pins, and Mathlib's prebuilt files for the modules Aeneas imports.
+fetch_packages() {
+  [ -e "${PACKAGES}/complete" ] && return
+  echo "==> Lean packages" >&2
+  local modules
+  modules="$(grep -rhoE '^(public )?(meta )?import (all )?(Mathlib|Batteries)[A-Za-z0-9_.]*' \
+    --include='*.lean' "${AENEAS}/backends/lean" | awk '{ print $NF }' | sort -u)"
+  # shellcheck disable=SC2086 # one argument for each module
+  (cd "${PROOFS}" && MATHLIB_CACHE_DIR="${PACKAGES}/archives" lake exe cache get ${modules}) >&2
+  rm -rf "${PACKAGES}/archives"
+  touch "${PACKAGES}/complete"
+}
+
+exec 9>"${CACHE}/lock"
+flock 9
+jobs=()
+fetch "https://github.com/AeneasVerif/aeneas/releases/download/${AENEAS_TAG}/aeneas-linux-x86_64.tar.gz" \
+  "${AENEAS_SHA256}" "${AENEAS}" --gzip & jobs+=($!)
+fetch "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/lean-${LEAN_VERSION}-linux.tar.zst" \
+  "${LEAN_SHA256}" "${LEAN}" --zstd --strip-components=1 & jobs+=($!)
+fetch_rust & jobs+=($!)
+for job in "${jobs[@]}"; do wait "${job}"; done
+mkdir -p "${PROOFS}/.lake" "${PACKAGES}"
+ln -sfn "${AENEAS}" "${PROOFS}/.lake/aeneas"
+ln -sfn "${PACKAGES}" "${PROOFS}/.lake/packages"
+fetch_packages
+flock -u 9
+
+# Line numbers are left out of the translation, so it changes only when the code does.
+translate() {
+  local exclude=() pattern
+  while IFS= read -r pattern; do
+    exclude+=(--exclude "${pattern}")
+  done <"${PROOFS}/charon-exclude"
+  # Charon runs only when cargo compiles the crate, so the target directory is a new one.
+  RUSTUP_HOME="${RUST}" RUSTUP_TOOLCHAIN="${CHARON_RUST}" CARGO_TARGET_DIR="${WORK}/target" \
+    charon cargo --preset=aeneas "${exclude[@]}" --dest-file "${WORK}/kernel.llbc" \
+    -- --locked --quiet -p harness-kernel --lib
+  aeneas -backend lean -no-progress-bar -dest "${WORK}" "${WORK}/kernel.llbc"
+  sed -i -E "s/^( *Source: '[^']*'), lines [0-9:-]+/\1/" "${WORK}/Kernel.lean"
+}
+
+GENERATED="proofs/Generated/Kernel.lean"
+echo "==> translating harness-kernel" >&2
+if [ "${UPDATE}" = true ]; then
+  translate >"${WORK}/translate.log" 2>&1 || { cat "${WORK}/translate.log" >&2; exit 1; }
+  cp "${WORK}/Kernel.lean" "${GENERATED}"
+  echo "==> ${GENERATED}" >&2
+  translation=""
+else
+  translate >"${WORK}/translate.log" 2>&1 & translation=$!
+fi
+
+echo "==> lake build" >&2
+proofs=passed
+(cd "${PROOFS}" && lake build) || proofs=failed
+
+if [ -n "${translation}" ]; then
+  wait "${translation}" || { cat "${WORK}/translate.log" >&2; exit 1; }
+  if ! diff -u --label "${GENERATED}" --label "harness-kernel now" "${GENERATED}" "${WORK}/Kernel.lean" \
+    >"${WORK}/drift"; then
+    head -n 60 "${WORK}/drift" >&2
+    echo "error: ${GENERATED} is not what harness-kernel translates to; run mise run prove --update" >&2
+    exit 1
+  fi
+fi
+if [ "${proofs}" = failed ]; then
+  echo "error: the proofs do not build" >&2
+  exit 1
+fi
+
+echo "==> checking what the theorems rest on" >&2
+(cd "${PROOFS}" && lake env lean Check.lean)
+
+echo "==> proved" >&2

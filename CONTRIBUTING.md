@@ -17,6 +17,7 @@ mise run check    # cargo check for the workspace
 mise run test     # cargo test for the workspace, then the doctests
 mise run lint     # rustfmt --check, clippy and rustdoc, warnings denied
 mise run ci       # lint, test, and the code mode tests that need tsc on the PATH
+mise run prove    # translate harness-kernel to Lean and check the proofs about it
 ```
 
 ## Gates
@@ -27,6 +28,19 @@ Every behaviour change comes with a test that fails without it. Tests run offlin
 `harness-testing`'s scripted provider or a local mock server, never a real API. Doctests are the
 exception: `harness-testing` is not published, so a doctest that needs a provider defines its own
 or takes one as a parameter.
+
+## The proofs
+
+[`proofs`](proofs/README.md) holds Lean proofs about `crates/harness-kernel`. After changing that
+crate, run `mise run prove --update`, which rewrites the checked-in translation and builds the
+proofs, and commit the translation with the change. If a proof no longer builds, either the change
+breaks a rule or the proof needs to follow it.
+
+`mise run ci` does not include the proofs, so you can work on the rest without Lean. CI checks them
+in a job of its own with `mise run prove`, which also fails if the translation is out of date. It
+runs on x86_64 Linux, needs `zstd` and rustup, and downloads the pinned Lean, Aeneas and Mathlib
+files on its first run: about 8 GB on disk, in `~/.cache/harness-prove` unless
+`HARNESS_PROVE_CACHE` names another directory.
 
 ## Where a change belongs
 
