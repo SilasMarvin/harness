@@ -1,0 +1,47 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Service": {
+          "batch": false
+        }
+      },
+      "replies": [
+        {
+          "wait": 50
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Reserve": 0
+      },
+      {
+        "Send": {
+          "Slot": 0
+        }
+      },
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached",
+          "into": 0
+        }
+      },
+      {
+        "Wait": 10
+      },
+      {
+        "InterruptDelivery": {
+          "to": {
+            "Agent": 0
+          },
+          "back": 0,
+          "note": "Text"
+        }
+      }
+    ]
+  ]
+}

@@ -796,12 +796,11 @@ impl Actor {
             return inbox;
         }
         let inbox = Arc::new(reserve());
-        let other = self.world.with(|w| {
-            w.names.insert(inbox.id(), format!("slot{slot}"));
-            w.slots.insert(slot, inbox.clone())
-        });
-        drop(other);
+        self.world.with(|w| w.names.insert(inbox.id(), format!("slot{slot}")));
         self.world.saw(What::Reserved { runtime: self.runtime, inbox: inbox.id() });
+        // From here on others may use it.
+        let other = self.world.with(|w| w.slots.insert(slot, inbox.clone()));
+        drop(other);
         inbox
     }
 

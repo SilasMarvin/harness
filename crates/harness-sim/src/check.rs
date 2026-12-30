@@ -535,8 +535,8 @@ impl Checker<'_> {
         start_of(append.starts()?.name.as_deref()?).map(|(_, start)| start)
     }
 
-    /// Where the inbox of `life` was there at the latest: once whoever starts it had asked, and an
-    /// earlier start was over.
+    /// Where the inbox of `life` was there at the latest: once it was reserved or whoever starts it
+    /// had asked, and an earlier start was over.
     fn has_inbox_from(&self, life: &Life) -> usize {
         // The writes of what was there before include those of a start that failed, which had an
         // inbox and left no life.
@@ -545,7 +545,13 @@ impl Checker<'_> {
             (append.agent, append.phase, append.runtime) == (life.agent, life.phase, life.runtime)
         });
         let over = before.filter_map(|append| append.done.map(|(done, _)| done)).max();
-        over.map_or(life.asked, |over| over.max(life.asked))
+        let reserved = self.between(0, life.asked).find(|(at, what)| {
+            self.w.seen[*at].phase == life.phase
+                && matches!(what, What::Reserved { runtime, inbox }
+                    if (*runtime, *inbox) == (life.runtime, life.agent))
+        });
+        let asked = reserved.map_or(life.asked, |(reserved, _)| reserved);
+        over.map_or(asked, |over| over.max(life.asked))
     }
 
     /// Whether something that was begun at `begun` and ended at `ended` may have been over earlier,
