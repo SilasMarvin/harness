@@ -418,3 +418,38 @@ async fn a_dropped_dispatch_answers_a_parked_call_whenever_the_policy_returns() 
         check_settled(&harness, &journal).await;
     }
 }
+
+/// One operation is dropped, after any number of polls, and the policy goes on to the next rather
+/// than ask again. Only a reply from before the instructions were applied loses its reasoning.
+#[tokio::test]
+async fn instructions_are_applied_once_whichever_operation_is_dropped() {
+    for (dropped, polls) in (0..6).flat_map(|dropped| (0..8).map(move |polls| (dropped, polls))) {
+        let (run, gate) = (parked(true).await, Gate::new());
+        gate.open();
+        let goes_on = policy(move |session| {
+            async move {
+                let polls = |at| if at == dropped { polls } else { usize::MAX };
+                session.dispatch(ONE).await?;
+                for turn in 0..3 {
+                    let request = session.build_request();
+                    drop_after(polls(2 * turn), request).await.transpose()?;
+                    let thinking = Thinking { text: "hm".into(), signature: Some("sig".into()) };
+                    let content = vec![thinking.into(), Block::text("reply")];
+                    let reply = Arc::new(Message::new(Role::Assistant, content));
+                    let outcome = Outcome::new(reply, StopReason::EndTurn, Usage::default());
+                    let append = session.append_reply(outcome);
+                    drop_after(polls(2 * turn + 1), append).await.transpose()?;
+                }
+                session.build_request().await?;
+                let history = session.history();
+                assert_eq!(history[0].text(), "be brief");
+                let bare = history.iter().filter(|m| m.text() == "reply" && m.content.len() == 1);
+                assert!(bare.count() <= usize::from(dropped == 0), "{history:?}");
+                Ok(Arc::new(Message::assistant("done")))
+            }
+            .boxed()
+        });
+        let checkpoints = reinstructed(&run, &gate, goes_on).await;
+        assert_eq!(checkpoints, 1, "operation {dropped} dropped after {polls} polls");
+    }
+}
