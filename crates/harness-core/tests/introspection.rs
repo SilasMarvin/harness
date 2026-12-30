@@ -17,6 +17,7 @@ use common::policy;
 use common::provider;
 use futures::FutureExt;
 use futures::StreamExt;
+use futures::TryStreamExt;
 use futures::stream::FuturesUnordered;
 use harness_core::NoopJournal;
 use harness_core::middleware::*;
@@ -613,4 +614,25 @@ fn a_completed_model_call_is_counted_by_the_time_it_is_seen() {
             }
         });
     });
+}
+
+#[tokio::test]
+async fn the_usage_of_an_appended_reply_counts_though_a_sample_follows_it() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let policy = policy(move |session| {
+        async move {
+            let request = session.build_request().await?;
+            let reply = Arc::new(Message::assistant("made elsewhere"));
+            session.append_reply(Outcome::new(reply, StopReason::EndTurn, tokens(100))).await?;
+            session.sample(request).await?;
+            Ok(Arc::new(Message::assistant("done")))
+        }
+        .boxed()
+    });
+    let agent = Agent::new(provider([Step::text("sampled").usage(tokens(1))]), policy);
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+    let records: Vec<Record> = journal.load(handle.id()).try_collect().await.unwrap();
+    assert_eq!(harness_core::usage(records), handle.usage());
 }
