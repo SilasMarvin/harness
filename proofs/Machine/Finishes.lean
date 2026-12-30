@@ -106,7 +106,7 @@ theorem Finishes.new (keepParked : Bool) : Finishes keepParked (.new keepParked)
   closing := by constructor <;> simp [State.new, recorded]
   writes := ⟨[], .empty _, fun past items rest h => by simp [State.new] at h⟩
 
-theorem Finishes.act {keepParked : Bool} (k : Finishes keepParked s) (g : Good s)
+theorem Finishes.act {keepParked : Bool} (k : Finishes keepParked s) (g : Fair s)
     (o : Disciplined s) (a : Act i n m s h s' h') : Finishes keepParked s' := by
   refine ⟨a.keepParked.trans k.setting, k.closing.act g.queued g.sound g.distinct a, ?_⟩
   obtain ⟨base, j, w⟩ := k.writes

@@ -180,6 +180,7 @@ inductive io.Request where
 | Checkpoint : alloc.vec.Vec rules.Message → io.Request
 | Context : io.Request
 | Call : io.Request
+| Step : io.Request
 | Sample : io.Request
 | Dispatch : Std.Usize → io.Request
 
@@ -582,7 +583,7 @@ inductive kernel.Op where
 | Call : Std.U64 → Bool → kernel.Op
 | Dispatch : Std.U64 → Std.Usize → kernel.Op
 | Writing : Std.U64 → kernel.Op
-| Reporting : kernel.Op
+| Reporting : Std.U64 → kernel.Op
 
 /-- [harness_kernel::rules::History]
     Source: 'crates/harness-kernel/src/rules.rs'
@@ -641,6 +642,7 @@ structure kernel.Wait where
 structure kernel.Sample where
   op : Std.U64
   cut : Bool
+  «by» : Option Std.U64
   ended : Bool
 
 /-- [harness_kernel::kernel::Pending]
@@ -686,6 +688,7 @@ structure kernel.State where
   op : kernel.Op
   dropped : Bool
   landed : Option Std.U64
+  stepping : Bool
   pending : alloc.vec.Vec kernel.Pending
   samples : alloc.vec.Vec kernel.Sample
   calls : alloc.vec.Vec kernel.Call
@@ -694,8 +697,10 @@ structure kernel.State where
   inbox_closed : Bool
   waits : alloc.vec.Vec kernel.Wait
   resting : Bool
+  roused : alloc.vec.Vec Std.U64
   served : Std.U64
   interrupt : Option kernel.Interrupt
+  untold : alloc.vec.Vec Std.U64
   marks : alloc.vec.Vec kernel.Mark
   telling : alloc.vec.Vec Std.U64
   children_closed : Bool
@@ -807,15 +812,18 @@ def kernel.ops.State.report
            entry := (rules.Entry.Interrupted noted),
            source := (io.Source.Interrupt interrupt.op)
          } : io.Item)
-    let v ← alloc.vec.Vec.push self.telling op
+    let v ← alloc.vec.Vec.push self.untold interrupt.op
+    let v1 ← alloc.vec.Vec.push self.telling op
     kernel.write.State.enqueue
       {
         self
           with
-          op := kernel.Op.Reporting,
+          op := (kernel.Op.Reporting interrupt.op),
           landed := none,
+          served := self.taken,
           interrupt := o1,
-          telling := v
+          untold := v,
+          telling := v1
       } items3 (kernel.Then.Reported interrupt.op)
 
 /-- [harness_kernel::kernel::tell]:
@@ -940,58 +948,69 @@ def kernel.calls.State.answer_open
     Source: 'crates/harness-kernel/src/kernel/calls.rs' -/
 @[rust_loop_body]
 def kernel.calls.State.start_calls_loop0.body
-  (iter : core.slice.iter.Iter kernel.Call) (running : Std.Usize)
-  (begun : alloc.vec.Vec Std.U64) :
-  Result (ControlFlow ((core.slice.iter.Iter kernel.Call) × Std.Usize ×
-    (alloc.vec.Vec Std.U64)) (Std.Usize × (alloc.vec.Vec Std.U64)))
+  (iter : core.slice.iter.Iter kernel.Call) (running : Std.Usize) :
+  Result (ControlFlow ((core.slice.iter.Iter kernel.Call) × Std.Usize)
+    Std.Usize)
   := do
   let (o, iter1) ← core.slice.iter.IteratorSliceIter.next iter
   match o with
-  | none => ok (done (running, begun))
+  | none => ok (done running)
   | some call =>
-    let begun1 ← alloc.vec.Vec.push begun call.id
     if call.ended
-    then ok (cont (iter1, running, begun1))
+    then ok (cont (iter1, running))
     else let running1 ← running + 1#usize
-         ok (cont (iter1, running1, begun1))
+         ok (cont (iter1, running1))
 
 /-- [harness_kernel::kernel::calls::{harness_kernel::kernel::State}::start_calls]: loop 0:
     Source: 'crates/harness-kernel/src/kernel/calls.rs' -/
 @[rust_loop]
 def kernel.calls.State.start_calls_loop0
-  (iter : core.slice.iter.Iter kernel.Call) (running : Std.Usize)
-  (begun : alloc.vec.Vec Std.U64) :
-  Result (Std.Usize × (alloc.vec.Vec Std.U64))
+  (iter : core.slice.iter.Iter kernel.Call) (running : Std.Usize) :
+  Result Std.Usize
   := do
   loop
-    (fun (iter1, running1, begun1) => kernel.calls.State.start_calls_loop0.body
-      iter1 running1 begun1)
-    (iter, running, begun)
+    (fun (iter1, running1) => kernel.calls.State.start_calls_loop0.body iter1
+      running1)
+    (iter, running)
 
 /-- [harness_kernel::kernel::calls::{harness_kernel::kernel::State}::start_calls]: loop body 1:
     Source: 'crates/harness-kernel/src/kernel/calls.rs' -/
 @[rust_loop_body]
 def kernel.calls.State.start_calls_loop1.body
   (h : rules.History) (dispatch : Std.U64) (max : Std.Usize)
-  (begun : alloc.vec.Vec Std.U64) (iter : alloc.vec.into_iter.IntoIter Std.U64)
   (v : alloc.vec.Vec kernel.Call) (out : alloc.vec.Vec io.Effect)
-  (running : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.into_iter.IntoIter Std.U64) × (alloc.vec.Vec
-    kernel.Call) × (alloc.vec.Vec io.Effect) × Std.Usize) ((alloc.vec.Vec
-    kernel.Call) × (alloc.vec.Vec io.Effect)))
+  (running : Std.Usize) («at» : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec kernel.Call) × (alloc.vec.Vec io.Effect)
+    × Std.Usize × Std.Usize) ((alloc.vec.Vec kernel.Call) × (alloc.vec.Vec
+    io.Effect)))
   := do
-  let (o, iter1) ← alloc.vec.into_iter.IteratorIntoIter.next iter
-  match o with
-  | none => ok (done (v, out))
-  | some id =>
+  let s ← rules.History.impl.open h
+  let i := Slice.len s
+  if «at» < i
+  then
     if running < max
     then
-      let s := alloc.vec.Vec.deref begun
-      let b ← ids.has s id
-      if b
-      then ok (cont (iter1, v, out, running))
-      else
-        let running1 ← running + 1#usize
+      let id ← Slice.index_usize s «at»
+      let s1 ← rules.History.impl.parked h
+      let parked ← ids.has s1 id
+      let v1 ←
+        alloc.vec.Vec.push v
+          ({
+             id,
+             cut := false,
+             ended := false,
+             parked,
+             waiting := false,
+             writes := 0#usize
+           } : kernel.Call)
+      let out1 ← alloc.vec.Vec.push out (io.Effect.StartCall dispatch id)
+      let running1 ← running + 1#usize
+      let at1 ← «at» + 1#usize
+      ok (cont (v1, out1, running1, at1))
+    else
+      if running = 0#usize
+      then
+        let id ← Slice.index_usize s «at»
         let s1 ← rules.History.impl.parked h
         let parked ← ids.has s1 id
         let v1 ←
@@ -1005,47 +1024,25 @@ def kernel.calls.State.start_calls_loop1.body
                writes := 0#usize
              } : kernel.Call)
         let out1 ← alloc.vec.Vec.push out (io.Effect.StartCall dispatch id)
-        ok (cont (iter1, v1, out1, running1))
-    else
-      if running = 0#usize
-      then
-        let s := alloc.vec.Vec.deref begun
-        let b ← ids.has s id
-        if b
-        then ok (cont (iter1, v, out, running))
-        else
-          let running1 ← running + 1#usize
-          let s1 ← rules.History.impl.parked h
-          let parked ← ids.has s1 id
-          let v1 ←
-            alloc.vec.Vec.push v
-              ({
-                 id,
-                 cut := false,
-                 ended := false,
-                 parked,
-                 waiting := false,
-                 writes := 0#usize
-               } : kernel.Call)
-          let out1 ← alloc.vec.Vec.push out (io.Effect.StartCall dispatch id)
-          ok (cont (iter1, v1, out1, running1))
-      else ok (cont (iter1, v, out, running))
+        let running1 ← running + 1#usize
+        let at1 ← «at» + 1#usize
+        ok (cont (v1, out1, running1, at1))
+      else ok (done (v, out))
+  else ok (done (v, out))
 
 /-- [harness_kernel::kernel::calls::{harness_kernel::kernel::State}::start_calls]: loop 1:
     Source: 'crates/harness-kernel/src/kernel/calls.rs' -/
 @[rust_loop]
 def kernel.calls.State.start_calls_loop1
-  (iter : alloc.vec.into_iter.IntoIter Std.U64) (h : rules.History)
-  (v : alloc.vec.Vec kernel.Call) (dispatch : Std.U64) (max : Std.Usize)
-  (out : alloc.vec.Vec io.Effect) (running : Std.Usize)
-  (begun : alloc.vec.Vec Std.U64) :
+  (h : rules.History) (v : alloc.vec.Vec kernel.Call) (dispatch : Std.U64)
+  (max : Std.Usize) (out : alloc.vec.Vec io.Effect) (running : Std.Usize)
+  («at» : Std.Usize) :
   Result ((alloc.vec.Vec kernel.Call) × (alloc.vec.Vec io.Effect))
   := do
   loop
-    (fun (iter1, v1, out1, running1) =>
-      kernel.calls.State.start_calls_loop1.body h dispatch max begun iter1 v1
-      out1 running1)
-    (iter, v, out, running)
+    (fun (v1, out1, running1, at1) => kernel.calls.State.start_calls_loop1.body
+      h dispatch max v1 out1 running1 at1)
+    (v, out, running, «at»)
 
 /-- [harness_kernel::kernel::calls::{harness_kernel::kernel::State}::start_calls]:
     Source: 'crates/harness-kernel/src/kernel/calls.rs' -/
@@ -1056,16 +1053,12 @@ def kernel.calls.State.start_calls
   := do
   let s := alloc.vec.Vec.deref self.calls
   let iter ← core.slice.Slice.iter s
-  let (running, begun) ←
-    kernel.calls.State.start_calls_loop0 iter 0#usize (alloc.vec.Vec.new
-      Std.U64)
-  let s1 ← rules.History.impl.open self.history
-  let v ← alloc.slice.Slice.to_vec core.clone.CloneU64 s1
-  let iter1 ← alloc.vec.IntoIteratorVec.into_iter v
-  let (v1, out1) ←
-    kernel.calls.State.start_calls_loop1 iter1 self.history self.calls dispatch
-      max out running begun
-  ok ({ self with calls := v1 }, out1)
+  let running ← kernel.calls.State.start_calls_loop0 iter 0#usize
+  let «at» := alloc.vec.Vec.len self.calls
+  let (v, out1) ←
+    kernel.calls.State.start_calls_loop1 self.history self.calls dispatch max
+      out running «at»
+  ok ({ self with calls := v }, out1)
 
 /-- [harness_kernel::kernel::calls::{harness_kernel::kernel::State}::dispatch]:
     Source: 'crates/harness-kernel/src/kernel/calls.rs' -/
@@ -1121,7 +1114,7 @@ def kernel.calls.State.dispatch
             (io.Error.Stopped cause)) out1
     else ok (self1, out1)
   | kernel.Op.Writing _ => ok (self, out)
-  | kernel.Op.Reporting => ok (self, out)
+  | kernel.Op.Reporting _ => ok (self, out)
 
 /-- [harness_kernel::kernel::calls::{harness_kernel::kernel::State}::running_call]: loop body 0:
     Source: 'crates/harness-kernel/src/kernel/calls.rs' -/
@@ -1172,7 +1165,7 @@ def kernel.calls.State.running_call
                                  then ok true
                                  else ok false
     | kernel.Op.Writing _ => ok false
-    | kernel.Op.Reporting => ok false
+    | kernel.Op.Reporting _ => ok false
   if b
   then kernel.calls.State.running_call_loop self.calls id 0#usize
   else ok none
@@ -1466,34 +1459,55 @@ def kernel.drain
   := do
   ok (core.mem.replace items (alloc.vec.Vec.new T))
 
+/-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::rouse]:
+    Source: 'crates/harness-kernel/src/kernel/inbox.rs' -/
+def kernel.inbox.State.rouse
+  (self : kernel.State) (op : Std.U64) (how : io.Receive)
+  (out : alloc.vec.Vec io.Effect) :
+  Result (kernel.State × (alloc.vec.Vec io.Effect))
+  := do
+  let v ←
+    if self.resting
+    then
+      do
+      let b ←
+        io.Receive.Insts.CoreCmpPartialEqReceive.eq how io.Receive.Ready
+      if b
+      then alloc.vec.Vec.push self.roused op
+      else ok self.roused
+    else ok self.roused
+  let out1 ← kernel.tell out op (core.result.Result.Ok io.Outcome.Ready)
+  ok ({ self with roused := v }, out1)
+
 /-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::deliver]: loop body 0:
     Source: 'crates/harness-kernel/src/kernel/inbox.rs' -/
 @[rust_loop_body]
 def kernel.inbox.State.deliver_loop.body
-  (iter : alloc.vec.into_iter.IntoIter kernel.Wait)
+  (iter : alloc.vec.into_iter.IntoIter kernel.Wait) (self : kernel.State)
   (out : alloc.vec.Vec io.Effect) :
   Result (ControlFlow ((alloc.vec.into_iter.IntoIter kernel.Wait) ×
-    (alloc.vec.Vec io.Effect)) (alloc.vec.Vec io.Effect))
+    kernel.State × (alloc.vec.Vec io.Effect)) (kernel.State × (alloc.vec.Vec
+    io.Effect)))
   := do
   let (o, iter1) ← alloc.vec.into_iter.IteratorIntoIter.next iter
   match o with
-  | none => ok (done out)
+  | none => ok (done (self, out))
   | some wait =>
-    let out1 ←
-      kernel.tell out wait.op (core.result.Result.Ok io.Outcome.Ready)
-    ok (cont (iter1, out1))
+    let (self1, out1) ← kernel.inbox.State.rouse self wait.op wait.how out
+    ok (cont (iter1, self1, out1))
 
 /-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::deliver]: loop 0:
     Source: 'crates/harness-kernel/src/kernel/inbox.rs' -/
 @[rust_loop]
 def kernel.inbox.State.deliver_loop
-  (iter : alloc.vec.into_iter.IntoIter kernel.Wait)
+  (iter : alloc.vec.into_iter.IntoIter kernel.Wait) (self : kernel.State)
   (out : alloc.vec.Vec io.Effect) :
-  Result (alloc.vec.Vec io.Effect)
+  Result (kernel.State × (alloc.vec.Vec io.Effect))
   := do
   loop
-    (fun (iter1, out1) => kernel.inbox.State.deliver_loop.body iter1 out1)
-    (iter, out)
+    (fun (iter1, self1, out1) => kernel.inbox.State.deliver_loop.body iter1
+      self1 out1)
+    (iter, self, out)
 
 /-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::deliver]:
     Source: 'crates/harness-kernel/src/kernel/inbox.rs' -/
@@ -1515,8 +1529,47 @@ def kernel.inbox.State.deliver
       let out1 ← alloc.vec.Vec.push out (io.Effect.Queued i)
       let (v, v1) ← kernel.drain self.waits
       let iter ← alloc.vec.IntoIteratorVec.into_iter v
-      let out2 ← kernel.inbox.State.deliver_loop iter out1
-      ok ({ self with queued := i, waits := v1 }, out2)
+      kernel.inbox.State.deliver_loop iter
+        { self with queued := i, waits := v1 } out1
+
+/-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::wake]:
+    Source: 'crates/harness-kernel/src/kernel/inbox.rs' -/
+def kernel.inbox.State.wake (self : kernel.State) : Result kernel.State := do
+  ok { self with resting := false, roused := (alloc.vec.Vec.new Std.U64) }
+
+/-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::waits_for_input]: loop body 0:
+    Source: 'crates/harness-kernel/src/kernel/inbox.rs' -/
+@[rust_loop_body]
+def kernel.inbox.State.waits_for_input_loop.body
+  (iter : core.slice.iter.Iter kernel.Wait) :
+  Result (ControlFlow (core.slice.iter.Iter kernel.Wait) Bool)
+  := do
+  let (o, iter1) ← core.slice.iter.IteratorSliceIter.next iter
+  match o with
+  | none => ok (done false)
+  | some wait =>
+    let b ←
+      io.Receive.Insts.CoreCmpPartialEqReceive.eq wait.how io.Receive.Ready
+    if b
+    then ok (done true)
+    else ok (cont iter1)
+
+/-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::waits_for_input]: loop 0:
+    Source: 'crates/harness-kernel/src/kernel/inbox.rs' -/
+@[rust_loop]
+def kernel.inbox.State.waits_for_input_loop
+  (iter : core.slice.iter.Iter kernel.Wait) : Result Bool := do
+  loop
+    (fun iter1 => kernel.inbox.State.waits_for_input_loop.body iter1)
+    iter
+
+/-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::waits_for_input]:
+    Source: 'crates/harness-kernel/src/kernel/inbox.rs' -/
+def kernel.inbox.State.waits_for_input
+  (self : kernel.State) : Result Bool := do
+  let s := alloc.vec.Vec.deref self.waits
+  let iter ← core.slice.Slice.iter s
+  kernel.inbox.State.waits_for_input_loop iter
 
 /-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::end_waits]: loop body 0:
     Source: 'crates/harness-kernel/src/kernel/inbox.rs' -/
@@ -1556,7 +1609,11 @@ def kernel.inbox.State.end_waits
   let s := alloc.vec.Vec.deref self.waits
   let iter ← core.slice.Slice.iter s
   let out1 ← kernel.inbox.State.end_waits_loop iter error out
-  ok ({ self with waits := (alloc.vec.Vec.new kernel.Wait) }, out1)
+  let b ← kernel.inbox.State.waits_for_input self
+  let self1 ← if b
+                then kernel.inbox.State.wake self
+                else ok self
+  ok ({ self1 with waits := (alloc.vec.Vec.new kernel.Wait) }, out1)
 
 /-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::close_inbox]:
     Source: 'crates/harness-kernel/src/kernel/inbox.rs' -/
@@ -1564,8 +1621,11 @@ def kernel.inbox.State.close_inbox
   (self : kernel.State) (out : alloc.vec.Vec io.Effect) :
   Result (kernel.State × (alloc.vec.Vec io.Effect))
   := do
-  kernel.inbox.State.end_waits { self with inbox_closed := true }
-    io.Error.Closed out
+  if self.inbox_closed
+  then ok (self, out)
+  else
+    kernel.inbox.State.end_waits { self with inbox_closed := true }
+      io.Error.Closed out
 
 /-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::abort_calls]: loop body 0:
     Source: 'crates/harness-kernel/src/kernel/stop.rs' -/
@@ -1632,14 +1692,15 @@ def kernel.stop.State.abort_calls
         (alloc.vec.Vec.new kernel.Call)
     ok ({ self with calls }, out1)
   | kernel.Op.Writing _ => ok (self, out)
-  | kernel.Op.Reporting => ok (self, out)
+  | kernel.Op.Reporting _ => ok (self, out)
 
 /-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::abort]: loop body 0:
     Source: 'crates/harness-kernel/src/kernel/stop.rs' -/
 @[rust_loop_body]
 def kernel.stop.State.abort_loop.body
-  (cause : rules.Cause) (iter : core.slice.iter.Iter kernel.Sample)
-  (out : alloc.vec.Vec io.Effect) (samples : alloc.vec.Vec kernel.Sample) :
+  (cause : rules.Cause) («by» : Option Std.U64)
+  (iter : core.slice.iter.Iter kernel.Sample) (out : alloc.vec.Vec io.Effect)
+  (samples : alloc.vec.Vec kernel.Sample) :
   Result (ControlFlow ((core.slice.iter.Iter kernel.Sample) × (alloc.vec.Vec
     io.Effect) × (alloc.vec.Vec kernel.Sample)) ((alloc.vec.Vec io.Effect) ×
     (alloc.vec.Vec kernel.Sample)))
@@ -1648,30 +1709,33 @@ def kernel.stop.State.abort_loop.body
   match o with
   | none => ok (done (out, samples))
   | some sample =>
-    let (out1, iter2) ←
-      if sample.cut
-      then ok (out, iter1)
+    if sample.cut
+    then
+      let samples1 ← alloc.vec.Vec.push samples sample
+      ok (cont (iter1, out, samples1))
+    else
+      if sample.ended
+      then
+        let samples1 ← alloc.vec.Vec.push samples sample
+        ok (cont (iter1, out, samples1))
       else
-        do
-        let v ←
-          if sample.ended
-          then ok out
-          else alloc.vec.Vec.push out (io.Effect.Abort sample.op cause)
-        ok (v, iter1)
-    let samples1 ← alloc.vec.Vec.push samples { sample with cut := true }
-    ok (cont (iter2, out1, samples1))
+        let out1 ← alloc.vec.Vec.push out (io.Effect.Abort sample.op cause)
+        let samples1 ←
+          alloc.vec.Vec.push samples { sample with cut := true, «by» }
+        ok (cont (iter1, out1, samples1))
 
 /-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::abort]: loop 0:
     Source: 'crates/harness-kernel/src/kernel/stop.rs' -/
 @[rust_loop]
 def kernel.stop.State.abort_loop
   (iter : core.slice.iter.Iter kernel.Sample) (cause : rules.Cause)
-  (out : alloc.vec.Vec io.Effect) (samples : alloc.vec.Vec kernel.Sample) :
+  (out : alloc.vec.Vec io.Effect) («by» : Option Std.U64)
+  (samples : alloc.vec.Vec kernel.Sample) :
   Result ((alloc.vec.Vec io.Effect) × (alloc.vec.Vec kernel.Sample))
   := do
   loop
     (fun (iter1, out1, samples1) => kernel.stop.State.abort_loop.body cause
-      iter1 out1 samples1)
+      «by» iter1 out1 samples1)
     (iter, out, samples)
 
 /-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::abort]:
@@ -1705,13 +1769,18 @@ def kernel.stop.State.abort
       ok (kernel.Op.Call op b1, v)
     | kernel.Op.Dispatch _ _ => ok (self.op, out)
     | kernel.Op.Writing _ => ok (self.op, out)
-    | kernel.Op.Reporting => ok (kernel.Op.Reporting, out)
+    | kernel.Op.Reporting _ => ok (self.op, out)
+  let (o1, «by») ←
+    match self.interrupt with
+    | none => ok (none, none)
+    | some interrupt => ok (self.interrupt, some interrupt.op)
   let s := alloc.vec.Vec.deref self.samples
   let iter ← core.slice.Slice.iter s
   let (out2, samples) ←
-    kernel.stop.State.abort_loop iter cause out1 (alloc.vec.Vec.new
+    kernel.stop.State.abort_loop iter cause out1 «by» (alloc.vec.Vec.new
       kernel.Sample)
-  kernel.stop.State.abort_calls { self with op := o, samples } cause out2
+  kernel.stop.State.abort_calls { self with op := o, samples, interrupt := o1 }
+    cause out2
 
 /-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::interrupt_work]:
     Source: 'crates/harness-kernel/src/kernel/stop.rs' -/
@@ -1773,11 +1842,12 @@ def kernel.inbox.State.take_delivery
   Result (kernel.State × (alloc.vec.Vec io.Effect))
   := do
   let i ← self.taken + 1#u64
-  let out1 ← kernel.tell out op (core.result.Result.Ok (io.Outcome.Took i))
-  let (v, v1) ← kernel.drain self.marks
+  let self1 ← kernel.inbox.State.wake { self with taken := i }
+  let out1 ←
+    kernel.tell out op (core.result.Result.Ok (io.Outcome.Took self1.taken))
+  let (v, v1) ← kernel.drain self1.marks
   let iter ← alloc.vec.IntoIteratorVec.into_iter v
-  kernel.inbox.State.take_delivery_loop iter
-    { self with taken := i, resting := false, marks := v1 } out1
+  kernel.inbox.State.take_delivery_loop iter { self1 with marks := v1 } out1
 
 /-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::receive_queued]:
     Source: 'crates/harness-kernel/src/kernel/inbox.rs' -/
@@ -1792,13 +1862,22 @@ def kernel.inbox.State.receive_queued
     if b
     then kernel.inbox.State.take_delivery self op out
     else
-      let out1 ← kernel.tell out op (core.result.Result.Ok io.Outcome.Ready)
-      ok (self, out1)
+      let b1 ←
+        io.Receive.Insts.CoreCmpPartialEqReceive.eq how io.Receive.Ready
+      let v ← if b1
+                then ok (alloc.vec.Vec.new Std.U64)
+                else ok self.roused
+      kernel.inbox.State.rouse { self with roused := v } op how out
   else
     if self.inbox_closed
     then
+      let b ←
+        io.Receive.Insts.CoreCmpPartialEqReceive.eq how io.Receive.Ready
+      let self1 ← if b
+                    then kernel.inbox.State.wake self
+                    else ok self
       let out1 ← kernel.tell out op (core.result.Result.Err io.Error.Closed)
-      ok (self, out1)
+      ok (self1, out1)
     else
       let b ← io.Receive.Insts.CoreCmpPartialEqReceive.eq how io.Receive.Take
       if b
@@ -1868,15 +1947,21 @@ def kernel.inbox.State.is_asked (self : kernel.State) : Result Bool := do
 def kernel.inbox.State.is_engaged (self : kernel.State) : Result Bool := do
   let (o, working) ←
     match self.op with
-    | kernel.Op.None => ok (kernel.Op.None, false)
+    | kernel.Op.None =>
+      do
+      let b ←
+        if self.stepping
+        then ok (core.option.Option.is_some self.landed)
+        else ok false
+      ok (kernel.Op.None, b)
     | kernel.Op.Context _ _ => ok (self.op, ¬ self.dropped)
     | kernel.Op.Call _ _ => ok (self.op, ¬ self.dropped)
     | kernel.Op.Dispatch _ _ => ok (self.op, ¬ self.dropped)
     | kernel.Op.Writing _ => ok (self.op, ¬ self.dropped)
-    | kernel.Op.Reporting =>
+    | kernel.Op.Reporting _ =>
       do
       let b ← alloc.vec.Vec.is_empty self.telling
-      ok (kernel.Op.Reporting, ¬ b)
+      ok (self.op, ¬ b)
   if working
   then ok true
   else
@@ -1884,6 +1969,14 @@ def kernel.inbox.State.is_engaged (self : kernel.State) : Result Bool := do
     if b
     then kernel.inbox.State.is_asked { self with op := o }
     else ok true
+
+/-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::keeps_interrupt]:
+    Source: 'crates/harness-kernel/src/kernel/inbox.rs' -/
+def kernel.inbox.State.keeps_interrupt
+  (self : kernel.State) : Result Bool := do
+  if self.inbox_closed
+  then ok (core.option.Option.is_some self.interrupt)
+  else ok false
 
 /-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::end_work]:
     Source: 'crates/harness-kernel/src/kernel/inbox.rs' -/
@@ -1895,27 +1988,13 @@ def kernel.inbox.State.end_work
   if b
   then ok (false, self, out)
   else
-    if self.inbox_closed
+    let b1 ← kernel.inbox.State.keeps_interrupt self
+    if b1
     then
-      let b1 := core.option.Option.is_none self.interrupt
-      if b1
-      then
-        let (self1, out1) ← kernel.inbox.State.rest self out
-        ok (false, self1, out1)
-      else
-        let (o, b2) ←
-          match self.op with
-          | kernel.Op.None => ok (kernel.Op.None, true)
-          | kernel.Op.Context _ _ => ok (self.op, false)
-          | kernel.Op.Call _ _ => ok (self.op, false)
-          | kernel.Op.Dispatch _ _ => ok (self.op, false)
-          | kernel.Op.Writing _ => ok (self.op, false)
-          | kernel.Op.Reporting => ok (kernel.Op.Reporting, false)
-        if b2
-        then
-          let self1 ← kernel.ops.State.report { self with op := o } op false
-          ok (true, self1, out)
-        else ok (false, { self with op := o }, out)
+      let v ←
+        alloc.vec.Vec.push self.waits ({ op, how := io.Receive.Ready } :
+          kernel.Wait)
+      ok (true, { self with waits := v }, out)
     else
       let (self1, out1) ← kernel.inbox.State.rest self out
       ok (false, self1, out1)
@@ -1981,39 +2060,75 @@ def kernel.inbox.State.receive
     let out1 ← kernel.tell out op (core.result.Result.Err error)
     ok (self, out1)
 
-/-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::waits_for_input]: loop body 0:
+/-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::report_to_waits]: loop body 0:
     Source: 'crates/harness-kernel/src/kernel/inbox.rs' -/
 @[rust_loop_body]
-def kernel.inbox.State.waits_for_input_loop.body
-  (iter : core.slice.iter.Iter kernel.Wait) :
-  Result (ControlFlow (core.slice.iter.Iter kernel.Wait) Bool)
+def kernel.inbox.State.report_to_waits_loop.body
+  (iter : alloc.vec.into_iter.IntoIter kernel.Wait) (self : kernel.State) :
+  Result (ControlFlow ((alloc.vec.into_iter.IntoIter kernel.Wait) ×
+    kernel.State) kernel.State)
   := do
-  let (o, iter1) ← core.slice.iter.IteratorSliceIter.next iter
+  let (o, iter1) ← alloc.vec.into_iter.IteratorIntoIter.next iter
   match o with
-  | none => ok (done false)
+  | none => ok (done self)
   | some wait =>
-    let b ←
-      io.Receive.Insts.CoreCmpPartialEqReceive.eq wait.how io.Receive.Ready
+    let b := core.option.Option.is_some self.interrupt
     if b
-    then ok (done true)
-    else ok (cont iter1)
+    then
+      let self1 ← kernel.ops.State.report self wait.op false
+      ok (cont (iter1, self1))
+    else
+      let v ← alloc.vec.Vec.push self.telling wait.op
+      ok (cont (iter1, { self with telling := v }))
 
-/-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::waits_for_input]: loop 0:
+/-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::report_to_waits]: loop 0:
     Source: 'crates/harness-kernel/src/kernel/inbox.rs' -/
 @[rust_loop]
-def kernel.inbox.State.waits_for_input_loop
-  (iter : core.slice.iter.Iter kernel.Wait) : Result Bool := do
+def kernel.inbox.State.report_to_waits_loop
+  (iter : alloc.vec.into_iter.IntoIter kernel.Wait) (self : kernel.State) :
+  Result kernel.State
+  := do
   loop
-    (fun iter1 => kernel.inbox.State.waits_for_input_loop.body iter1)
-    iter
+    (fun (iter1, self1) => kernel.inbox.State.report_to_waits_loop.body iter1
+      self1)
+    (iter, self)
 
-/-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::waits_for_input]:
+/-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::report_to_waits]:
     Source: 'crates/harness-kernel/src/kernel/inbox.rs' -/
-def kernel.inbox.State.waits_for_input
-  (self : kernel.State) : Result Bool := do
-  let s := alloc.vec.Vec.deref self.waits
-  let iter ← core.slice.Slice.iter s
-  kernel.inbox.State.waits_for_input_loop iter
+def kernel.inbox.State.report_to_waits
+  (self : kernel.State) : Result kernel.State := do
+  let b ← kernel.inbox.State.keeps_interrupt self
+  if b
+  then
+    let (o, b1) ←
+      match self.op with
+      | kernel.Op.None => ok (kernel.Op.None, true)
+      | kernel.Op.Context _ _ => ok (self.op, false)
+      | kernel.Op.Call _ _ => ok (self.op, false)
+      | kernel.Op.Dispatch _ _ => ok (self.op, false)
+      | kernel.Op.Writing _ => ok (self.op, false)
+      | kernel.Op.Reporting _ => ok (self.op, false)
+    if b1
+    then
+      let (v, v1) ← kernel.drain self.waits
+      let iter ← alloc.vec.IntoIteratorVec.into_iter v
+      kernel.inbox.State.report_to_waits_loop iter
+        { self with op := o, waits := v1 }
+    else ok { self with op := o }
+  else ok self
+
+/-- [harness_kernel::kernel::inbox::{harness_kernel::kernel::State}::wake_if_none_waits]:
+    Source: 'crates/harness-kernel/src/kernel/inbox.rs' -/
+def kernel.inbox.State.wake_if_none_waits
+  (self : kernel.State) : Result kernel.State := do
+  let b ← alloc.vec.Vec.is_empty self.roused
+  if b
+  then
+    let b1 ← kernel.inbox.State.waits_for_input self
+    if b1
+    then ok self
+    else kernel.inbox.State.wake self
+  else ok self
 
 /-- [harness_kernel::rules::{harness_kernel::rules::History}::turns]:
     Source: 'crates/harness-kernel/src/rules.rs'
@@ -2040,13 +2155,14 @@ def kernel.ops.State.start_chain
     | io.Request.Checkpoint _ => ok false
     | io.Request.Context => ok false
     | io.Request.Call => ok false
+    | io.Request.Step => ok false
     | io.Request.Sample => ok true
     | io.Request.Dispatch _ => ok false
   if b
   then
     let v ←
-      alloc.vec.Vec.push self.samples ({ op, cut := false, ended := false } :
-        kernel.Sample)
+      alloc.vec.Vec.push self.samples
+        ({ op, cut := false, «by» := none, ended := false } : kernel.Sample)
     let out1 ← alloc.vec.Vec.push out (io.Effect.Run op)
     ok ({ self with samples := v }, out1)
   else
@@ -2060,6 +2176,7 @@ def kernel.ops.State.start_chain
         | io.Request.Checkpoint _ => ok false
         | io.Request.Context => ok true
         | io.Request.Call => ok false
+        | io.Request.Step => ok false
         | io.Request.Sample => ok false
         | io.Request.Dispatch _ => ok false
       if b2
@@ -2725,75 +2842,112 @@ def kernel.ops.State.begin
   (out : alloc.vec.Vec io.Effect) :
   Result (kernel.State × (alloc.vec.Vec io.Effect))
   := do
+  let b ←
+    match request with
+    | io.Request.Push _ => ok false
+    | io.Request.Checkpoint _ => ok false
+    | io.Request.Context => ok false
+    | io.Request.Call => ok false
+    | io.Request.Step => ok true
+    | io.Request.Sample => ok false
+    | io.Request.Dispatch _ => ok false
   if self.failed
   then
     let out1 ← kernel.tell out op (core.result.Result.Err io.Error.Journal)
-    ok ({ self with landed := none }, out1)
+    ok ({ self with landed := none, stepping := b }, out1)
   else
     match request with
     | io.Request.Push messages =>
-      kernel.ops.State.push { self with landed := none } op messages out
+      kernel.ops.State.push { self with landed := none, stepping := b } op
+        messages out
     | io.Request.Checkpoint messages =>
-      kernel.ops.State.checkpoint { self with landed := none } op messages out
+      kernel.ops.State.checkpoint { self with landed := none, stepping := b }
+        op messages out
     | io.Request.Context =>
       match self.stop with
       | none =>
-        let b := core.option.Option.is_some self.interrupt
-        if b
+        let b1 := core.option.Option.is_some self.interrupt
+        if b1
         then
           let self1 ←
-            kernel.ops.State.report { self with landed := none } op false
+            kernel.ops.State.report { self with landed := none, stepping := b }
+              op false
           ok (self1, out)
         else
-          kernel.ops.State.start_chain { self with landed := none } op
-            io.Request.Context out
+          kernel.ops.State.start_chain
+            { self with landed := none, stepping := b } op io.Request.Context
+            out
       | some cause =>
         let out1 ←
           kernel.tell out op (core.result.Result.Err (io.Error.Stopped cause))
-        ok ({ self with landed := none }, out1)
+        ok ({ self with landed := none, stepping := b }, out1)
     | io.Request.Call =>
       match self.stop with
       | none =>
-        let b := core.option.Option.is_some self.interrupt
-        if b
+        let b1 := core.option.Option.is_some self.interrupt
+        if b1
         then
           let self1 ←
-            kernel.ops.State.report { self with landed := none } op false
+            kernel.ops.State.report { self with landed := none, stepping := b }
+              op false
           ok (self1, out)
         else
-          kernel.ops.State.start_chain { self with landed := none } op
-            io.Request.Call out
+          kernel.ops.State.start_chain
+            { self with landed := none, stepping := b } op io.Request.Call out
       | some cause =>
         let out1 ←
           kernel.tell out op (core.result.Result.Err (io.Error.Stopped cause))
-        ok ({ self with landed := none }, out1)
+        ok ({ self with landed := none, stepping := b }, out1)
+    | io.Request.Step =>
+      match self.stop with
+      | none =>
+        let b1 := core.option.Option.is_some self.interrupt
+        if b1
+        then
+          let self1 ←
+            kernel.ops.State.report { self with landed := none, stepping := b }
+              op false
+          ok (self1, out)
+        else
+          kernel.ops.State.start_chain
+            { self with landed := none, stepping := b } op io.Request.Step out
+      | some cause =>
+        let out1 ←
+          kernel.tell out op (core.result.Result.Err (io.Error.Stopped cause))
+        ok ({ self with landed := none, stepping := b }, out1)
     | io.Request.Sample =>
       match self.stop with
       | none =>
-        let b := core.option.Option.is_some self.interrupt
-        if b
+        let b1 := core.option.Option.is_some self.interrupt
+        if b1
         then
           let self1 ←
-            kernel.ops.State.report { self with landed := none } op false
+            kernel.ops.State.report { self with landed := none, stepping := b }
+              op false
           ok (self1, out)
         else
-          kernel.ops.State.start_chain { self with landed := none } op
-            io.Request.Sample out
+          kernel.ops.State.start_chain
+            { self with landed := none, stepping := b } op io.Request.Sample
+            out
       | some cause =>
         let out1 ←
           kernel.tell out op (core.result.Result.Err (io.Error.Stopped cause))
-        ok ({ self with landed := none }, out1)
+        ok ({ self with landed := none, stepping := b }, out1)
     | io.Request.Dispatch max =>
       let s ← rules.History.impl.open self.history
-      let b ← core.slice.Slice.is_empty s
-      if b
+      let b1 ← core.slice.Slice.is_empty s
+      if b1
       then
         let out1 ←
           kernel.tell out op (core.result.Result.Ok io.Outcome.Completed)
-        ok ({ self with landed := none }, out1)
+        ok ({ self with landed := none, stepping := b }, out1)
       else
         kernel.calls.State.dispatch
-          { self with op := (kernel.Op.Dispatch op max), landed := none } out
+          {
+            self
+              with
+              op := (kernel.Op.Dispatch op max), landed := none, stepping := b
+          } out
 
 /-- [harness_kernel::kernel::ops::{harness_kernel::kernel::State}::context_ended]:
     Source: 'crates/harness-kernel/src/kernel/ops.rs' -/
@@ -2814,7 +2968,7 @@ def kernel.ops.State.context_ended
     | kernel.Op.Call _ _ => ok (self.op, false)
     | kernel.Op.Dispatch _ _ => ok (self.op, false)
     | kernel.Op.Writing _ => ok (self.op, false)
-    | kernel.Op.Reporting => ok (kernel.Op.Reporting, false)
+    | kernel.Op.Reporting _ => ok (self.op, false)
   if b
   then
     if self.failed
@@ -2849,17 +3003,17 @@ def kernel.ops.State.context_ended
 @[rust_loop_body]
 def kernel.ops.State.remove_sample_loop.body
   (op : Std.U64) (iter : core.slice.iter.Iter kernel.Sample)
-  (found : Option Bool) (kept : alloc.vec.Vec kernel.Sample) :
-  Result (ControlFlow ((core.slice.iter.Iter kernel.Sample) × (Option Bool) ×
-    (alloc.vec.Vec kernel.Sample)) ((Option Bool) × (alloc.vec.Vec
-    kernel.Sample)))
+  (found : Option kernel.Sample) (kept : alloc.vec.Vec kernel.Sample) :
+  Result (ControlFlow ((core.slice.iter.Iter kernel.Sample) × (Option
+    kernel.Sample) × (alloc.vec.Vec kernel.Sample)) ((Option kernel.Sample) ×
+    (alloc.vec.Vec kernel.Sample)))
   := do
   let (o, iter1) ← core.slice.iter.IteratorSliceIter.next iter
   match o with
   | none => ok (done (found, kept))
   | some sample =>
     if sample.op = op
-    then ok (cont (iter1, some sample.cut, kept))
+    then ok (cont (iter1, o, kept))
     else
       let kept1 ← alloc.vec.Vec.push kept sample
       ok (cont (iter1, found, kept1))
@@ -2869,8 +3023,8 @@ def kernel.ops.State.remove_sample_loop.body
 @[rust_loop]
 def kernel.ops.State.remove_sample_loop
   (iter : core.slice.iter.Iter kernel.Sample) (op : Std.U64)
-  (found : Option Bool) (kept : alloc.vec.Vec kernel.Sample) :
-  Result ((Option Bool) × (alloc.vec.Vec kernel.Sample))
+  (found : Option kernel.Sample) (kept : alloc.vec.Vec kernel.Sample) :
+  Result ((Option kernel.Sample) × (alloc.vec.Vec kernel.Sample))
   := do
   loop
     (fun (iter1, found1, kept1) => kernel.ops.State.remove_sample_loop.body op
@@ -2881,7 +3035,7 @@ def kernel.ops.State.remove_sample_loop
     Source: 'crates/harness-kernel/src/kernel/ops.rs' -/
 def kernel.ops.State.remove_sample
   (self : kernel.State) (op : Std.U64) :
-  Result ((Option Bool) × kernel.State)
+  Result ((Option kernel.Sample) × kernel.State)
   := do
   let s := alloc.vec.Vec.deref self.samples
   let iter ← core.slice.Slice.iter s
@@ -2924,6 +3078,55 @@ def kernel.ops.State.is_sampling
   let iter ← core.slice.Slice.iter s
   kernel.ops.State.is_sampling_loop iter op
 
+/-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::is_reporting]:
+    Source: 'crates/harness-kernel/src/kernel/stop.rs' -/
+def kernel.stop.State.is_reporting
+  (self : kernel.State) (interrupt : Std.U64) : Result Bool := do
+  match self.op with
+  | kernel.Op.None => ok false
+  | kernel.Op.Context _ _ => ok false
+  | kernel.Op.Call _ _ => ok false
+  | kernel.Op.Dispatch _ _ => ok false
+  | kernel.Op.Writing _ => ok false
+  | kernel.Op.Reporting reporting =>
+    if reporting = interrupt
+    then ok true
+    else ok false
+
+/-- [harness_kernel::kernel::ops::{harness_kernel::kernel::State}::sample_interrupted]:
+    Source: 'crates/harness-kernel/src/kernel/ops.rs' -/
+def kernel.ops.State.sample_interrupted
+  (self : kernel.State) (op : Std.U64) (interrupt : Std.U64)
+  (out : alloc.vec.Vec io.Effect) :
+  Result (kernel.State × (alloc.vec.Vec io.Effect))
+  := do
+  let (o, b) ←
+    match self.interrupt with
+    | none => ok (none, false)
+    | some pending =>
+      do
+      let b1 ← if pending.op = interrupt
+                 then ok true
+                 else ok false
+      ok (self.interrupt, b1)
+  if b
+  then
+    let self1 ← kernel.ops.State.report { self with interrupt := o } op false
+    ok (self1, out)
+  else
+    let b1 ←
+      kernel.stop.State.is_reporting { self with interrupt := o } interrupt
+    if b1
+    then
+      let v ← alloc.vec.Vec.push self.telling op
+      ok ({ self with interrupt := o, telling := v }, out)
+    else
+      let s := alloc.vec.Vec.deref self.untold
+      let v ← ids.without s interrupt
+      let out1 ←
+        kernel.tell out op (core.result.Result.Err io.Error.Interrupted)
+      ok ({ self with interrupt := o, untold := v }, out1)
+
 /-- [harness_kernel::kernel::ops::{harness_kernel::kernel::State}::sample_ended]:
     Source: 'crates/harness-kernel/src/kernel/ops.rs' -/
 def kernel.ops.State.sample_ended
@@ -2935,77 +3138,55 @@ def kernel.ops.State.sample_ended
   if b
   then
     let (o, self1) ← kernel.ops.State.remove_sample self op
-    let (self2, cut) ←
-      match o with
-      | none => ok (self1, false)
-      | some b1 => ok (self1, b1)
-    if self2.failed
-    then
-      let out1 ← kernel.tell out op (core.result.Result.Err io.Error.Journal)
-      ok (self2, out1)
-    else
-      match self2.stop with
-      | none =>
-        let (o1, b1) ←
-          match self2.op with
-          | kernel.Op.None => ok (kernel.Op.None, false)
-          | kernel.Op.Context _ _ => ok (self2.op, false)
-          | kernel.Op.Call _ _ => ok (self2.op, false)
-          | kernel.Op.Dispatch _ _ => ok (self2.op, false)
-          | kernel.Op.Writing _ => ok (self2.op, false)
-          | kernel.Op.Reporting => ok (kernel.Op.Reporting, true)
-        if b1
-        then
-          let v ← alloc.vec.Vec.push self2.telling op
-          ok ({ self2 with op := o1, telling := v }, out)
-        else
-          let b2 := core.option.Option.is_some self2.interrupt
-          if b2
-          then
-            let self3 ←
-              kernel.ops.State.report { self2 with op := o1 } op false
-            ok (self3, out)
-          else
-            if cut
-            then
-              let out1 ←
-                kernel.tell out op (core.result.Result.Err
-                  io.Error.Interrupted)
-              ok ({ self2 with op := o1 }, out1)
-            else
-              match reply with
-              | none =>
-                let out1 ←
-                  kernel.tell out op (core.result.Result.Err io.Error.Failed)
-                ok ({ self2 with op := o1 }, out1)
-              | some message =>
-                let h ← rules.History.new
-                let r ←
-                  rules.History.check h (rules.Entry.Message message true)
-                match r with
-                | core.result.Result.Ok _ =>
-                  let items ←
-                    kernel.one
-                      ({
-                         entry := rules.Entry.Record,
-                         source := (io.Source.Given op)
-                       } : io.Item)
-                  let v ←
-                    alloc.vec.Vec.push self2.samples
-                      ({ op, cut, ended := true } : kernel.Sample)
-                  let self3 ←
-                    kernel.write.State.enqueue
-                      { self2 with op := o1, samples := v } items
-                      (kernel.Then.Sampled op)
-                  ok (self3, out)
-                | core.result.Result.Err rule =>
-                  let r1 ← kernel.invalid rule
-                  let out1 ← kernel.tell out op r1
-                  ok ({ self2 with op := o1 }, out1)
-      | some cause =>
+    match o with
+    | none => ok (self1, out)
+    | some sample =>
+      if self1.failed
+      then
         let out1 ←
-          kernel.tell out op (core.result.Result.Err (io.Error.Stopped cause))
-        ok (self2, out1)
+          kernel.tell out op (core.result.Result.Err io.Error.Journal)
+        ok (self1, out1)
+      else
+        match self1.stop with
+        | none =>
+          match sample.by with
+          | none =>
+            match reply with
+            | none =>
+              let out1 ←
+                kernel.tell out op (core.result.Result.Err io.Error.Failed)
+              ok (self1, out1)
+            | some message =>
+              let h ← rules.History.new
+              let r ←
+                rules.History.check h (rules.Entry.Message message true)
+              match r with
+              | core.result.Result.Ok _ =>
+                let items ←
+                  kernel.one
+                    ({
+                       entry := rules.Entry.Record,
+                       source := (io.Source.Given op)
+                     } : io.Item)
+                let v ←
+                  alloc.vec.Vec.push self1.samples
+                    ({ op, cut := false, «by» := none, ended := true } :
+                    kernel.Sample)
+                let self2 ←
+                  kernel.write.State.enqueue { self1 with samples := v } items
+                    (kernel.Then.Sampled op)
+                ok (self2, out)
+              | core.result.Result.Err rule =>
+                let r1 ← kernel.invalid rule
+                let out1 ← kernel.tell out op r1
+                ok (self1, out1)
+          | some interrupt =>
+            kernel.ops.State.sample_interrupted self1 op interrupt out
+        | some cause =>
+          let out1 ←
+            kernel.tell out op (core.result.Result.Err (io.Error.Stopped
+              cause))
+          ok (self1, out1)
   else ok (self, out)
 
 /-- [harness_kernel::kernel::ops::{harness_kernel::kernel::State}::model_ended]:
@@ -3027,7 +3208,7 @@ def kernel.ops.State.model_ended
       ok (self.op, b1)
     | kernel.Op.Dispatch _ _ => ok (self.op, false)
     | kernel.Op.Writing _ => ok (self.op, false)
-    | kernel.Op.Reporting => ok (kernel.Op.Reporting, false)
+    | kernel.Op.Reporting _ => ok (self.op, false)
   if b
   then
     if self.failed
@@ -3134,6 +3315,7 @@ def kernel.ops.State.drop_waiting_loop1.body
         | io.Request.Checkpoint _ => ok (waiting.request, false)
         | io.Request.Context => ok (io.Request.Context, false)
         | io.Request.Call => ok (io.Request.Call, false)
+        | io.Request.Step => ok (io.Request.Step, false)
         | io.Request.Sample => ok (io.Request.Sample, false)
         | io.Request.Dispatch _ => ok (waiting.request, true)
       if b1
@@ -3210,58 +3392,69 @@ def kernel.ops.State.drop_op
   if b
   then
     let out1 ← kernel.tell out op (core.result.Result.Err io.Error.Dropped)
-    ok (self1, out1)
+    let self2 ← kernel.inbox.State.wake_if_none_waits self1
+    ok (self2, out1)
   else
-    match self1.op with
-    | kernel.Op.None =>
-      let (o, b1) ←
-        match self1.landed with
-        | none => ok (none, false)
-        | some landed =>
-          do
-          let b2 ← if landed = op
-                     then ok true
-                     else ok false
-          ok (self1.landed, b2)
-      if b1
-      then
-        let self2 ← kernel.ops.State.abandon { self1 with landed := o } op
-        ok (self2, out)
-      else ok ({ self1 with landed := o }, out)
-    | kernel.Op.Context running _ =>
-      if running = op
-      then
-        kernel.ops.State.end self1 op (core.result.Result.Err io.Error.Dropped)
-          out
-      else ok (self1, out)
-    | kernel.Op.Call running _ =>
-      if running = op
-      then
-        kernel.ops.State.end self1 op (core.result.Result.Err io.Error.Dropped)
-          out
-      else ok (self1, out)
-    | kernel.Op.Dispatch running _ =>
-      if running = op
-      then
-        if self1.dropped
-        then ok (self1, out)
-        else
-          let out1 ←
-            kernel.tell out op (core.result.Result.Err io.Error.Dropped)
-          kernel.stop.State.abort_calls { self1 with dropped := true }
-            rules.Cause.Cancelled out1
-      else ok (self1, out)
-    | kernel.Op.Writing running =>
-      if running = op
-      then
-        if self1.dropped
-        then ok (self1, out)
-        else
-          let out1 ←
-            kernel.tell out op (core.result.Result.Err io.Error.Dropped)
-          ok ({ self1 with dropped := true }, out1)
-      else ok (self1, out)
-    | kernel.Op.Reporting => ok (self1, out)
+    let s := alloc.vec.Vec.deref self1.roused
+    let b1 ← ids.has s op
+    if b1
+    then
+      let s1 := alloc.vec.Vec.deref self1.roused
+      let v ← ids.without s1 op
+      let self2 ←
+        kernel.inbox.State.wake_if_none_waits { self1 with roused := v }
+      ok (self2, out)
+    else
+      match self1.op with
+      | kernel.Op.None =>
+        let (o, b2) ←
+          match self1.landed with
+          | none => ok (none, false)
+          | some landed =>
+            do
+            let b3 ← if landed = op
+                       then ok true
+                       else ok false
+            ok (self1.landed, b3)
+        if b2
+        then
+          let self2 ← kernel.ops.State.abandon { self1 with landed := o } op
+          ok (self2, out)
+        else ok ({ self1 with landed := o }, out)
+      | kernel.Op.Context running _ =>
+        if running = op
+        then
+          kernel.ops.State.end self1 op (core.result.Result.Err
+            io.Error.Dropped) out
+        else ok (self1, out)
+      | kernel.Op.Call running _ =>
+        if running = op
+        then
+          kernel.ops.State.end self1 op (core.result.Result.Err
+            io.Error.Dropped) out
+        else ok (self1, out)
+      | kernel.Op.Dispatch running _ =>
+        if running = op
+        then
+          if self1.dropped
+          then ok (self1, out)
+          else
+            let out1 ←
+              kernel.tell out op (core.result.Result.Err io.Error.Dropped)
+            kernel.stop.State.abort_calls { self1 with dropped := true }
+              rules.Cause.Cancelled out1
+        else ok (self1, out)
+      | kernel.Op.Writing running =>
+        if running = op
+        then
+          if self1.dropped
+          then ok (self1, out)
+          else
+            let out1 ←
+              kernel.tell out op (core.result.Result.Err io.Error.Dropped)
+            ok ({ self1 with dropped := true }, out1)
+        else ok (self1, out)
+      | kernel.Op.Reporting _ => ok (self1, out)
 
 /-- [harness_kernel::kernel::start::{harness_kernel::kernel::State}::spawn]:
     Source: 'crates/harness-kernel/src/kernel/start.rs' -/
@@ -3959,7 +4152,9 @@ def kernel.stop.State.forget_interrupts
   (self : kernel.State) (out : alloc.vec.Vec io.Effect) :
   Result (kernel.State × (alloc.vec.Vec io.Effect))
   := do
-  let (self1, out1) ← kernel.stop.State.forget_interrupt self out
+  let (self1, out1) ←
+    kernel.stop.State.forget_interrupt
+      { self with untold := (alloc.vec.Vec.new Std.U64) } out
   let s := alloc.vec.Vec.deref self1.marks
   let iter ← core.slice.Slice.iter s
   let out2 ← kernel.stop.State.forget_interrupts_loop iter out1
@@ -4144,6 +4339,199 @@ def kernel.stop.State.interrupt_delivery
     let r1 ← kernel.invalid rule
     let out1 ← kernel.tell out op r1
     ok (self, out1)
+
+/-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::is_to_be_told]: loop body 0:
+    Source: 'crates/harness-kernel/src/kernel/stop.rs' -/
+@[rust_loop_body]
+def kernel.stop.State.is_to_be_told_loop0.body
+  (interrupt : Std.U64) (iter : core.slice.iter.Iter kernel.Sample) :
+  Result (ControlFlow (core.slice.iter.Iter kernel.Sample) Bool)
+  := do
+  let (o, iter1) ← core.slice.iter.IteratorSliceIter.next iter
+  match o with
+  | none => ok (done false)
+  | some sample =>
+    if sample.ended
+    then ok (cont iter1)
+    else
+      let (iter2, b) ←
+        match sample.by with
+        | none => ok (iter1, false)
+        | some «by» =>
+          do
+          let b1 ← if «by» = interrupt
+                     then ok true
+                     else ok false
+          ok (iter1, b1)
+      if b
+      then ok (done true)
+      else ok (cont iter2)
+
+/-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::is_to_be_told]: loop 0:
+    Source: 'crates/harness-kernel/src/kernel/stop.rs' -/
+@[rust_loop]
+def kernel.stop.State.is_to_be_told_loop0
+  (iter : core.slice.iter.Iter kernel.Sample) (interrupt : Std.U64) :
+  Result Bool
+  := do
+  loop
+    (fun iter1 => kernel.stop.State.is_to_be_told_loop0.body interrupt iter1)
+    iter
+
+/-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::is_to_be_told]: loop body 1:
+    Source: 'crates/harness-kernel/src/kernel/stop.rs' -/
+@[rust_loop_body]
+def kernel.stop.State.is_to_be_told_loop1.body
+  (interrupt : Std.U64) (iter : core.slice.iter.Iter kernel.Sample) :
+  Result (ControlFlow (core.slice.iter.Iter kernel.Sample) Bool)
+  := do
+  let (o, iter1) ← core.slice.iter.IteratorSliceIter.next iter
+  match o with
+  | none => ok (done false)
+  | some sample =>
+    if sample.ended
+    then ok (cont iter1)
+    else
+      let (iter2, b) ←
+        match sample.by with
+        | none => ok (iter1, false)
+        | some «by» =>
+          do
+          let b1 ← if «by» = interrupt
+                     then ok true
+                     else ok false
+          ok (iter1, b1)
+      if b
+      then ok (done true)
+      else ok (cont iter2)
+
+/-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::is_to_be_told]: loop 1:
+    Source: 'crates/harness-kernel/src/kernel/stop.rs' -/
+@[rust_loop]
+def kernel.stop.State.is_to_be_told_loop1
+  (iter : core.slice.iter.Iter kernel.Sample) (interrupt : Std.U64) :
+  Result Bool
+  := do
+  loop
+    (fun iter1 => kernel.stop.State.is_to_be_told_loop1.body interrupt iter1)
+    iter
+
+/-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::is_to_be_told]:
+    Source: 'crates/harness-kernel/src/kernel/stop.rs' -/
+def kernel.stop.State.is_to_be_told
+  (self : kernel.State) (interrupt : Std.U64) : Result Bool := do
+  let b ← kernel.stop.State.is_reporting self interrupt
+  if b
+  then
+    let b1 ← alloc.vec.Vec.is_empty self.telling
+    if b1
+    then
+      let s := alloc.vec.Vec.deref self.samples
+      let iter ← core.slice.Slice.iter s
+      kernel.stop.State.is_to_be_told_loop0 iter interrupt
+    else ok true
+  else
+    let s := alloc.vec.Vec.deref self.samples
+    let iter ← core.slice.Slice.iter s
+    kernel.stop.State.is_to_be_told_loop1 iter interrupt
+
+/-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::forget_untold]: loop body 0:
+    Source: 'crates/harness-kernel/src/kernel/stop.rs' -/
+@[rust_loop_body]
+def kernel.stop.State.forget_untold_loop.body
+  (b : Bool) (p : kernel.Phase) (h : rules.History) (o : Option rules.Cause)
+  (b1 : Bool) (i : Std.U64) (o1 : Option kernel.Resume)
+  (o2 : Option kernel.Writing) (v : alloc.vec.Vec kernel.Write)
+  (o3 : kernel.Op) (b2 : Bool) (o4 : Option Std.U64) (b3 : Bool)
+  (v1 : alloc.vec.Vec kernel.Pending) (v2 : alloc.vec.Vec kernel.Sample)
+  (v3 : alloc.vec.Vec kernel.Call) (i1 : Std.U64) (i2 : Std.U64) (b4 : Bool)
+  (v4 : alloc.vec.Vec kernel.Wait) (b5 : Bool) (v5 : alloc.vec.Vec Std.U64)
+  (i3 : Std.U64) (o5 : Option kernel.Interrupt) (v6 : alloc.vec.Vec Std.U64)
+  (v7 : alloc.vec.Vec kernel.Mark) (v8 : alloc.vec.Vec Std.U64) (b6 : Bool)
+  (iter : core.slice.iter.Iter Std.U64) (untold : alloc.vec.Vec Std.U64) :
+  Result (ControlFlow ((core.slice.iter.Iter Std.U64) × (alloc.vec.Vec
+    Std.U64)) (alloc.vec.Vec Std.U64))
+  := do
+  let (o6, iter1) ← core.slice.iter.IteratorSliceIter.next iter
+  match o6 with
+  | none => ok (done untold)
+  | some interrupt =>
+    let b7 ←
+      kernel.stop.State.is_to_be_told
+        {
+          keep_parked := b,
+          phase := p,
+          history := h,
+          stop := o,
+          failed := b1,
+          ticket := i,
+          resume := o1,
+          writing := o2,
+          queue := v,
+          op := o3,
+          dropped := b2,
+          landed := o4,
+          stepping := b3,
+          pending := v1,
+          samples := v2,
+          calls := v3,
+          queued := i1,
+          taken := i2,
+          inbox_closed := b4,
+          waits := v4,
+          resting := b5,
+          roused := v5,
+          served := i3,
+          interrupt := o5,
+          untold := v6,
+          marks := v7,
+          telling := v8,
+          children_closed := b6
+        } interrupt
+    if b7
+    then
+      let untold1 ← alloc.vec.Vec.push untold interrupt
+      ok (cont (iter1, untold1))
+    else ok (cont (iter1, untold))
+
+/-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::forget_untold]: loop 0:
+    Source: 'crates/harness-kernel/src/kernel/stop.rs' -/
+@[rust_loop]
+def kernel.stop.State.forget_untold_loop
+  (iter : core.slice.iter.Iter Std.U64) (b : Bool) (p : kernel.Phase)
+  (h : rules.History) (o : Option rules.Cause) (b1 : Bool) (i : Std.U64)
+  (o1 : Option kernel.Resume) (o2 : Option kernel.Writing)
+  (v : alloc.vec.Vec kernel.Write) (o3 : kernel.Op) (b2 : Bool)
+  (o4 : Option Std.U64) (b3 : Bool) (v1 : alloc.vec.Vec kernel.Pending)
+  (v2 : alloc.vec.Vec kernel.Sample) (v3 : alloc.vec.Vec kernel.Call)
+  (i1 : Std.U64) (i2 : Std.U64) (b4 : Bool) (v4 : alloc.vec.Vec kernel.Wait)
+  (b5 : Bool) (v5 : alloc.vec.Vec Std.U64) (i3 : Std.U64)
+  (o5 : Option kernel.Interrupt) (v6 : alloc.vec.Vec Std.U64)
+  (v7 : alloc.vec.Vec kernel.Mark) (v8 : alloc.vec.Vec Std.U64) (b6 : Bool)
+  (untold : alloc.vec.Vec Std.U64) :
+  Result (alloc.vec.Vec Std.U64)
+  := do
+  loop
+    (fun (iter1, untold1) => kernel.stop.State.forget_untold_loop.body b p h o
+      b1 i o1 o2 v o3 b2 o4 b3 v1 v2 v3 i1 i2 b4 v4 b5 v5 i3 o5 v6 v7 v8 b6
+      iter1 untold1)
+    (iter, untold)
+
+/-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::forget_untold]:
+    Source: 'crates/harness-kernel/src/kernel/stop.rs' -/
+def kernel.stop.State.forget_untold
+  (self : kernel.State) : Result kernel.State := do
+  let s := alloc.vec.Vec.deref self.untold
+  let iter ← core.slice.Slice.iter s
+  let untold ←
+    kernel.stop.State.forget_untold_loop iter self.keep_parked self.phase
+      self.history self.stop self.failed self.ticket self.resume self.writing
+      self.queue self.op self.dropped self.landed self.stepping self.pending
+      self.samples self.calls self.queued self.taken self.inbox_closed
+      self.waits self.resting self.roused self.served self.interrupt
+      self.untold self.marks self.telling self.children_closed
+      (alloc.vec.Vec.new Std.U64)
+  ok { self with untold }
 
 /-- [harness_kernel::kernel::write::{harness_kernel::kernel::State}::record]:
     Source: 'crates/harness-kernel/src/kernel/write.rs' -/
@@ -4718,7 +5106,7 @@ def kernel.write.State.begin_pending_loop.body
       | kernel.Op.Call _ _ => ok (self.op, false)
       | kernel.Op.Dispatch _ _ => ok (self.op, false)
       | kernel.Op.Writing _ => ok (self.op, false)
-      | kernel.Op.Reporting => ok (kernel.Op.Reporting, false)
+      | kernel.Op.Reporting _ => ok (self.op, false)
     let (next1, free) ←
       if b
       then
@@ -4733,6 +5121,7 @@ def kernel.write.State.begin_pending_loop.body
             | io.Request.Checkpoint _ => ok (next.request, false)
             | io.Request.Context => ok (io.Request.Context, false)
             | io.Request.Call => ok (io.Request.Call, false)
+            | io.Request.Step => ok (io.Request.Step, false)
             | io.Request.Sample => ok (io.Request.Sample, true)
             | io.Request.Dispatch _ => ok (next.request, false)
           ok ({ next with request := r }, b2)
@@ -4794,39 +5183,45 @@ def kernel.write.State.advance
   := do
   let self1 ← kernel.start.State.finish_resume self
   let (self2, out1) ← kernel.calls.State.dispatch self1 out
-  let (self3, out2) ← kernel.write.State.begin_pending self2 out1
-  let b ← kernel.inbox.State.is_engaged self3
-  let (self4, out3) ←
+  let self3 ← kernel.stop.State.forget_untold self2
+  let self4 ← kernel.inbox.State.report_to_waits self3
+  let (self5, out2) ← kernel.write.State.begin_pending self4 out1
+  let b ← kernel.inbox.State.is_engaged self5
+  let (self6, out3) ←
     if b
-    then ok (self3, out2)
+    then ok (self5, out2)
     else
       do
-      let b1 ← kernel.inbox.State.waits_for_input self3
+      let b1 ← kernel.inbox.State.waits_for_input self5
       if b1
-      then kernel.inbox.State.rest self3 out2
-      else ok (self3, out2)
+      then
+        let b2 ← kernel.inbox.State.keeps_interrupt self5
+        if b2
+        then ok (self5, out2)
+        else kernel.inbox.State.rest self5 out2
+      else ok (self5, out2)
   let b1 ←
-    kernel.Phase.Insts.CoreCmpPartialEqPhase.eq self4.phase
+    kernel.Phase.Insts.CoreCmpPartialEqPhase.eq self6.phase
       kernel.Phase.Finishing
   if b1
   then
-    if self4.children_closed
+    if self6.children_closed
     then
       let (o, b2) ←
-        match self4.op with
+        match self6.op with
         | kernel.Op.None => ok (kernel.Op.None, true)
-        | kernel.Op.Context _ _ => ok (self4.op, false)
-        | kernel.Op.Call _ _ => ok (self4.op, false)
-        | kernel.Op.Dispatch _ _ => ok (self4.op, false)
-        | kernel.Op.Writing _ => ok (self4.op, false)
-        | kernel.Op.Reporting => ok (kernel.Op.Reporting, false)
+        | kernel.Op.Context _ _ => ok (self6.op, false)
+        | kernel.Op.Call _ _ => ok (self6.op, false)
+        | kernel.Op.Dispatch _ _ => ok (self6.op, false)
+        | kernel.Op.Writing _ => ok (self6.op, false)
+        | kernel.Op.Reporting _ => ok (self6.op, false)
       if b2
       then
-        let self5 ← kernel.write.State.finish { self4 with op := o }
-        ok (self5, out3)
-      else ok ({ self4 with op := o }, out3)
-    else ok (self4, out3)
-  else ok (self4, out3)
+        let self7 ← kernel.write.State.finish { self6 with op := o }
+        ok (self7, out3)
+      else ok ({ self6 with op := o }, out3)
+    else ok (self6, out3)
+  else ok (self6, out3)
 
 /-- [harness_kernel::kernel::write::{harness_kernel::kernel::State}::settle]:
     Source: 'crates/harness-kernel/src/kernel/write.rs' -/
@@ -4913,8 +5308,14 @@ def kernel.write.State.durable
     | kernel.Then.Reported interrupt =>
       let out1 ←
         kernel.tell out interrupt (core.result.Result.Ok io.Outcome.Reported)
+      let b ← alloc.vec.Vec.is_empty self.telling
+      let v ←
+        if b
+        then ok self.untold
+        else let s := alloc.vec.Vec.deref self.untold
+             ids.without s interrupt
       kernel.write.State.end_report
-        { self with history := writing.after, writing := o1 }
+        { self with history := writing.after, writing := o1, untold := v }
         io.Error.Interrupted out1
     | kernel.Then.Finished =>
       kernel.write.State.over
@@ -5060,8 +5461,14 @@ def kernel.write.State.returned
   then ok (self, out)
   else
     let (self1, out1) ←
-      kernel.inbox.State.close_inbox
-        { self with phase := kernel.Phase.Finishing, landed := none } out
+      kernel.inbox.State.end_waits
+        {
+          self
+            with
+            phase := kernel.Phase.Finishing,
+            landed := none,
+            inbox_closed := true
+        } io.Error.Closed out
     let (v, v1) ← kernel.drain self1.pending
     let iter ← alloc.vec.IntoIteratorVec.into_iter v
     let out2 ← kernel.write.State.returned_loop0 iter out1
@@ -5087,7 +5494,7 @@ def kernel.write.State.returned
       | kernel.Op.Writing op =>
         kernel.ops.State.drop_op
           { self1 with pending := v1, samples := v3, telling := v5 } op out4
-      | kernel.Op.Reporting =>
+      | kernel.Op.Reporting _ =>
         ok ({ self1 with pending := v1, samples := v3, telling := v5 }, out4)
     let (self3, out6) ← kernel.stop.State.forget_interrupts self2 out5
     let (o, cause) ←
@@ -5313,10 +5720,11 @@ def kernel.State.take
         kernel.Phase.Running
     if b
     then
+      let self1 ← kernel.inbox.State.wake self
       let v ←
-        alloc.vec.Vec.push self.pending ({ op, request, dropped := false } :
+        alloc.vec.Vec.push self1.pending ({ op, request, dropped := false } :
           kernel.Pending)
-      ok ({ self with pending := v, resting := false }, out)
+      ok ({ self1 with pending := v }, out)
     else
       let out1 ← kernel.tell out op (core.result.Result.Err io.Error.Closed)
       ok (self, out1)
@@ -5357,7 +5765,14 @@ def kernel.State.take
         else
           let b1 ← kernel.stop.State.can_be_interrupted self
           if b1
-          then kernel.stop.State.interrupt_work self { op, note } out
+          then
+            let b2 ← alloc.vec.Vec.is_empty self.untold
+            if b2
+            then kernel.stop.State.interrupt_work self { op, note } out
+            else
+              let out1 ←
+                kernel.tell out op (core.result.Result.Ok io.Outcome.Ignored)
+              ok (self, out1)
           else
             let out1 ←
               kernel.tell out op (core.result.Result.Ok io.Outcome.Ignored)
@@ -5477,6 +5892,7 @@ def kernel.State.new (keep_parked : Bool) : Result kernel.State := do
       op := kernel.Op.None,
       dropped := false,
       landed := none,
+      stepping := false,
       pending := (alloc.vec.Vec.new kernel.Pending),
       samples := (alloc.vec.Vec.new kernel.Sample),
       calls := (alloc.vec.Vec.new kernel.Call),
@@ -5485,8 +5901,10 @@ def kernel.State.new (keep_parked : Bool) : Result kernel.State := do
       inbox_closed := false,
       waits := (alloc.vec.Vec.new kernel.Wait),
       resting := false,
+      roused := (alloc.vec.Vec.new Std.U64),
       served := 0#u64,
       interrupt := none,
+      untold := (alloc.vec.Vec.new Std.U64),
       marks := (alloc.vec.Vec.new kernel.Mark),
       telling := (alloc.vec.Vec.new Std.U64),
       children_closed := false

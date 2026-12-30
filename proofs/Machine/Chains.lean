@@ -62,7 +62,7 @@ structure Kinds (s : State) (h : Option Held) : Prop where
   held : ∀ x, h = some x → ∀ r, x.request = some r → asked s.log x.op = some r
   pending : ∀ p ∈ s.pending, asked s.log p.op = some p.request
   context : ∀ op cut, s.op = .context op cut → asked s.log op = some .context
-  call : ∀ op cut, s.op = .call op cut → asked s.log op = some .call
+  call : ∀ op cut, s.op = .call op cut → asked s.log op = some .call ∨ asked s.log op = some .step
   samples : ∀ x ∈ s.samples, x.ended = false → asked s.log x.op = some .sample
 
 theorem Kinds.act (k : Kinds s h) (a : Act i n m s h s' h') : Kinds s' h' := by
@@ -74,8 +74,9 @@ theorem Kinds.act (k : Kinds s h) (a : Act i n m s h s' h') : Kinds s' h' := by
   have h2 : ∀ p ∈ s.pending, asked s'.log p.op = some p.request := fun p hp => up (k.pending p hp)
   have h3 : ∀ op cut, s.op = .context op cut → asked s'.log op = some .context :=
     fun op cut h => up (k.context op cut h)
-  have h4 : ∀ op cut, s.op = .call op cut → asked s'.log op = some .call :=
-    fun op cut h => up (k.call op cut h)
+  have h4 : ∀ op cut, s.op = .call op cut →
+      asked s'.log op = some .call ∨ asked s'.log op = some .step :=
+    fun op cut h => (k.call op cut h).imp up up
   have h5 : ∀ x ∈ s.samples, x.ended = false → asked s'.log x.op = some .sample :=
     fun x hx he => up (k.samples x hx he)
   clear up hl k
@@ -138,10 +139,9 @@ theorem _root_.Machine.Acts.chains (a : Acts i n m s h s' h') :
     · exact .inr (List.mem_append_right _ h)
   | weaken _ _ _ ih => exact ih
 
-theorem take_acts (k : Sound s) (i : Input) :
+theorem take_acts (k : Good s) (fresh : ¬ s.Stale i) :
     ∃ n m, Acts i n m (s.arrive i) i.held ((s.arrive i).take i) none := by
-  rcases walk_take (i := i) (k.arrive _ _ : Sound (s.arrive i))
-    (by simp [State.arrive, Fresh]) with ⟨-, a⟩ | ⟨u, h, n, m, a, -, -, hi, b⟩
+  rcases k.walk fresh with ⟨-, a⟩ | ⟨u, h, n, m, a, -, -, hi, b⟩
   · exact ⟨_, _, a⟩
   · exact ⟨_, _, a.one.trans b⟩
 
@@ -158,7 +158,7 @@ theorem chains_none (h1 : ∀ op cut, s.op ≠ .context op cut) (h2 : ∀ op cut
 /-- An operation of another kind is no chain with this ticket. -/
 theorem Kinds.not_chains (k : Kinds s h) {op : Nat}
     (h1 : asked s.log op = some .context → ∀ cut, s.op ≠ .context op cut)
-    (h2 : asked s.log op = some .call → ∀ cut, s.op ≠ .call op cut)
+    (h2 : asked s.log op = some .call ∨ asked s.log op = some .step → ∀ cut, s.op ≠ .call op cut)
     (h3 : asked s.log op = some .sample → ∀ x ∈ s.samples, x.op = op → x.ended = true) :
     ¬ s.Chains op := by
   rintro (⟨cut, h⟩ | ⟨cut, h⟩ | ⟨x, hx, rfl, he⟩)
@@ -166,11 +166,11 @@ theorem Kinds.not_chains (k : Kinds s h) {op : Nat}
   · exact h2 (k.call _ _ h) _ h
   · simp [h3 (k.samples x hx he) x hx rfl] at he
 
-theorem Sound.no_samples (k : Sound s) (h : s.op ≠ .none ∧ s.op ≠ .reporting) :
+theorem Sound.no_samples (k : Sound s) (h : s.op ≠ .none ∧ ∀ x, s.op ≠ .reporting x) :
     s.samples = [] := Classical.byContradiction fun hs => by
-  rcases k.samples hs with ho | ho
+  rcases k.samples hs with ho | ⟨x, ho⟩
   · exact h.1 ho
-  · exact h.2 ho
+  · exact h.2 x ho
 
 theorem endChain_ends {op : Nat} {text : Bool} {next : State} (hs : s.samples = [])
     (h : ∀ op, ¬ next.Chains op) (x : Nat) : ¬ (s.endChain op text next).Chains x := by
@@ -235,37 +235,45 @@ theorem sampleEnded_ends (w : Kinds s none) {op : Nat} {reply : Option Msg}
       · exact h1 _ h
       · exact h2 _ h
       · simp [h3 x hx hop] at he
-    have key : ∀ t : State, t.op = s.op → (∀ x ∈ t.samples, x.op ≠ op) → ∀ cut : Bool,
+    have key : ∀ t : State, t.op = s.op → (∀ x ∈ t.samples, x.op ≠ op) → ∀ by_ : Option Nat,
         ¬ (if t.failed then t.tell op (.error .journal)
           else match t.stop with
             | some cause => t.tell op (.error (.stopped cause))
-            | none =>
-              if t.op = .reporting then { t with telling := t.telling ++ [op] }
-              else if t.interrupt.isSome then t.report op false
-              else if cut then t.tell op (.error .interrupted)
-              else match reply with
+            | none => match by_ with
+              | some x => t.sampleInterrupted op x
+              | none => match reply with
                 | none => t.tell op (.error .failed)
                 | some m => match St.new.next (.message m true) with
                   | .error rule => t.tell op (invalid rule)
                   | .ok _ =>
-                    ({ t with samples := t.samples ++ [⟨op, cut, true⟩] } : State).enqueue
+                    ({ t with samples := t.samples ++ [⟨op, false, none, true⟩] } : State).enqueue
                       [⟨.record, .given op⟩] (.sampled op)).Chains op := by
-      intro t h1 h2 cut
+      intro t h1 h2 by_
       rw [← h1] at ho hc
+      unfold sampleInterrupted
       repeat' split
       all_goals first
-        | (obtain ⟨y, hy⟩ := Option.isSome_iff_exists.mp ‹t.interrupt.isSome = true›
+        | (obtain ⟨y, hy, -⟩ := Option.map_eq_some_iff.mp ‹t.interrupt.map (·.op) = some _›
            rw [report_some hy]
            exact gone _ (by simp) (by simp) fun x hx hop => absurd hop (h2 x hx))
         | exact gone _ ho hc fun x hx hop => absurd hop (h2 x hx)
         | exact gone _ ho hc (by simp only [enqueue]; grind)
-    exact key { s with samples := s.samples.filter (·.op ≠ op) } rfl (by simp) _
+    cases hf : (s.removeSample op).1 with
+    | none =>
+      rw [show s.removeSample op = (none, _) from Prod.ext hf rfl]
+      refine gone _ ho hc fun x hx hop => ?_
+      simp only [removeSample, List.mem_filter, decide_eq_true_eq] at hx
+      exact absurd hop hx.2
+    | some x =>
+      rw [show s.removeSample op = (some x, _) from Prod.ext hf rfl]
+      exact key { s with samples := s.samples.filter (·.op ≠ op) } rfl (by simp) x.by_
 
 theorem modelEnded_ends (k : Sound s) (w : Kinds s none) (hu : (s.samples.map (·.op)).Nodup)
     {op : Nat} {reply : Option Msg} {text : Bool}
-    (h : asked s.log op = some .call ∨ asked s.log op = some .sample) :
+    (h : asked s.log op = some .call ∨ asked s.log op = some .step ∨
+      asked s.log op = some .sample) :
     ¬ (s.modelEnded op reply text).Chains op := by
-  have hn : asked s.log op ≠ some .context := by rcases h with h | h <;> simp [h]
+  have hn : asked s.log op ≠ some .context := by rcases h with h | h | h <;> simp [h]
   unfold modelEnded
   split
   · rename_i running cut ho
@@ -291,18 +299,21 @@ theorem owed_op {t : Nat} (h1 : t ∈ opOwed s.dropped s.op) (all : (s.owed none
   exact ⟨fun h => by have := List.count_pos_iff.mpr h; omega,
     fun h => by have := List.count_pos_iff.mpr h; omega⟩
 
+theorem wake_chains {op : Nat} : s.wakeIfNoneWaits.Chains op ↔ s.Chains op := by
+  unfold wakeIfNoneWaits; split <;> rfl
+
 theorem dropOp_ends (k : Sound s) {op : Nat} (all : (s.owed none).count op ≤ 1) :
     ¬ (s.dropOp op).Chains op := by
   by_cases hx : ∃ x ∈ s.samples, x.op = op
-  · have ho : s.op = .none ∨ s.op = .reporting := k.samples (by
+  · have ho : s.op = .none ∨ ∃ x, s.op = .reporting x := k.samples (by
       obtain ⟨x, hx, -⟩ := hx; exact List.ne_nil_of_mem hx)
     have h : (s.dropWaiting op) = (true, { s with samples := s.samples.filter (·.op ≠ op) }) := by
       have : s.samples.any (·.op = op) = true := by simpa using hx
       simp [dropWaiting, removeSample, found_isSome, this]
-    simp only [dropOp, h]
+    simp only [dropOp, h, ite_true, wake_chains]
     rintro (⟨cut, h⟩ | ⟨cut, h⟩ | ⟨x, hx, hop, he⟩)
-    · rcases ho with ho | ho <;> simp [tell, say, ho] at h
-    · rcases ho with ho | ho <;> simp [tell, say, ho] at h
+    · rcases ho with ho | ⟨_, ho⟩ <;> simp [tell, say, ho] at h
+    · rcases ho with ho | ⟨_, ho⟩ <;> simp [tell, say, ho] at h
     · simp [tell, say] at hx; exact hx.2 hop
   have h1 : ∀ x ∈ s.samples, x.op ≠ op := by simpa using hx
   have chain : ∀ t : State, t.samples = s.samples → (∀ cut, t.op ≠ .context op cut) →
@@ -312,20 +323,22 @@ theorem dropOp_ends (k : Sound s) {op : Nat} (all : (s.owed none).count op ≤ 1
     · exact h4 _ h
     · exact h1 x (h2 ▸ hx) hop
   by_cases ht : op ∈ s.telling
-  · have ho := k.telling (List.ne_nil_of_mem ht)
+  · obtain ⟨_, ho⟩ := k.telling (List.ne_nil_of_mem ht)
     have h : (s.dropWaiting op) = (true, { s with telling := St.without s.telling op }) := by
       have : s.samples.any (·.op = op) = false := by simpa using h1
       have hs : s.samples.filter (·.op ≠ op) = s.samples :=
         List.filter_eq_self.mpr (by simpa using h1)
       simp only [dropWaiting, removeSample, found_isSome, this, hs]
       simp [ht]
-    simp only [dropOp, h]
+    simp only [dropOp, h, ite_true, wake_chains]
     exact chain _ rfl (by simp [tell, say, ho]) (by simp [tell, say, ho])
+  have undropped : ∀ cut, s.op = .context op cut ∨ s.op = .call op cut → s.dropped = false :=
+    fun cut ho => Bool.eq_false_iff.mpr fun h => by
+      rcases k.dropped h with ⟨_, _, h⟩ | ⟨_, h⟩ <;> rcases ho with ho | ho <;> simp [ho] at h
   have running : ∀ cut, s.op = .context op cut ∨ s.op = .call op cut →
       (s.waits.any (·.op = op) || s.pending.any (fun p => p.op = op ∧ ¬ p.dropped)) = false := by
     intro cut ho
-    have hd : s.dropped = false := Bool.eq_false_iff.mpr fun h => by
-      rcases k.dropped h with ⟨_, _, h⟩ | ⟨_, h⟩ <;> rcases ho with ho | ho <;> simp [ho] at h
+    have hd := undropped cut ho
     have := owed_op (t := op) (by rw [hd]; rcases ho with ho | ho <;> simp [ho]) all
     refine Bool.eq_false_iff.mpr fun h => ?_
     rcases Nat.add_pos_iff_pos_or_pos.mp ((count_waiting s op).mp h) with h | h
@@ -334,9 +347,17 @@ theorem dropOp_ends (k : Sound s) {op : Nat} (all : (s.owed none).count op ≤ 1
   simp only [dropOp, dropWaiting_eq h1 ht]
   split
   · rename_i hf
+    rw [wake_chains]
     refine chain _ rfl (fun cut ho => ?_) (fun cut ho => ?_)
     · rw [running cut (.inl ho)] at hf; simp at hf
     · rw [running cut (.inr ho)] at hf; simp at hf
+  split
+  · rename_i hr
+    have rested : ∀ cut, ¬ (s.op = .context op cut ∨ s.op = .call op cut) := fun cut ho => by
+      have := k.unroused (by rcases ho with ho | ho <;> simp [ho, Op.ticket]) (undropped cut ho)
+      simp [this] at hr
+    rw [wake_chains]
+    exact chain _ rfl (fun cut ho => rested cut (.inl ho)) fun cut ho => rested cut (.inr ho)
   · repeat' split
     all_goals first
       | (refine chain _ rfl ?_ ?_ <;> simp [endOp]; done)
@@ -364,7 +385,7 @@ theorem returned_ends (k : Sound s) (op : Nat) : ¬ s.returned.Chains op := by
     case finishing =>
       obtain ⟨-, -, -, hs, -, -, -, -, ho⟩ := this
       have : (∀ op cut, s.op ≠ .context op cut) ∧ ∀ op cut, s.op ≠ .call op cut := by
-        rcases ho with ho | ho | ho
+        rcases ho with ho | ⟨_, ho⟩ | ho
         · simp [ho]
         · simp [ho]
         · rcases k.dropped ho with ⟨_, _, h⟩ | ⟨_, h⟩ <;> simp [h]
@@ -400,7 +421,7 @@ theorem Chains.asked (w : Kinds s h) {op : Nat} (c : s.Chains op) :
     ∃ r, asked s.log op = some r := by
   rcases c with ⟨cut, h⟩ | ⟨cut, h⟩ | ⟨x, hx, rfl, he⟩
   · exact ⟨_, w.context _ _ h⟩
-  · exact ⟨_, w.call _ _ h⟩
+  · exact (w.call _ _ h).elim (⟨_, ·⟩) (⟨_, ·⟩)
   · exact ⟨_, w.samples x hx he⟩
 
 theorem Kinds.arrive (k : Kinds s none)
@@ -409,7 +430,7 @@ theorem Kinds.arrive (k : Kinds s none)
   have up : ∀ {op r}, asked s.log op = some r → asked (s.arrive i).log op = some r :=
     fun h => asked_append _ h
   refine ⟨?_, fun p hp => up (k.pending p hp), fun op cut h => up (k.context op cut h),
-    fun op cut h => up (k.call op cut h), fun x hx he => up (k.samples x hx he)⟩
+    fun op cut h => (k.call op cut h).imp up up, fun x hx he => up (k.samples x hx he)⟩
   intro x hx r hr
   cases i <;> cases hx <;> cases hr
   rename_i op request
@@ -420,7 +441,7 @@ theorem Kinds.take (k : Kinds s none) (g : Good s) (c : i.Counted)
     (dated : ∀ op request, .input (.begin op request) ∈ s.log → op ≤ s.ticket)
     (hs : ¬ s.Stale i) : Kinds ((s.arrive i).take i) none := by
   have ka := k.arrive (i := i) dated hs
-  refine g.take_ind (P := Kinds) c (fun _ => ka) ?_ fun _ _ p a => p.act a
+  refine g.take_ind (P := Kinds) c hs (fun _ => ka) ?_ fun _ _ p a => p.act a
   intro d w n m t h hi _ a _
   subst hi
   exact ka.act a
@@ -442,7 +463,7 @@ theorem Chained.step (k : Chained s) (a : Answers s none) (g : Good s) (c : i.Co
       refine ⟨by simp, ?_, ?_, ?_, ?_⟩ <;> rw [hl]
       · exact fun p hp => asked_append _ (k.kinds.pending p hp)
       · exact fun op cut h => asked_append _ (k.kinds.context op cut h)
-      · exact fun op cut h => asked_append _ (k.kinds.call op cut h)
+      · exact fun op cut h => (k.kinds.call op cut h).imp (asked_append _) (asked_append _)
       · exact fun x hx he => asked_append _ (k.kinds.samples x hx he)
     refine ⟨kk, ?_, ?_⟩
     · intro op' request hm
@@ -463,10 +484,10 @@ theorem Chained.step (k : Chained s) (a : Answers s none) (g : Good s) (c : i.Co
       · exact effect_ends rfl
   · have kt := k.kinds.take g c k.dated hs
     have ks : Kinds ((s.arrive i).take i).settle none :=
-      (g.take c).settle_held kt fun _ p a => p.act a
-    obtain ⟨n1, m1, a1⟩ := take_acts g.sound i
+      (g.take c hs).settle_held kt fun _ p a => p.act a
+    obtain ⟨n1, m1, a1⟩ := take_acts g hs
     obtain ⟨es1, h1, e1, c1⟩ := a1.chains
-    obtain ⟨es2, h2, e2, c2⟩ := (walk_settle (g.take c)).chains
+    obtain ⟨es2, h2, e2, c2⟩ := (walk_settle (g.take c hs)).chains
     have hl : (((s.arrive i).take i).settle).log = s.log ++ .input i :: (es1 ++ es2) := by
       rw [h2, h1]; simp [State.arrive]
     refine ⟨ks, ?_, fun x hx => ?_⟩
@@ -484,7 +505,7 @@ theorem Chained.step (k : Chained s) (a : Answers s none) (g : Good s) (c : i.Co
           | refl => rfl
           | snoc _ a ih => exact a.ticket.trans ih
           | weaken _ _ _ ih => exact ih
-        exact (h3 (walk_settle (g.take c))).trans (this a1)
+        exact (h3 (walk_settle (g.take c hs))).trans (this a1)
       rw [ht]
       rw [hl] at hm
       rcases List.mem_append.mp hm with hm | hm

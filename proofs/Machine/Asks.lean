@@ -23,7 +23,7 @@ or nobody waits for it any more. -/
 def Event.EndsChain (log : List Event) (op : Nat) : Event → Prop
   | .input (.contextEnded other _) => other = op ∧ asked log op = some .context
   | .input (.modelEnded other _ _) => other = op ∧
-      (asked log op = some .call ∨ asked log op = some .sample)
+      (asked log op = some .call ∨ asked log op = some .step ∨ asked log op = some .sample)
   | .input (.drop other) => other = op
   | .input .returned => True
   | _ => False

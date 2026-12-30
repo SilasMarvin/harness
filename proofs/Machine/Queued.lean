@@ -314,7 +314,7 @@ theorem chained_act (q : Queued s) (k : Sound s) (hn : s.history.opened.Nodup)
     | push _ hc => exact ⟨_, all_give hc⟩
     | checkpoint hc => exact ⟨_, by simp only [Write.entries, List.map_cons, St.all, hc]; rfl⟩
     | reply _ hc => exact ⟨_, by simp only [Write.entries, List.map_cons, St.all, hc]; rfl⟩
-  case report x text hp hf _ ho _ hx ht =>
+  case report x text _ hp hf _ ho _ hx ht =>
     refine q.adds k hf (quiet (.inl hp) (by simp [ho, ending]) (none_of ho)) (none_of ho) ?_
     exact (report_legal x _ text hn (q.noted x hx) ht).imp fun _ h => h.1
   case answerOpen op max _ _ _ _ _ _ _ =>
@@ -350,7 +350,8 @@ theorem chained_act (q : Queued s) (k : Sound s) (hn : s.history.opened.Nodup)
     refine ⟨last, c, r.sub ?_⟩
     simp only
     split <;> grind
-  case startOne op max id ho hh hi hc =>
+  case startOne op max id rest ho hh hi hc _ =>
+    have hi : id ∈ s.history.opened := by simp [hi]
     obtain ⟨last, c, r⟩ := k1 hf'
     have := q.uncalled k ho hc c
     refine ⟨last, c, ?_⟩
@@ -435,6 +436,7 @@ theorem chained_act (q : Queued s) (k : Sound s) (hn : s.history.opened.Nodup)
   case finished => exact land ‹_› hf'
   all_goals (try cases ‹Lost _ _ _ _›)
   all_goals (try rw [unwritten_eq] at hf')
+  all_goals (try rw [endWaits_eq] at hf' ⊢)
   all_goals first
     | exact k1 hf'
     | exact absurd (show true = false from hf') (by simp)

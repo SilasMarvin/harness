@@ -77,6 +77,33 @@ fn check_rejections<'js>(
     Ok(())
 }
 
+/// `json` with every escape of half a surrogate pair replaced by U+FFFD.
+fn repair(json: String) -> String {
+    let unit = |at: usize| {
+        let digits = json.get(at..at + 6)?.strip_prefix("\\u")?;
+        u16::from_str_radix(digits, 16).ok()
+    };
+    let mut repaired = String::with_capacity(json.len());
+    let mut rest = 0;
+    while let Some(found) = json[rest..].find('\\') {
+        let at = rest + found;
+        repaired.push_str(&json[rest..at]);
+        let len = match (unit(at), unit(at + 6)) {
+            (Some(0xD800..=0xDBFF), Some(0xDC00..=0xDFFF)) => 12,
+            (Some(0xD800..=0xDFFF), _) => {
+                repaired.push(char::REPLACEMENT_CHARACTER);
+                rest = at + 6;
+                continue;
+            }
+            _ => 2,
+        };
+        repaired.push_str(&json[at..at + len]);
+        rest = at + len;
+    }
+    repaired.push_str(&json[rest..]);
+    repaired
+}
+
 /// Report that Promise continuations still queued when the program returned will never run.
 fn discard_jobs() {
     unsafe { emit(EMIT_DISCARDED_JOBS, std::ptr::null(), 0) };
@@ -133,12 +160,13 @@ fn drive(
         .map_err(|e| e.to_string())?;
         let is_promise = Function::new(cx.clone(), |value: Value<'_>| value.is_promise())
             .map_err(|e| e.to_string())?;
+        let repair = Function::new(cx.clone(), repair).map_err(|e| e.to_string())?;
         let factory = cx
             .eval_with_options::<Function, _>(include_str!("prelude.js"), file("prelude"))
             .map_err(|e| e.to_string())?;
         let (tools, limits) = (payload["tools"].to_string(), payload["limits"].to_string());
         let api: Object = factory
-            .call((start, resume, emit, is_promise, tools, limits))
+            .call((start, resume, emit, is_promise, repair, tools, limits))
             .map_err(|e| e.to_string())?;
         // A separate eval gives user code no lexical access to the helper closure.
         let function = cx

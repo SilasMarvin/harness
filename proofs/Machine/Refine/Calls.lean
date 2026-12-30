@@ -96,14 +96,16 @@ theorem report (op : U64) (text : Bool) (f : Small g out 4) :
     obtain ⟨items3, h12, h13⟩ := push items2
       ⟨.Interrupted x.note.isSome, .Interrupt x.op⟩ (by omega)
     obtain ⟨telling, h14, h15⟩ := push g.telling op (by omega)
+    obtain ⟨untold, h18, h19⟩ := push g.untold x.op (by omega)
     obtain ⟨g', h16, h17⟩ := enqueue (past := past) (out := out) (g := { g with
-      op := .Reporting, landed := none, interrupt := none, telling := telling }) items3
+      op := .Reporting x.op, landed := none, interrupt := none, served := g.taken,
+      untold := untold, telling := telling }) items3
       (.Reported x.op) (by simp; omega)
     refine ⟨g', ?_, ?_⟩
     · cases hn : x.note <;> simp only [hn, Option.isSome_none, Option.isSome_some] at h9 h12 <;>
-        simp [hi, hn, h3, h6, h9, h12, h14, h16, rules.History.impl.open]
+        simp [hi, hn, h3, h6, h9, h12, h14, h16, h18, rules.History.impl.open]
     · rw [h17]
-      simp [View.state, hi, State.enqueue, State.reportItems, View.op, h15, View.next,
+      simp [View.state, hi, State.enqueue, State.reportItems, View.op, h15, h19, View.next,
         View.items, h13, View.item, History.View.entry, View.source, View.interrupt]
       rw [show items2.val.map View.item = View.items items2 from rfl, h11, h8, h5]
       cases hn : x.note <;> simp [hn, View.interrupt, History.View.history]
@@ -209,130 +211,118 @@ theorem answer_open (op : U64) (r : core.result.Result io.Outcome io.Error) (f :
 
 /-! ### Starting calls -/
 
-theorem start_calls_loop0 (s : Slice kernel.Call) (hl : s.val.length ≤ Usize.max) :
-    ∃ running begun, kernel.calls.State.start_calls_loop0 ⟨s, 0⟩ 0#usize (alloc.vec.Vec.new U64) =
-        ok (running, begun) ∧
-      running.val = (s.val.map View.call).countP (!·.ended) ∧
-      History.View.ids begun.val = (s.val.map View.call).map (·.id) := by
+theorem start_calls_loop0 (s : Slice kernel.Call) :
+    ∃ running, kernel.calls.State.start_calls_loop0 ⟨s, 0⟩ 0#usize = ok running ∧
+      running.val = (s.val.map View.call).countP (!·.ended) := by
+  have hl := s.property
   unfold kernel.calls.State.start_calls_loop0
-  obtain ⟨⟨running, begun⟩, h1, h2, h3, h4⟩ := over_slice
-    (fun it (st : Usize × alloc.vec.Vec U64) => (it, st.1, st.2)) id
-    (body := fun (it, running, begun) => kernel.calls.State.start_calls_loop0.body it running begun)
-    (P := fun st l => st.1.val + l.length ≤ s.val.length ∧
-      st.2.val.length + l.length ≤ s.val.length ∧
-      st.1.val + (l.map View.call).countP (!·.ended) = (s.val.map View.call).countP (!·.ended) ∧
-      History.View.ids st.2.val ++ (l.map View.call).map (·.id) = (s.val.map View.call).map (·.id))
+  obtain ⟨running, h1, h2, h3⟩ := over_slice (fun it (st : Usize) => (it, st)) id
+    (body := fun (it, running) => kernel.calls.State.start_calls_loop0.body it running)
+    (P := fun st l => st.val + l.length ≤ s.val.length ∧
+      st.val + (l.map View.call).countP (!·.ended) = (s.val.map View.call).countP (!·.ended))
     (by intro it st hn _; simp [kernel.calls.State.start_calls_loop0.body, hn])
     (by
-      rintro it it' ⟨running, begun⟩ x xs hn ⟨h1, h2, h3, h4⟩
-      simp only [List.length_cons] at h1 h2 h3 h4
-      obtain ⟨w, h5, h6⟩ := push begun x.id (by omega)
+      rintro it it' running x xs hn ⟨h1, h3⟩
+      simp only [List.length_cons] at h1 h3
       cases he : x.ended with
       | true =>
-        refine ⟨(running, w), by simp [kernel.calls.State.start_calls_loop0.body, hn, h5, he],
-          by dsimp only; omega, by simp [h6]; omega, ?_, ?_⟩
-        · rw [← h3]; simp [View.call, he]
-        · rw [← h4]; simp [h6, View.call]
+        refine ⟨running, by simp [kernel.calls.State.start_calls_loop0.body, hn, he],
+          by omega, ?_⟩
+        rw [← h3]; simp [View.call, he]
       | false =>
         obtain ⟨r, h7, h8⟩ := ok_of_spec (Usize.add_spec (x := running) (y := 1#usize)
           (by scalar_tac))
-        refine ⟨(r, w), by simp [kernel.calls.State.start_calls_loop0.body, hn, h5, he, h7],
-          by simp only [h8]; scalar_tac, by simp [h6]; omega, ?_, ?_⟩
-        · rw [← h3]; simp [View.call, he, h8]; omega
-        · rw [← h4]; simp [h6, View.call])
-    (s := s) (st := (0#usize, alloc.vec.Vec.new U64)) ⟨by simp, by simp, by simp, by simp⟩
-  exact ⟨running, begun, h1, by simpa using h4.1, by simpa using h4.2⟩
+        refine ⟨r, by simp [kernel.calls.State.start_calls_loop0.body, hn, he, h7],
+          by simp only [h8]; scalar_tac, ?_⟩
+        rw [← h3]; simp [View.call, he, h8]; omega)
+    (s := s) (st := 0#usize) ⟨by simp, by simp⟩
+  exact ⟨running, h1, by simpa using h3⟩
+
+/-- `l` is what is left to start of the open calls. -/
+theorem start_calls_loop1 (hist : rules.History) (op : U64) (max : Usize) (l : List U64) :
+    ∀ (v : alloc.vec.Vec kernel.Call) (out : alloc.vec.Vec io.Effect) (running at_ : Usize),
+      hist.open.val.drop at_.val = l → at_.val = v.val.length → running.val ≤ v.val.length →
+      out.val.length + l.length ≤ Usize.max →
+      ∃ v' o', kernel.calls.State.start_calls_loop1 hist v op max out running at_ = ok (v', o') ∧
+        ∀ (past : List Event) (g : kernel.State), g.history = hist →
+          View.state past { g with calls := v' } o' =
+          State.startEach op.val max.val (History.View.ids l) running.val
+            (View.state past { g with calls := v } out) := by
+  induction l with
+  | nil =>
+    intro v out running at_ h1 h2 h3 h4
+    have : ¬ at_.val < hist.open.val.length := by
+      rw [List.drop_eq_nil_iff] at h1
+      omega
+    refine ⟨v, out, ?_, fun _ _ _ => rfl⟩
+    exact loop_done (by
+      simp [kernel.calls.State.start_calls_loop1.body, rules.History.impl.open, this])
+  | cons x l ih =>
+    intro v out running at_ h1 h2 h3 h4
+    have hl : at_.val < hist.open.val.length := by
+      refine Classical.byContradiction fun h => ?_
+      rw [List.drop_eq_nil_iff.mpr (by omega)] at h1
+      simp at h1
+    obtain ⟨y, hi, hd, -⟩ := index hist.open.deref at_ (by rwa [deref_val])
+    rw [deref_val, h1] at hd
+    obtain ⟨rfl, hr⟩ := List.cons.inj hd
+    have hv := hist.open.property
+    simp only [History.Refine.ids_cons, State.startEach]
+    simp only [List.length_cons] at h4
+    by_cases hc : running.val < max.val ∨ running.val = 0
+    · obtain ⟨v', h5, h6⟩ := push v ⟨x, false, false, decide (x ∈ hist.parked.val), false,
+        0#usize⟩ (by omega)
+      obtain ⟨o', h7, h8⟩ := push out (.StartCall op x) (by omega)
+      obtain ⟨r', h9, h10⟩ := ok_of_spec (Usize.add_spec (x := running) (y := 1#usize)
+        (by scalar_tac))
+      obtain ⟨a', h11, h12⟩ := ok_of_spec (Usize.add_spec (x := at_) (y := 1#usize)
+        (by scalar_tac))
+      obtain ⟨v'', o'', h13, h14⟩ := ih v' o' r' a' (by rw [h12]; exact hr.symm)
+        (by simp [h6, h12, h2]) (by simp [h6, h10]; omega) (by simp [h8]; omega)
+      refine ⟨v'', o'', ?_, fun past g hg => ?_⟩
+      · refine (loop_cont ?_).trans h13
+        by_cases hm : running < max
+        · simp [kernel.calls.State.start_calls_loop1.body, rules.History.impl.open, hl, hm, hi,
+            rules.History.impl.parked, History.Refine.has, h5, h7, h9, h11]
+        · have h0 : running = 0#usize := by scalar_tac
+          subst h0
+          simp [kernel.calls.State.start_calls_loop1.body, rules.History.impl.open, hl, hm, hi,
+            rules.History.impl.parked, History.Refine.has, h5, h7, h11]
+          rw [h9]
+          simp [hl]
+      · have hp : x.val ∈ (History.View.history g.history).parked ↔ x ∈ hist.parked.val := by
+          rw [hg]; exact History.Refine.mem_ids
+        rw [ite_eq_left hc, h14 past g hg, h10]
+        congr 1
+        simp [View.state, h6, View.call, hp, State.say, View.effects, h8]
+    · refine ⟨v, out, loop_done ?_, fun _ _ _ => by rw [ite_eq_right hc]⟩
+      have h5 : ¬ running < max := by scalar_tac
+      have h6 : running ≠ 0#usize := by scalar_tac
+      simp [kernel.calls.State.start_calls_loop1.body, rules.History.impl.open, hl, h5, h6]
 
 theorem start_calls (op : U64) (max : Usize) (f : Small g out 1) :
     Gives past (kernel.calls.State.start_calls g op max out)
       ((View.state past g out).startCalls op.val max.val) := by
-  have h1 := f.lists
   have h2 := f.opened
-  have h3 := f.starting
-  obtain ⟨running, begun, h4, h5, h6⟩ :=
-    start_calls_loop0 g.calls.deref (by rw [deref_val]; omega)
-  simp only [deref_val] at h5 h6
+  obtain ⟨running, h4, h5⟩ := start_calls_loop0 g.calls.deref
+  rw [deref_val] at h5
   have hr : running.val ≤ g.calls.val.length := by
     rw [h5, ← List.length_map View.call]; exact List.countP_le_length
-  have hv : alloc.slice.Slice.to_vec core.clone.CloneU64 g.history.open.deref =
-      ok g.history.open := by
-    obtain ⟨w, hw, he⟩ := ok_of_spec (alloc.slice.Slice.to_vec_spec core.clone.CloneU64
-      g.history.open.deref (by simp))
-    rw [hw]; congr 1
-    exact alloc.vec.Vec.ext_iff.mpr (by rw [← deref_val g.history.open, he]; rfl)
-  obtain ⟨⟨v, o, r⟩, h7, h8, h9, h10⟩ := over_vec
-    (fun it (st : alloc.vec.Vec kernel.Call × alloc.vec.Vec io.Effect × Usize) =>
-      (it, st.1, st.2.1, st.2.2)) (fun st => (st.1, st.2.1))
-    (body := fun (it, v, out, running) =>
-      kernel.calls.State.start_calls_loop1.body g.history op max begun it v out running)
-    (P := fun (v, o, r) l =>
-      v.val.length + (History.View.ids l).countP (· ∉ (g.calls.val.map View.call).map (·.id)) <
-        Usize.max ∧
-      o.val.length + (History.View.ids l).countP (· ∉ (g.calls.val.map View.call).map (·.id)) <
-        Usize.max ∧
-      r.val ≤ v.val.length ∧
-      State.startEach op.val max.val ((g.calls.val.map View.call).map (·.id))
-        (History.View.ids l) r.val (View.state past { g with calls := v } o) =
-          (View.state past g out).startCalls op.val max.val)
-    (by rintro it ⟨v, o, r⟩ hn _; simp [kernel.calls.State.start_calls_loop1.body, hn])
-    (by
-      rintro it it' ⟨v, o, r⟩ x xs hn ⟨h7, h8, h9, h10⟩
-      have hx : x.val ∈ (History.View.history g.history).parked ↔ x ∈ g.history.parked.val :=
-        History.Refine.mem_ids
-      have hb : x.val ∈ (g.calls.val.map View.call).map (·.id) ↔ x ∈ begun.val := by
-        rw [← h6]; exact History.Refine.mem_ids
-      simp only [History.Refine.ids_cons, List.countP_cons] at h7 h8
-      by_cases hs : (r.val < max.val ∨ r.val = 0) ∧ x ∉ begun.val
-      · have hc : decide (x.val ∉ (g.calls.val.map View.call).map (·.id)) = true := by
-          rw [decide_eq_true_eq, hb]; exact hs.2
-        simp only [hc, ite_true] at h7 h8
-        obtain ⟨r', h11, h12⟩ := ok_of_spec (Usize.add_spec (x := r) (y := 1#usize)
-          (by scalar_tac))
-        obtain ⟨v', h13, h14⟩ := push v ⟨x, false, false, decide (x ∈ g.history.parked.val), false,
-          0#usize⟩ (by omega)
-        obtain ⟨o', h15, h16, h17⟩ := push_effect (past := past) (out := o) (.StartCall op x)
-          (by omega)
-        refine ⟨(v', o', r'), ?_,
-          by simp only [h14, List.length_append, List.length_singleton]; omega,
-          by simp only [h16, List.length_append, List.length_singleton]; omega,
-                by simp only [h12, h14, List.length_append, List.length_singleton]; scalar_tac, ?_⟩
-        · rcases Classical.em (r.val < max.val) with hm | hm
-          · have hm' : r < max := by scalar_tac
-            simp [kernel.calls.State.start_calls_loop1.body, hn, hm', History.Refine.has, hs.2,
-              rules.History.impl.parked, h11, h13, h15]
-          · have hm' : ¬ r < max := by scalar_tac
-            have h0 : r = 0#usize := by have := hs.1; scalar_tac
-            subst h0
-            simp [kernel.calls.State.start_calls_loop1.body, hn, hm', History.Refine.has, hs.2,
-              rules.History.impl.parked, h13, h15]
-            rw [h11, bind_ok]
-        · rw [← h10, History.Refine.ids_cons, State.startEach,
-            ite_eq_left ⟨hs.1, by rw [hb]; exact hs.2⟩,
-            h17, h12]
-          congr 2
-          simp [View.state, h14, View.call, hx]
-      · refine ⟨(v, o, r), ?_, by omega, by omega, h9, ?_⟩
-        · by_cases hm : r < max
-          · have : x ∈ begun.val := Classical.byContradiction fun h => hs ⟨.inl (by scalar_tac), h⟩
-            simp [kernel.calls.State.start_calls_loop1.body, hn, hm, History.Refine.has, this]
-          · by_cases h0 : r = 0#usize
-            · have : x ∈ begun.val :=
-                Classical.byContradiction fun h => hs ⟨.inr (by scalar_tac), h⟩
-              simp [kernel.calls.State.start_calls_loop1.body, hn, hm, h0, History.Refine.has, this]
-            · simp [kernel.calls.State.start_calls_loop1.body, hn, hm, h0]
-        · rw [← h10, History.Refine.ids_cons, State.startEach, ite_eq_right (by rw [hb]; exact hs)])
-    (v := g.history.open) (st := (g.calls, out, running))
-    ⟨by unfold unstarted at h3; omega, by unfold unstarted at h3; omega, hr, by
-      rw [h5]; rfl⟩
-  have h7 : kernel.calls.State.start_calls_loop1 g.history.open g.history g.calls op max out running
-      begun = ok (v, o) := h7
-  exact ⟨{ g with calls := v }, o, by
-    simp [kernel.calls.State.start_calls, h4, rules.History.impl.open, hv, h7], h10.2⟩
+  obtain ⟨v, o, h7, h8⟩ := start_calls_loop1 g.history op max _ g.calls out running
+    (alloc.vec.Vec.len g.calls) rfl (by simp) hr (by simp only [List.length_drop]; omega)
+  refine ⟨{ g with calls := v }, o, by simp [kernel.calls.State.start_calls, h4, h7], ?_⟩
+  rw [h8 past g rfl]
+  unfold State.startCalls
+  simp only [state_history, state_calls, History.View.history, History.View.ids, List.map_drop,
+    List.length_map, h5]
+  rfl
 
-theorem start_calls_act {i : Input} (op max : Nat) {s : State}
-    (ho : s.op = .dispatch op max) (hh : s.halted = false) (hn : s.history.opened.Nodup) :
-    Acts i 0 0 s none (s.startCalls op max) none :=
-  State.walk_startEach op max _ _ _ ho hh (fun _ h => h) hn fun _ _ h => h
+theorem start_calls_act {i : Input} (op max : Nat) {s : State} (k : State.Fair s)
+    (ho : s.op = .dispatch op max) (hh : s.halted = false) :
+    Acts i 0 0 s none (s.startCalls op max) none := by
+  obtain ⟨-, rest, hr⟩ := k.inOrder.first hh
+  refine State.walk_startEach op max _ ho hh ?_ k.distinct
+  rw [← hr, List.drop_left' (by simp)]
 
 theorem dispatch (f : Fits past g out none 4) :
     Gives past (kernel.calls.State.dispatch g out) (View.state past g out).dispatch := by
@@ -358,16 +348,16 @@ theorem dispatch (f : Fits past g out none 4) :
       | false =>
         obtain ⟨g1, o1, h1, h2⟩ := start_calls (past := past) op max (f.small.le (by omega))
         obtain ⟨ps, hl, f⟩ := f
-        have f1 := f.free (start_calls_act (i := .deliver) _ _ hop hb f.good.distinct)
+        have f1 := f.free (start_calls_act (i := .deliver) _ _ f.good hop hb)
         refine ⟨g1, o1, h1, h2, Fits.small (past := past) (h := none) ⟨ps, ?_, ?_⟩⟩
         · obtain ⟨calls, log, e⟩ := State.startEach_eq op.val max.val
-            ((View.state past g out).calls.map (·.id)) (View.state past g out).history.opened
+            ((View.state past g out).history.opened.drop (View.state past g out).calls.length)
             ((View.state past g out).calls.countP (!·.ended)) (View.state past g out)
           have := congrArg (·.pending.length) (h2.trans e)
           simp only [state_pending, List.length_map] at this
           omega
         · rw [h2]
-          exact State.startEach_pending _ _ _ _ _ _ ps ▸ f1
+          exact State.startEach_pending _ _ _ _ _ ps ▸ f1
     simp only [← h2]
     simp only [hh, h1, bind_ok]
     have hc : (View.state past g1 o1).calls = [] ↔ g1.calls.val = [] := by simp [View.state]

@@ -1,0 +1,13 @@
+{
+  "agents": [
+    {
+      "policy": "Chat",
+      "in_context": [{"Spawn": {"agent": 1, "lifetime": "call", "join": 10}}],
+      "in_model": [{"Spawn": {"agent": 1, "lifetime": "call", "join": 5000}}]
+    },
+    {"policy": {"Moves": [{"Receive": 5000}]}}
+  ],
+  "clients": [
+    [{"Spawn": {"agent": 0, "lifetime": "detached"}}, {"Wait": 50}, "Shutdown"]
+  ]
+}

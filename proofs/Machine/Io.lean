@@ -33,6 +33,7 @@ inductive Request where
   | checkpoint (messages : List Msg)
   | context
   | call
+  | step
   | sample
   | dispatch (max : Nat)
 deriving DecidableEq, Repr

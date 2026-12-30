@@ -128,7 +128,7 @@ theorem Reporting.act (k : Reporting s) (a : Act i n m s h s' h') : Reporting s'
   · clear k2 k3 h2
     acts a <;> grind
   · clear k1 k3 h1 h2
-    acts a <;> grind
+    acts a <;> grind [Reply.plain]
   · clear k1 k2 h1
     have snoc : ∀ w : Write, (∀ t, w.items.countP (·.reports t) =
         if w.next = .reported t then 1 else 0) → ∀ v ∈ s.queue ++ [w], ∀ t,
@@ -171,7 +171,8 @@ theorem _root_.Machine.Act.reporting (a : Act i n m s h s' h') (k : Reporting s)
   case reported =>
     refine ⟨_, by simp only [List.append_assoc]; rfl, .inr ⟨_, _, _, ‹_›, ‹_›, ‹_›, rfl, ?_⟩⟩
     simp [Event.isReport]
-  case tell hr => exact ⟨_, rfl, .inl (by simp [isReport_reply hr])⟩
+  case tell r hr _ => exact ⟨_, rfl, .inl (by
+    simp [isReport_reply (op := _) (show r ≠ .ok .reported by rintro rfl; cases hr)])⟩
   case done op r l _ _ hw =>
     have := isReport_reply (op := op) (h1 op r l (by simp [hw]))
     exact ⟨_, rfl, .inl (by

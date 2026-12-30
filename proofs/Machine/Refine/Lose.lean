@@ -133,10 +133,11 @@ theorem unwritten (next : kernel.Then) (f : Small g out 1) :
 theorem Fit.queued {ws : List Write} {h : Option Held} (hq : g.queue.val = [])
     (f : Fit past { View.state past g out with queue := ws } h n) :
     Small g out (n + 2 * ws.length) := by
-  refine Room.small (past := past) (h := h) ?_ f.good.distinct
+  refine Room.small (past := past) (h := h) ?_ (by have := f.good.distinct; exact this)
   have := f.room
   simp only [Room, State.load, state_queue, hq, List.length_map, List.length_nil] at this ⊢
-  omega
+  generalize View.state past g out = s at this ⊢
+  exact Nat.le_trans (Nat.le_of_eq (by omega)) this
 
 theorem lose_loop (ws : alloc.vec.Vec kernel.Write) (hq : g.queue.val = [])
     (hf : g.failed = true) (hw : g.writing = none)
@@ -189,15 +190,25 @@ theorem lose_rest (hf : g.failed = true) (hw : g.writing = none)
         else ok (g4, out4)) (View.state past g out).loseRest := by
   obtain ⟨g1, o1, h1, h2, f1⟩ := lose_loop (past := past)
     (g := { g with queue := alloc.vec.Vec.new kernel.Write }) (out := out) g.queue rfl hf hw f
+  have hf1 : g1.failed = true := by
+    have := congrArg State.failed h2
+    rw [foldl_unwritten_failed] at this
+    exact this.trans hf
   obtain ⟨g2, o2, h3, h4⟩ := abort (past := past) .Cancelled (f1.small.le (by omega))
-  have f2 := f1.free (walk_abort (i := .deliver) .cancelled)
+  have f2 := f1.free (walk_abort (i := .deliver) (.inr ⟨rfl, .inl hf1⟩))
   rw [show History.Cause.cancelled = History.View.cause .Cancelled from rfl, ← h4] at f2
+  have c2 : (View.state past g2 o2).canBeInterrupted = false := by
+    have : (View.state past g2 o2).failed = true := by
+      rw [h4]; exact (abort_same _).2.1.trans hf1
+    unfold canBeInterrupted
+    rw [this]
+    simp
   obtain ⟨g3, o3, h5, h6, -⟩ := forget_interrupts (past := past) (f2.small.le (by omega))
-  have f3 := f2.free (Act.forgetInterrupts (i := .deliver)).one
+  have f3 := f2.free (Act.forgetInterrupts (i := .deliver) c2).one
   rw [← h6] at f3
   obtain ⟨g4, o4, h7, h8⟩ := end_waits (past := past) (g := g3) (out := o3) .Journal
     (by have := f3.small.lists; omega)
-  have f4 := f3.free (Act.endWaits (i := .deliver) .journal).one
+  have f4 := f3.free (Act.endWaits (i := .deliver) .journal (by rw [h6]; exact c2) rfl).one
   rw [show Error.journal = View.error .Journal from rfl, ← h8] at f4
   obtain ⟨g5, h9, h10⟩ := finish (past := past) (f4.small.le (by omega))
   have hm : ((((View.state past g out).queue.foldl (fun (s : State) w => s.unwritten w.next)

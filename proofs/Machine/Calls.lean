@@ -55,8 +55,8 @@ theorem _root_.Machine.Act.calling (a : Act i n m s h s' h') :
         es = [.effect (.startCall op id)] ∧ s'.live = s.live ++ [(op, id)] ∧
         s'.writing = s.writing) := by
   acts a
-  case startOne ho _ _ _ =>
-    exact ⟨_, rfl, .inr ⟨_, _, _, ho, ‹_›, ‹_›, rfl, by simp [State.live, ho], trivial⟩⟩
+  case startOne ho _ hl hn _ =>
+    exact ⟨_, rfl, .inr ⟨_, _, _, ho, by simp [hl], hn, rfl, by simp [State.live, ho], trivial⟩⟩
   all_goals first
     | exact ⟨[], (List.append_nil _).symm, .inl (by simp)⟩
     | (refine ⟨_, by (try simp only [List.append_assoc]); rfl, .inl ?_⟩
@@ -72,7 +72,7 @@ def Brought (s : State) (h : Held) : Prop :=
 structure Sourced (s : State) (h : Option Held) : Prop where
   held : ∀ x, h = some x → s.Brought x
   pending : ∀ p ∈ s.pending, s.Brought p.held
-  seed : ∀ r, s.resume = some r → s.Brought ⟨r.op, r.seed, none⟩
+  seed : ∀ r, s.resume = some r → s.Brought ⟨r.op, r.seed, none, none⟩
   results : ∀ w ∈ s.queue, ∀ x ∈ w.items, ∀ call, x.entry.answers call →
     ResultFrom s.log call x.source
 
@@ -114,7 +114,7 @@ theorem sourced_give {x : Held} (b : s.Brought x) : ∀ y ∈ give x.op x.messag
   obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hy
   exact (b m hm).elim fun _ k => .given k.1 k.2 hc
 
-theorem sourced_resume {r : Resume} (b : s.Brought ⟨r.op, r.seed, none⟩) :
+theorem sourced_resume {r : Resume} (b : s.Brought ⟨r.op, r.seed, none, none⟩) :
     ∀ y ∈ resumeItems r, ∀ call,
     y.entry.answers call → ResultFrom s.log call y.source := by
   intro y hy call hc
@@ -168,31 +168,31 @@ theorem Sourced.act (k : Sourced s h) (q : Queued s) (hi : i ≠ .deliver → .i
     (he : i.endsCall = false) (a : Act i n m s h s' h') : Sourced s' h' := by
   obtain ⟨es, hl, -⟩ := a.returns
   have up : ∀ x, s.Brought x → s'.Brought x := fun x b => b.append hl
-  have empty : ∀ op, s'.Brought ⟨op, [], none⟩ := by simp [Brought]
+  have empty : ∀ op, s'.Brought ⟨op, [], none, none⟩ := by simp [Brought]
   have h1 : ∀ x, h = some x → s'.Brought x := fun x hx => up x (k.held x hx)
   have h2 : ∀ p ∈ s.pending, s'.Brought p.held := fun p hp => up _ (k.pending p hp)
-  have h3 : ∀ r, s.resume = some r → s'.Brought ⟨r.op, r.seed, none⟩ :=
+  have h3 : ∀ r, s.resume = some r → s'.Brought ⟨r.op, r.seed, none, none⟩ :=
     fun r hr => up _ (k.seed r hr)
   refine ⟨?_, ?_, ?_, ?_⟩
   · clear h3
     have ends : ∀ op cut messages, s.op = .context op cut ∨ s.op = .call op cut →
         (∀ m ∈ messages, (∃ ms, i = .contextEnded op (.replace ms) ∧ m ∈ ms) ∨
-          ∃ text, i = .modelEnded op (some m) text) → s'.Brought ⟨op, messages, none⟩ := by
+          ∃ text, i = .modelEnded op (some m) text) → s'.Brought ⟨op, messages, none, none⟩ := by
       intro op cut messages _ hm
       refine up _ fun m h => ?_
       rcases hm m h with ⟨ms, rfl, h⟩ | ⟨text, rfl⟩
       · exact ⟨_, hi (by simp), .context h⟩
       · exact ⟨_, hi (by simp), .reply⟩
     have samples : ∀ op messages, (∀ m ∈ messages, ∃ text, i = .modelEnded op (some m) text) →
-        s'.Brought ⟨op, messages, none⟩ := by
-      intro op messages hm
+        ∀ by_, s'.Brought ⟨op, messages, none, by_⟩ := by
+      intro op messages hm by_
       refine up _ fun m h => ?_
       obtain ⟨text, rfl⟩ := hm m h
       exact ⟨_, hi (by simp), .reply⟩
     clear up
     cases a
     case chainEnded => intro x hx; cases hx; exact ends _ _ _ ‹_› ‹_›
-    case takeSample => intro x hx; cases hx; exact samples _ _ ‹_›
+    case takeSample => intro x hx; cases hx; exact samples _ _ ‹_› _
     case next => intro x hx; cases hx; exact h2 _ (by simp [*])
     case dropWaiting => intro x hx; split at hx <;> cases hx; exact empty _
     all_goals first
@@ -215,7 +215,8 @@ theorem Sourced.act (k : Sourced s h) (q : Queued s) (hi : i ≠ .deliver → .i
       | (intro p hp; exact absurd hp (by simp))
       | (intro p hp; exact h2 p (by simp [*]))
   · clear h1 h2
-    have h4 : ∀ op journal seed, i = .resume op journal seed → s'.Brought ⟨op, seed, none⟩ := by
+    have h4 : ∀ op journal seed, i = .resume op journal seed →
+        s'.Brought ⟨op, seed, none, none⟩ := by
       rintro op journal seed rfl
       exact up _ fun m h => ⟨_, hi (by simp), .resume h⟩
     clear up
@@ -309,10 +310,10 @@ theorem live_less (calls : List Call) (id op : Nat) :
       first | simpa using ih | (split <;> simpa [he] using ih)
 
 /-- A write that is lost ends no call. -/
-theorem live_unwritten (next : Then) (none : s.op = .none ∨ s.op = .reporting ∨
+theorem live_unwritten (next : Then) (none : s.op = .none ∨ (∃ x, s.op = .reporting x) ∨
     (∃ op, s.op = .writing op) → s.live = [])
     (h1 : ∀ op r l, next = .done op r l → s.op = .writing op)
-    (h2 : ∀ op, next = .reported op → s.op = .reporting) {t : State}
+    (h2 : ∀ op, next = .reported op → s.op = .reporting op) {t : State}
     (ht : (t.op, t.calls) = ((s.unwritten next).op, (s.unwritten next).calls)) :
     t.live = s.live := by
   simp only [unwritten_eq, Prod.mk.injEq] at ht
@@ -321,7 +322,7 @@ theorem live_unwritten (next : Then) (none : s.op = .none ∨ s.op = .reporting 
   rw [ho, hc]
   cases next with
   | done op r l => exact (none (.inr (.inr ⟨op, h1 op r l rfl⟩))).symm
-  | reported op => exact (none (.inr (.inl (h2 op rfl)))).symm
+  | reported op => exact (none (.inr (.inl ⟨_, h2 op rfl⟩))).symm
   | call id op => simp only; split <;> simp only [live_less]
   | _ => rfl
 
@@ -351,6 +352,8 @@ theorem _root_.Machine.Act.live (a : Act i n m s h s' h') (k : Sound s)
       rw [List.filter_map, List.map_map]; rfl
     · rfl
   case abortOp => simp only [State.live]; cases s.op <;> rfl
+  case interrupt => simp only [State.live]; cases s.op <;> rfl
+  case markHit => simp only [State.live]; cases s.op <;> rfl
   case returned => simp only [State.live]; cases s.op <;> rfl
   case park => simp [State.live, *]
   case parkAgain => simp [State.live, *]
@@ -435,7 +438,7 @@ theorem ended_act (k : Sound s) (q : Queued s) (he : i.endsCall = false)
   case finishAgain => exact none (h5 (by simp [*])) _
   case answerOpen => exact none ‹_› _
   case called => exact less _
-  case startOne ho _ _ hn =>
+  case startOne ho _ _ hn _ =>
     intro w hw x hx c hc ha
     rcases List.mem_append.mp hc with hc | hc
     · exact e w hw x hx c hc ha
@@ -675,13 +678,13 @@ theorem Tracked.step (k : Tracked s none) (g : Good s) (c : i.Counted) :
     Tracked (s.step i) none := by
   have settled : ∀ {t : State}, Good t → Tracked t none → Tracked t.settle none := fun gt p =>
     gt.settle_held p fun g p a => p.act g.sound g.queued (by simp) rfl a
-  rcases step_eq s i with ⟨⟨op, ht, -⟩, h⟩ | ⟨-, h⟩ <;> rw [h]
+  rcases step_eq s i with ⟨⟨op, ht, -⟩, h⟩ | ⟨fresh, h⟩ <;> rw [h]
   · have he : i.endsCall = false := by cases i <;> simp_all [Input.ticket, Input.endsCall]
     have hi : ∀ d, i ≠ .written d := by rintro d rfl; simp [Input.ticket] at ht
-    have g' := g.input c s.ticket (.inr hi)
+    have g' := g.input c s.ticket (.inr hi) (Nat.le_refl _)
     exact (k.input i s.ticket he (by simp)).act (i := i) g'.sound g'.queued (by simp) he
       (.refused .usedTicket)
-  · refine settled (g.take c) ?_
+  · refine settled (g.take c fresh) ?_
     cases he : i.endsCall with
     | true =>
       cases i <;> simp only [Input.endsCall, Bool.false_eq_true] at he
@@ -693,7 +696,8 @@ theorem Tracked.step (k : Tracked s none) (g : Good s) (c : i.Counted) :
         obtain ⟨es, hl, -⟩ := a.returns
         exact hl ▸ List.mem_append_left _ h
       have hl : .input i ∈ (s.arrive i).log := by simp [arrive]
-      refine (g.take_ind (P := fun t h => Tracked t h ∧ .input i ∈ t.log) c (fun _ => ⟨ka, hl⟩) ?_
+      refine (g.take_ind (P := fun t h => Tracked t h ∧ .input i ∈ t.log) c fresh
+        (fun _ => ⟨ka, hl⟩) ?_
         fun g _ p a => ⟨p.1.act g.sound g.queued (fun _ => p.2) he a, grow a p.2⟩).1
       intro d w n m t h hi _ a _
       subst hi
@@ -732,7 +736,7 @@ theorem _root_.Machine.Act.renews (a : Act i n m s h s' h') (hp : s'.phase = .ne
     s.phase = .new := by
   acts a <;> simp_all
 
-theorem Started.act (k : Started s) (g : Good s) (a : Act i n m s h s' h') : Started s' := by
+theorem Started.act (k : Started s) (g : Fair s) (a : Act i n m s h s' h') : Started s' := by
   obtain ⟨es, hl, hs⟩ := a.calling
   refine ⟨fun hp d c hm => ?_, ?_⟩
   · have hp := a.renews hp

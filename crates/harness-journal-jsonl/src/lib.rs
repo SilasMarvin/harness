@@ -29,8 +29,10 @@
 //!
 //! Only damage a crash can leave is ignored: a last append cut short, or holding a hole that reads
 //! as zeros. A file that is not a journal, a line that is not a record, and damage that a later
-//! append follows all fail the open. Damage inside a line that is still JSON is not detected, or
-//! only when its record is loaded: records carry no checksum.
+//! append follows all fail the open. So does a file that starts with such a hole, unless it is of
+//! whole 4 KiB pages and a record of the same append follows it: nothing else shows that the file
+//! is a journal. Its error says that it holds no acknowledged record. Damage inside a line that is
+//! still JSON is not detected, or only when its record is loaded: records carry no checksum.
 //!
 //! # One journal at a time
 //!
@@ -45,7 +47,9 @@
 //! A new agent's `AgentSpawned` fails with [`Error::AlreadyJournaled`] when the file already holds
 //! a record of that agent, and a resume's fails with [`Error::StaleResume`] when the agent has a
 //! newer record than the resume read. Only one process can open the file, so this does not let
-//! several live processes claim ids; use the SQLite journal for that.
+//! several live processes claim ids; use the SQLite journal for that. For the same reason give an
+//! open journal to one [`Harness`](harness_core::Harness) at a time: two that share it can both
+//! resume an agent.
 
 mod recover;
 mod storage;

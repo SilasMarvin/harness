@@ -136,18 +136,20 @@
 
 #![warn(missing_docs)]
 
+mod after;
 mod agent;
-mod cancel;
-mod checkpoint;
+mod ask;
 mod content;
 mod cx;
+pub mod depth;
+mod driver;
 mod error;
 pub mod event;
 mod event_json;
 mod executor;
+mod foreign;
 mod harness;
 mod id;
-mod interrupt;
 mod journal;
 mod lineage;
 mod mailbox;
@@ -155,13 +157,13 @@ pub mod middleware;
 mod policy;
 mod provider;
 mod router;
-mod scope;
 mod session;
+mod shape;
 mod spawn;
 mod subscription;
 mod terminal;
 mod tool;
-mod writer;
+mod watched;
 
 pub use agent::Agent;
 pub use agent::AgentHandle;
@@ -204,6 +206,7 @@ pub use journal::now_millis;
 pub use journal::usage;
 pub use lineage::Lineage;
 pub use mailbox::Delivery;
+pub use mailbox::DeliveryId;
 pub use mailbox::Endpoint;
 pub use mailbox::InboxReservation;
 pub use policy::Policy;

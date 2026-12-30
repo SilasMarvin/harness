@@ -10,7 +10,9 @@ use crate::provider::ProviderError;
 use crate::provider::StopReason;
 use crate::tool::ToolValue;
 
-/// Every error harness-core and its extensions report. Cheap to clone.
+/// Every error harness-core and its extensions report. Cheap to clone. One that wraps another error
+/// gives it as its [`source`](std::error::Error::source), as the type its variant holds: an
+/// `Arc<std::io::Error>` for [`Io`](Self::Io).
 #[derive(Clone, Debug, Error)]
 pub enum Error {
     /// The agent was cancelled.
@@ -18,9 +20,9 @@ pub enum Error {
     Cancelled,
 
     /// The agent was interrupted ([`AgentHandle::interrupt`](crate::AgentHandle::interrupt)):
-    /// the session call that failed with it ended without finishing its work, and the session
-    /// journals the interrupt ([`AgentInterrupted`](crate::event::AgentInterrupted)). What the
-    /// agent does next is up to its policy.
+    /// the session call or wait that failed with it ended without finishing its work. The interrupt
+    /// is journaled ([`AgentInterrupted`](crate::event::AgentInterrupted)) by then. What the agent
+    /// does next is up to its policy.
     #[error("interrupted by request")]
     Interrupted,
 
@@ -38,7 +40,7 @@ pub enum Error {
 
     /// The provider failed the model call.
     #[error("provider error: {0}")]
-    Provider(ProviderError),
+    Provider(#[source] ProviderError),
 
     /// For policies: the model stopped for a reason the policy does not handle.
     #[error("unexpected stop reason: {0}")]
@@ -59,12 +61,23 @@ pub enum Error {
     InvalidTools(String),
 
     /// The harness has been shut down: it accepts no new agents, and an agent it stopped
-    /// finishes with this error.
+    /// finishes with this error. A middleware chain that fails with the shutdown of another
+    /// harness, or with the [`Cancelled`](Self::Cancelled), [`Interrupted`](Self::Interrupted) or
+    /// [`Journal`](Self::Journal) of another agent, fails its call or spawn with
+    /// [`Failed`](Self::Failed).
     #[error("the harness is shut down")]
     ShutDown,
 
-    /// The history ends with tool uses that have no results, so it is not valid provider input.
-    /// Holds their ids. Answer them with [`Session::dispatch`](crate::Session::dispatch).
+    /// The history that [`Session::checkpoint_context`](crate::Session::checkpoint_context) was to
+    /// replace has changed since the session showed it: an operation dropped earlier can still
+    /// append to it, and so can an interrupt that a wait through a [`Cx`](crate::Cx) reports.
+    /// Nothing was journaled, and [`Session::history`](crate::Session::history) shows the change.
+    #[error("the history has changed since the replacement was made from it; make it again")]
+    StaleCheckpoint,
+
+    /// The history, or one that was to replace it, ends with tool uses that have no results, so it
+    /// is not valid provider input. Holds their ids. Answer those of the history with
+    /// [`Session::dispatch`](crate::Session::dispatch).
     #[error("tool uses {0:?} have no results; dispatch them first")]
     UnansweredToolUses(Vec<String>),
 
@@ -119,7 +132,8 @@ pub enum Error {
     #[error("delivery is not a request")]
     NotARequest,
 
-    /// A request's recipient stopped (finished, failed, or was cancelled) without replying.
+    /// A request's recipient stopped (finished, failed, or was cancelled) without replying, or
+    /// dropped the request, every clone of its [`Delivery`](crate::Delivery), without answering it.
     #[error("agent {0} stopped without replying")]
     NoReply(AgentId),
 
@@ -128,7 +142,7 @@ pub enum Error {
     /// this agent's: `ErrorReply(Cancelled)` means the work answering the request was cancelled,
     /// while this agent's own cancel is a bare [`Error::Cancelled`].
     #[error("the recipient replied with an error: {0}")]
-    ErrorReply(Arc<Error>),
+    ErrorReply(#[source] Arc<Error>),
 
     /// The recipient dropped the request without handling it
     /// ([`Session::discard`](crate::Session::discard)). A request receives it inside
@@ -159,15 +173,34 @@ pub enum Error {
 
     /// For extensions (journals, tools) doing I/O.
     #[error("io error: {0}")]
-    Io(Arc<std::io::Error>),
+    Io(#[source] Arc<std::io::Error>),
 
     /// For extensions (journals, tools) doing JSON (de)serialization.
     #[error("serde error: {0}")]
-    Serde(Arc<serde_json::Error>),
+    Serde(#[source] Arc<serde_json::Error>),
+}
+
+impl Error {
+    /// Whether it says that an agent was stopped or interrupted, or that its journal failed. Core
+    /// learns that of an agent from the agent itself, so where a middleware chain fails with one
+    /// that is not so, it is another agent's or harness's.
+    pub(crate) fn ends_agent(&self) -> bool {
+        matches!(self, Error::Cancelled | Error::Interrupted | Error::ShutDown | Error::Journal(_))
+    }
+
+    /// The error of a middleware chain that failed with this. Such an error of another agent or
+    /// harness is an [`Error::Failed`], so that nobody takes it for this one's.
+    pub(crate) fn of_chain(self) -> Self {
+        if !self.ends_agent() {
+            return self;
+        }
+        Error::Failed(format!("the call failed with the error of another agent or harness: {self}"))
+    }
 }
 
 /// Which resource limit an [`Error::BudgetExceeded`] reports.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Limit {
     /// Agent depth ([`Lineage::depth`](crate::Lineage::depth)): `spent` is the depth the spawned
     /// agent would have.
@@ -318,6 +351,19 @@ mod tests {
     #[test]
     fn a_failure_displays_as_its_message() {
         assert_eq!(Error::Failed("summary is empty".into()).to_string(), "summary is empty");
+    }
+
+    #[test]
+    fn an_error_that_wraps_another_gives_it_as_its_source() {
+        let source = |error: &Error| std::error::Error::source(error).map(ToString::to_string);
+        let io = Error::from(std::io::Error::other("disk"));
+        let json = serde_json::from_str::<u8>("x").unwrap_err();
+        assert_eq!(source(&json.into()), Some("expected value at line 1 column 1".into()));
+        assert_eq!(source(&ProviderError::stream("cut").into()), Some("Stream: cut".into()));
+        assert_eq!(source(&Error::ErrorReply(Arc::new(io.clone()))), Some("io error: disk".into()));
+        assert_eq!(source(&Error::Failed("no".into())), None);
+        let cause = std::error::Error::source(&io).unwrap();
+        assert_eq!(cause.downcast_ref::<Arc<std::io::Error>>().unwrap().to_string(), "disk");
     }
 
     #[test]

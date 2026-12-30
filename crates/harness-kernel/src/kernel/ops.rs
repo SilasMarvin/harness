@@ -33,6 +33,7 @@ use crate::rules::Rule;
 impl State {
     pub(super) fn begin(&mut self, op: Ticket, request: Request, out: &mut Vec<Effect>) {
         self.landed = None;
+        self.stepping = matches!(request, Request::Step);
         if self.failed {
             tell(out, op, Err(Error::Journal));
             return;
@@ -48,7 +49,7 @@ impl State {
                     self.dispatch(out);
                 }
             }
-            Request::Context | Request::Call | Request::Sample => {
+            Request::Context | Request::Call | Request::Step | Request::Sample => {
                 if let Some(cause) = self.stop {
                     tell(out, op, Err(Error::Stopped(cause)));
                 } else if self.interrupt.is_some() {
@@ -90,7 +91,7 @@ impl State {
     /// Start the middleware chain of a context update, a call or a sample.
     pub(super) fn start_chain(&mut self, op: Ticket, request: Request, out: &mut Vec<Effect>) {
         if matches!(request, Request::Sample) {
-            self.samples.push(Sample { op, cut: false, ended: false });
+            self.samples.push(Sample { op, cut: false, by: None, ended: false });
         } else if !self.history.open().is_empty() {
             tell(out, op, invalid(Rule::Unanswered));
             return;
@@ -163,28 +164,37 @@ impl State {
         if !self.is_sampling(op) {
             return;
         }
-        let cut = matches!(self.remove_sample(op), Some(true));
+        let Some(sample) = self.remove_sample(op) else { return };
         if self.failed {
             tell(out, op, Err(Error::Journal));
         } else if let Some(cause) = self.stop {
             tell(out, op, Err(Error::Stopped(cause)));
-        } else if matches!(self.op, Op::Reporting) {
-            self.telling.push(op);
-        } else if self.interrupt.is_some() {
-            self.report(op, false);
-        } else if cut {
-            tell(out, op, Err(Error::Interrupted));
+        } else if let Some(interrupt) = sample.by {
+            self.sample_interrupted(op, interrupt, out);
         } else if let Some(message) = reply {
             let entry = Entry::Message { message, reply: true };
             if let Err(rule) = History::new().check(&entry) {
                 tell(out, op, invalid(rule));
             } else {
                 let items = one(Item { entry: Entry::Record, source: Source::Given(op) });
-                self.samples.push(Sample { op, cut, ended: true });
+                self.samples.push(Sample { op, cut: false, by: None, ended: true });
                 self.enqueue(items, Then::Sampled { op });
             }
         } else {
             tell(out, op, Err(Error::Failed));
+        }
+    }
+
+    /// Sample `op`, which `interrupt` cut, has ended. It learns of that interrupt alone, once its
+    /// report is durable, and no other interrupt may have cut it: a later one may be pending.
+    fn sample_interrupted(&mut self, op: Ticket, interrupt: Ticket, out: &mut Vec<Effect>) {
+        if matches!(&self.interrupt, Some(pending) if pending.op == interrupt) {
+            self.report(op, false);
+        } else if self.is_reporting(interrupt) {
+            self.telling.push(op);
+        } else {
+            self.untold = without(&self.untold, interrupt);
+            tell(out, op, Err(Error::Interrupted));
         }
     }
 
@@ -198,13 +208,12 @@ impl State {
         false
     }
 
-    /// Whether the sample had been told to stop, or `None` if there is none.
-    pub(super) fn remove_sample(&mut self, op: Ticket) -> Option<bool> {
+    pub(super) fn remove_sample(&mut self, op: Ticket) -> Option<Sample> {
         let mut found = None;
         let mut kept = Vec::new();
         for sample in self.samples.iter() {
             if sample.op == op {
-                found = Some(sample.cut);
+                found = Some(*sample);
             } else {
                 kept.push(*sample);
             }
@@ -230,8 +239,8 @@ impl State {
     }
 
     /// Journal the interrupt of the current work: what the interrupt left, a `cancelled` result
-    /// for each open call, its note, then the interrupt. The next work begins. `op` learns of it
-    /// once it is durable. `text`: `op` is a call whose streamed text is a reply cut off.
+    /// for each open call, its note, then the interrupt. The work it found ends here. `op` learns
+    /// of it once it is durable. `text`: `op` is a call whose streamed text is a reply cut off.
     pub(super) fn report(&mut self, op: Ticket, text: bool) {
         let Some(interrupt) = self.interrupt.take() else { return };
         let mut items = Vec::new();
@@ -250,8 +259,10 @@ impl State {
             items.push(Item { entry, source });
         }
         items.push(Item { entry: Entry::Interrupted { note: noted }, source });
-        self.op = Op::Reporting;
+        self.op = Op::Reporting { interrupt: interrupt.op };
         self.landed = None;
+        self.served = self.taken;
+        self.untold.push(interrupt.op);
         self.telling.push(op);
         self.enqueue(items, Then::Reported { interrupt: interrupt.op });
     }
@@ -260,6 +271,12 @@ impl State {
     pub(super) fn drop_op(&mut self, op: Ticket, out: &mut Vec<Effect>) {
         if self.drop_waiting(op) {
             tell(out, op, Err(Error::Dropped));
+            self.wake_if_none_waits();
+            return;
+        }
+        if has(&self.roused, op) {
+            self.roused = without(&self.roused, op);
+            self.wake_if_none_waits();
             return;
         }
         match self.op {

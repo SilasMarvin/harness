@@ -162,7 +162,7 @@ theorem _root_.Machine.Act.writes (a : Act i n m s h s' h') (hw : s.writing = no
     (hw' : s'.writing ≠ none) : i = .deliver := by
   acts a <;> first | assumption | exact absurd hw hw' | simp at hw'
 
-theorem Disciplined.act (o : Disciplined s) (d : i.fails = false → Drained s) (g : Good s)
+theorem Disciplined.act (o : Disciplined s) (d : i.fails = false → Drained s) (g : Fair s)
     (hw : ∀ d, i = .written d → s.writing = none) (a : Act i n m s h s' h') : Disciplined s' := by
   have q := g.queued
   have k := g.sound
@@ -347,24 +347,24 @@ theorem Ordered.step_ind {P : State → Prop} (o : Ordered s) (g : Good s) (c : 
     (first : ∀ {d : Written} {w : Writing} {n m : Nat} {t : State} {h : Option Held},
       i = .written d → s.writing = some w → Act (.written d) n m (s.arrive (.written d)) none t h →
       t.writing = none → P t)
-    (act : ∀ {j : Input} {n m : Nat} {t t' : State} {h h' : Option Held}, Good t →
+    (act : ∀ {j : Input} {n m : Nat} {t t' : State} {h h' : Option Held}, Fair t →
       Disciplined t → (∀ d, j = .written d → t.writing = none) → P t → Act j n m t h t' h' →
       P t') :
     Ordered (s.step i) ∧ P (s.step i) := by
-  rcases step_eq s i with ⟨⟨op, ht, -⟩, h⟩ | ⟨-, h⟩ <;> rw [h]
+  rcases step_eq s i with ⟨⟨op, ht, -⟩, h⟩ | ⟨fresh, h⟩ <;> rw [h]
   · have hi : ∀ d, i ≠ .written d := by rintro d rfl; simp [Input.ticket] at ht
     have o' := o.disciplined.input i s.ticket (.inr hi)
-    have g' := g.input c s.ticket (.inr hi)
+    have g' := (g.input c s.ticket (.inr hi) (Nat.le_refl _)).toFair
     have hw : ∀ d, i = .written d → s.writing = none := fun d hd => absurd hd (hi d)
     exact ⟨⟨o.drained, o'.act (fun _ => o.drained) g' hw (h := none) (.refused .usedTicket)⟩,
       act (h := none) g' o' hw (arrive _ (.inr hi)) (.refused .usedTicket)⟩
-  · have dr := o.drained.take g c
-    refine Good.settle_ind (P := fun t => Ordered t ∧ P t) (g.take c) ?_ fun g p a =>
+  · have dr := o.drained.take g c fresh
+    refine Good.settle_ind (P := fun t => Ordered t ∧ P t) (g.take c fresh) ?_ fun g p a =>
       ⟨⟨p.1.drained.act g.queued g.sound a rfl,
         p.1.disciplined.act (fun _ => p.1.drained) g (by simp) a⟩,
         act g p.1.disciplined (by simp) p.2 a⟩
     have := Good.take_ind (P := fun t _ =>
-      (Disciplined t ∧ (i.fails = false → Drained t)) ∧ P t) g c ?_ ?_ ?_
+      (Disciplined t ∧ (i.fails = false → Drained t)) ∧ P t) g c fresh ?_ ?_ ?_
     · exact ⟨⟨dr, this.1.1⟩, this.2⟩
     · exact fun hw => ⟨⟨o.disciplined.input i _ hw, fun _ => o.drained⟩, arrive _ hw⟩
     · intro d w n m t h hi hw a ht

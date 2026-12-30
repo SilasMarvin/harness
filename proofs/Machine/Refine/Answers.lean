@@ -47,9 +47,29 @@ theorem durable
     | Reported interrupt =>
       obtain ⟨w, h1, h2, h3⟩ := tell (past := past) (out := out) interrupt (.Ok .Reported)
         (by omega)
-      obtain ⟨g', w', h4, h5⟩ := end_report (past := past) .Interrupted
-        (f1.wider (w := w) (m := 0) (by simp [h2]))
-      exact ⟨g', w', by simp [h1, h4], by rw [h5, h3]; rfl⟩
+      obtain ⟨v, h6, h7, h8⟩ : ∃ v, (if g.telling.val = [] then ok g.untold
+          else ids.without g.untold.deref interrupt) = ok v ∧
+          v.val.length ≤ g.untold.val.length ∧ History.View.ids v.val =
+            if g.telling.val = [] then History.View.ids g.untold.val
+            else History.St.without (History.View.ids g.untold.val) interrupt.val := by
+        by_cases ht : g.telling.val = []
+        · exact ⟨g.untold, by simp [ht], Nat.le_refl _, by simp [ht]⟩
+        · obtain ⟨v, h6, h7⟩ := History.Refine.without g.untold.deref interrupt
+          refine ⟨v, by simp [ht, h6], ?_, ?_⟩
+          · rw [h7]; exact Nat.le_trans (List.length_filter_le _ _) (by simp)
+          · simp [ht, h7, ← History.Refine.ids_without]
+      have l2 := congrArg List.length h2
+      simp only [List.length_append, List.length_singleton] at l2
+      obtain ⟨g', w', h4, h5⟩ := end_report (past := past) (out := w)
+        (g := { g with history := after, writing := none, untold := v }) .Interrupted
+        ⟨by dsimp only; omega, by have := f.opened; dsimp only at this ⊢; omega,
+          by have := f.starting; dsimp only at this ⊢; omega⟩
+      refine ⟨g', w', by simp [h1, h6, h4], ?_⟩
+      rw [h5, h3]
+      simp only [View.next, State.tell, State.say, state_telling]
+      have ht : History.View.ids g.telling.val = [] ↔ g.telling.val = [] := by
+        simp [History.View.ids]
+      simp [View.state, ht, h8, View.reply, View.error]
     | Done op r landed =>
       obtain ⟨g2, o2, h1, h2⟩ := end_op (past := past) op r f1
       have ho : (History.View.history after).opened = [] ↔ after.open.val = [] := by
@@ -138,8 +158,8 @@ theorem bind_of {α β : Type} {x : Result α} {a : α} {k : α → Result β} {
 theorem alone_load (s : State) {h : Option Held} : s.alone.load 1 h ≤ s.load 1 h := by
   have h1 := List.length_filter_le (fun p : Pending => !p.dropped) s.pending
   have h2 := length_le_sum s.samples (·.load) (by intro x; unfold Sample.load; split <;> omega)
-  simp [alone, closeInbox, endWaits, sayAll, load, logLoad_one]
-  omega
+  cases h3 : s.waitsForInput <;> have h4 := h3 <;> unfold waitsForInput at h4 <;>
+    simp [alone, endWaits_eq, waitsForInput, h4, sayAll, load, logLoad_one] <;> omega
 
 theorem returned (f : Fit past (View.state past g out) none 3) :
     Gives past (kernel.write.State.returned g out) (View.state past g out).returned := by
@@ -150,15 +170,16 @@ theorem returned (f : Fit past (View.state past g out) none 3) :
   have hpv : (View.state past g out).phase = .running := by simp [hp]
   have m := f.small
   have hl := m.lists
-  obtain ⟨g1, o1, h1, h2⟩ := close_inbox (past := past)
-    (g := { g with phase := .Finishing, landed := none }) (m.le (by omega)).fields
+  obtain ⟨g1, o1, h1, h2⟩ := end_waits (past := past) (out := out)
+    (g := { g with phase := .Finishing, landed := none, inbox_closed := true }) .Closed
+    (by dsimp only; omega)
   have hl1 : o1.val.length + g1.pending.val.length + g1.samples.val.length +
       g1.telling.val.length ≤ Usize.max := by
     have e1 := congrArg (·.log.length) h2
     have e2 := congrArg (·.pending.length) h2
     have e3 := congrArg (·.samples.length) h2
     have e4 := congrArg (·.telling.length) h2
-    simp [closeInbox, endWaits, sayAll, View.effects] at e1 e2 e3 e4
+    simp [endWaits_eq, View.effects] at e1 e2 e3 e4
     omega
   obtain ⟨o2, h3, l3, h4⟩ := reply_pending g1.pending (out := o1) (by omega)
   obtain ⟨o3, h5, h6⟩ := push_vec (fun x : kernel.Sample => .Reply x.op (.Err .Dropped))
@@ -183,8 +204,10 @@ theorem returned (f : Fit past (View.state past g out) none 3) :
     telling := alloc.vec.Vec.new U64 } : kernel.State) = g2 := ⟨_, rfl⟩
   have ha : View.state past g2 o4 = (View.state past g out).alone := by
     unfold State.alone
-    rw [← show View.state past { g with phase := .Finishing, landed := none } out =
-      { View.state past g out with phase := .finishing, landed := none } from rfl, ← h2, ← hg2]
+    rw [← show View.state past { g with
+        phase := .Finishing, landed := none, inbox_closed := true } out =
+      { View.state past g out with phase := .finishing, landed := none, inboxClosed := true } from
+        rfl, show Error.closed = View.error .Closed from rfl, ← h2, ← hg2]
     simp [View.state, sayAll, View.effects, h4, h6, h8, History.View.ids, Function.comp_def,
       View.pending, View.sample, List.filter_map]
   have m2 : Small g2 o4 3 := by
@@ -192,19 +215,22 @@ theorem returned (f : Fit past (View.state past g out) none 3) :
     · rw [ha]; exact Nat.le_trans (Nat.add_le_add_right (alone_load _) 3) f.room
     · have := congrArg State.history ha
       rw [state_history] at this
-      rw [this]; exact f.good.distinct
+      rw [this, show (View.state past g out).alone.history = (View.state past g out).history by
+        simp [alone, endWaits_eq, sayAll]]
+      exact f.good.distinct
   obtain ⟨g3, o5, h9, h10⟩ : ∃ g3 o5, (match g1.op with
       | .None => ok (g2, o4)
       | .Context op _ => kernel.ops.State.drop_op g2 op o4
       | .Call op _ => kernel.ops.State.drop_op g2 op o4
       | .Dispatch op _ => kernel.ops.State.drop_op g2 op o4
       | .Writing op => kernel.ops.State.drop_op g2 op o4
-      | .Reporting => ok (g2, o4)) = ok (g3, o5) ∧
+      | .Reporting _ => ok (g2, o4)) = ok (g3, o5) ∧
       View.state past g3 o5 = (match (View.state past g out).op with
         | .context op _ | .call op _ | .dispatch op _ | .writing op =>
           (View.state past g out).alone.dropOp op
-        | .none | .reporting => (View.state past g out).alone) := by
-    have ho : View.op g1.op = View.op g.op := congrArg State.op h2
+        | .none | .reporting _ => (View.state past g out).alone) := by
+    have ho : View.op g1.op = View.op g.op := by
+      rw [← state_op (past := past) (out := o1), h2, endWaits_eq]; rfl
     have drop := fun op => drop_op (past := past) (g := g2) (out := o4) op (m2.le (by omega))
     rw [ha] at drop
     rw [state_op, ← ho]
@@ -219,7 +245,9 @@ theorem returned (f : Fit past (View.state past g out) none 3) :
     rw [h10]
     repeat' split
     · exact f1
-    · exact f1.free (Act.one (Act.abortCalls (i := .returned) .cancelled))
+    · exact f1.free (Act.one (Act.abortCalls (i := .returned) .cancelled
+        (.inr ⟨rfl, by
+          simp only [leave, ‹(View.state past g out).op = .dispatch _ _›]⟩)))
     · exact f1
   obtain ⟨g4, o6, h11, h12, h13⟩ := forget_interrupts (past := past) (f3.le (by omega : 0 ≤ 2))
   obtain ⟨o7, h14, -, h15⟩ := push_effect (past := past) (out := o6)
@@ -252,8 +280,6 @@ theorem returned (f : Fit past (View.state past g out) none 3) :
         (View.state past g4 o6).stop.getD .parentFinished := by
       rw [state_stop]; cases g4.stop <;> rfl
     rw [h15, View.effect, hs, h12, h10]
-    unfold State.returned
-    rw [ite_eq_right (by simp [hp])]
-    rfl
+    exact (returned_alone hpv).symm
 
 end Machine.Refine

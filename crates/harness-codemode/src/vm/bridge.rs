@@ -14,11 +14,10 @@ use super::HostState;
 use super::PendingCalls;
 use super::Waiting;
 use crate::MAX_NAME_BYTES;
+use crate::MAX_SAFE_INTEGER;
 use crate::bounded::BoundedBuffer;
 use crate::bounded::ByteCounter;
 use crate::bounded::truncated;
-use crate::depth::MAX_DEPTH;
-use crate::depth::tool_value_fits;
 use crate::output::ImageError;
 use crate::output::Refused;
 use crate::output::validated_image;
@@ -251,7 +250,6 @@ fn host_error(caller: &Caller<'_, HostState>, error: anyhow::Error) -> wasmtime:
 fn deliver(state: &mut HostState, completion: Completion) -> Result<Vec<u8>> {
     let Completion { id, argument_bytes, result } = completion;
     state.argument_bytes -= argument_bytes;
-    let result = bounded_depth(result);
     let (cap, diagnostics) = (state.config.max_bridge_bytes, state.config.max_diagnostic_bytes);
     encode(id, result, cap, diagnostics).or_else(|error| {
         let message = truncated(format_args!("{error:#}"), diagnostics);
@@ -259,20 +257,17 @@ fn deliver(state: &mut HostState, completion: Completion) -> Result<Vec<u8>> {
     })
 }
 
-/// `result`, or an error if its value nests too deep to be serialized. That value is leaked:
-/// dropping it recurses too.
-fn bounded_depth(result: Result<ToolValue, ToolError>) -> Result<ToolValue, ToolError> {
-    let (value, what) = match &result {
-        Ok(value) => (value, "result"),
-        Err(ToolError::Failed(value)) => (value, "failure value"),
-        Err(ToolError::Cancelled(_)) => return result,
-    };
-    if tool_value_fits(value, MAX_DEPTH) {
-        return result;
+/// Whether `value` holds an integer beyond those a JavaScript number tells apart.
+fn holds_big_integer(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => {
+            let safe = |n: u64| n <= MAX_SAFE_INTEGER;
+            number.as_i64().map(i64::unsigned_abs).or(number.as_u64()).is_some_and(|n| !safe(n))
+        }
+        Value::Array(items) => items.iter().any(holds_big_integer),
+        Value::Object(fields) => fields.values().any(holds_big_integer),
+        Value::Null | Value::Bool(_) | Value::String(_) => false,
     }
-    let error = format!("the tool's {what} nests more than {MAX_DEPTH} levels deep");
-    std::mem::forget(result);
-    Err(ToolError::message(error))
 }
 
 fn encode(
@@ -281,37 +276,39 @@ fn encode(
     cap: usize,
     diagnostics: usize,
 ) -> Result<Vec<u8>> {
+    // `big` tells the guest that the value holds an integer a JavaScript number does not.
     #[derive(serde::Serialize)]
     struct Success {
         id: u32,
         ok: bool,
+        big: bool,
         value: Value,
     }
     #[derive(serde::Serialize)]
     struct Failure<'a> {
         id: u32,
         ok: bool,
+        big: bool,
         error: &'a str,
         value: Value,
     }
     let mut encoded = BoundedBuffer { bytes: Vec::new(), cap };
     match result {
         Ok(value) => {
-            let value =
-                value.to_json().map_err(|e| anyhow!("the tool's result is not JSON: {e}"))?;
+            let value = value.to_json();
             // The envelope around the value takes at most 64 bytes.
             let mut counter = ByteCounter { remaining: cap.saturating_sub(64), written: 0 };
             serde_json::to_writer(&mut counter, &value).map_err(|_| {
                 anyhow!("the tool's result exceeds the bridge limit of {cap} bytes")
             })?;
-            let envelope = Success { id, ok: true, value };
+            let envelope = Success { id, ok: true, big: holds_big_integer(&value), value };
             serde_json::to_writer(&mut encoded, &envelope)?;
         }
         Err(error) => {
             let message = truncated(format_args!("{error}"), cap.min(diagnostics));
             // A failure's value goes with its message when the bridge has room for both.
             let value = match &error {
-                ToolError::Failed(value) => value.to_json().unwrap_or(Value::Null),
+                ToolError::Failed(value) => value.to_json(),
                 ToolError::Cancelled(_) => Value::Null,
             };
             let room = cap.saturating_sub(message.len() * 6 + 64);
@@ -321,7 +318,8 @@ fn encode(
             } else {
                 Value::Null
             };
-            let failure = Failure { id, ok: false, error: &message, value };
+            let big = holds_big_integer(&value);
+            let failure = Failure { id, ok: false, big, error: &message, value };
             serde_json::to_writer(&mut encoded, &failure)?;
         }
     }

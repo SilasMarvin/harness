@@ -7,6 +7,7 @@ use harness_core::Agent;
 use harness_core::Block;
 use harness_core::Cx;
 use harness_core::DynTool;
+use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Message;
@@ -16,10 +17,15 @@ use harness_core::Role;
 use harness_core::ToolChoice;
 use harness_core::ToolError;
 use harness_core::ToolSpec;
+use harness_core::ToolUse;
 use harness_core::ToolValue;
+use harness_core::text_content;
 use harness_policies::Collaborative;
 use harness_policies::OnMaxTokens;
+use harness_policies::ServeEnd;
+use harness_policies::Served;
 use harness_policies::Turns;
+use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use serde_json::Value;
@@ -433,4 +439,29 @@ fn turns() -> Turns {
         max_turns: None,
         max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     }
+}
+
+#[tokio::test]
+async fn a_delivery_that_cannot_be_appended_fails_alone() {
+    let provider = Arc::new(ScriptedProvider::new([Step::text("answer")]));
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let agent = Agent::new(provider.clone(), Arc::new(Collaborative::new(turns())));
+    let handle = harness.spawn(agent).execute().await.unwrap();
+    let main = harness.endpoint();
+    let input = json!({});
+    let call = Block::ToolUse(ToolUse { id: "c1".into(), name: "echo".into(), input });
+    let refused = main.request(handle.id(), vec![call], Duration::from_secs(10)).await.unwrap_err();
+    assert!(matches!(refused, Error::ErrorReply { .. }), "{refused:?}");
+
+    let sent = main.send(handle.id(), text_content("hello")).unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(10), handle.join()).await.unwrap();
+    harness.shutdown().await;
+    assert_eq!(answer.unwrap().text(), "answer");
+    let served: Vec<Served> = journal.records().iter().filter_map(|r| r.custom()?.ok()).collect();
+    let [refused, answered] = &served[..] else { panic!("{served:?}") };
+    assert_eq!(refused.deliveries.len(), 1);
+    assert!(matches!(refused.end, ServeEnd::Failed { .. }), "{refused:?}");
+    assert_eq!(answered.deliveries, [sent]);
+    assert!(matches!(answered.end, ServeEnd::Answered { .. }), "{answered:?}");
 }

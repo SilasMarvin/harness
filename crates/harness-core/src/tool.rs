@@ -18,9 +18,14 @@ use crate::content::Json;
 use crate::content::ToolUse;
 use crate::content::render_text;
 use crate::cx::Cx;
+use crate::depth::MAX_DEPTH;
+use crate::depth::drop_deep;
+use crate::depth::keep_fitting;
+use crate::depth::to_value;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
+use crate::foreign::Shared;
 use crate::id::AgentId;
 use crate::journal::Journal;
 use crate::provider::ToolSpec;
@@ -207,12 +212,11 @@ impl ToolValue {
         }
     }
 
-    /// The value as a program calling the tool receives it. Fails if a block cannot be
-    /// serialized.
-    pub fn to_json(&self) -> serde_json::Result<Value> {
+    /// The value as a program calling the tool receives it.
+    pub fn to_json(&self) -> Value {
         match self {
-            ToolValue::Json(value) => Ok(value.clone()),
-            ToolValue::Block(block) => serde_json::to_value(block),
+            ToolValue::Json(value) => value.clone(),
+            ToolValue::Block(block) => block.to_json(),
             ToolValue::Parts(parts) => parts.iter().map(Part::to_json).collect(),
         }
     }
@@ -237,11 +241,11 @@ impl Part {
         }
     }
 
-    /// The part as a program receives it. Fails if a block cannot be serialized.
-    pub fn to_json(&self) -> serde_json::Result<Value> {
+    /// The part as a program receives it.
+    pub fn to_json(&self) -> Value {
         match self {
-            Part::Json(value) => Ok(value.clone()),
-            Part::Block(block) => serde_json::to_value(block),
+            Part::Json(value) => value.clone(),
+            Part::Block(block) => block.to_json(),
         }
     }
 }
@@ -292,9 +296,13 @@ impl<T: Serialize + JsonSchema + Send + 'static> ToolOutput for T {
         output_schema_for::<T>()
     }
     fn into_value(self) -> Result<ToolValue, ToolError> {
-        serde_json::to_value(self)
-            .map(ToolValue::Json)
-            .map_err(|e| ToolError::message(format!("the result is not JSON: {e}")))
+        match to_value(&self) {
+            Ok(value) => Ok(ToolValue::Json(value)),
+            Err(e) => {
+                drop_deep(self);
+                Err(ToolError::message(format!("the result is not JSON: {e}")))
+            }
+        }
     }
 }
 
@@ -526,7 +534,7 @@ impl<T: Tool> DynTool for T {
 /// Tools looked up by name: an agent's, or any set passed to
 /// [`Cx::invoke_tool`](crate::Cx::invoke_tool).
 pub struct ToolSet {
-    inner: Vec<Arc<dyn DynTool>>,
+    inner: Vec<Shared<dyn DynTool>>,
     specs: Vec<ToolSpec>,
     /// Each tool's position in `inner` and `specs`, by name.
     index: HashMap<String, usize>,
@@ -535,13 +543,21 @@ pub struct ToolSet {
 impl ToolSet {
     /// A set holding `tools`. A spec's schema is given `"type": "object"` when its root has no
     /// `type`, as an internally tagged enum's has none. Fails with [`Error::InvalidTools`] if two
-    /// tools share a name, or a tool's input schema is not a JSON object, such as `true`, or has a
-    /// `type` other than `"object"`; an agent given such tools fails to spawn with it.
+    /// tools share a name, or a tool's input schema is not a JSON object, such as `true`, has a
+    /// `type` other than `"object"`, or nests more than 127 levels deep; an agent given such tools
+    /// fails to spawn with it.
     pub fn new(tools: Vec<Arc<dyn DynTool>>) -> Result<Self> {
+        Self::of(tools.into_iter().map(Shared::new).collect())
+    }
+
+    pub(crate) fn of(tools: Vec<Shared<dyn DynTool>>) -> Result<Self> {
         let mut specs: Vec<ToolSpec> = Vec::with_capacity(tools.len());
         let mut index = HashMap::with_capacity(tools.len());
         for tool in &tools {
             let ToolSpec { name, description, input_schema: mut schema } = tool.spec();
+            let what = format!("the input schema of tool `{name}`");
+            keep_fitting([&mut schema], MAX_DEPTH, &what)
+                .map_err(|e| Error::InvalidTools(e.to_string()))?;
             if index.insert(name.clone(), specs.len()).is_some() {
                 return Err(Error::InvalidTools(format!("two tools are named `{name}`")));
             }
@@ -570,7 +586,7 @@ impl ToolSet {
 
     /// The tool named `name`.
     pub fn get(&self, name: &str) -> Option<Arc<dyn DynTool>> {
-        self.index.get(name).map(|&i| self.inner[i].clone())
+        self.index.get(name).map(|&i| Arc::clone(&self.inner[i]))
     }
 
     /// The [`ToolSpec`] of the tool named `name`, as [`specs`](Self::specs) holds it.

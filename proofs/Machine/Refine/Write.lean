@@ -16,10 +16,6 @@ open History.Loops State
 
 variable {past : List Event} {g : kernel.State} {out : alloc.vec.Vec io.Effect} {n : Nat}
 
-theorem Gives.of_bind {α : Type} {x : Result α} {a : α}
-    {k : α → Result (kernel.State × alloc.vec.Vec io.Effect)} {s : State} (h1 : x = ok a)
-    (h2 : Gives past (k a) s) : Gives past (do let a ← x; k a) s := by rwa [h1, bind_ok]
-
 /-- The loop that takes the first write from the queue. -/
 theorem first_write (queue : alloc.vec.Vec kernel.Write) : ∃ v,
     kernel.write.State.write_next_loop queue (alloc.vec.Vec.new kernel.Write) none =
@@ -162,7 +158,8 @@ theorem begin_next {x : kernel.Pending} {ps : List Pending}
     have f1 := f.free (Act.one (Act.next (i := .deliver) (p := View.pending ⟨op, request, false⟩)
       (rest := ps) (by simp [hq]) rfl free))
     obtain ⟨g', o', h3, h4⟩ := begin (past := past) (g := g) (out := out) op request
-      (messages := (View.pending ⟨op, request, false⟩).held.messages) ⟨ps, by simp [hq], f1⟩ hp free
+      (messages := (View.pending ⟨op, request, false⟩).held.messages) ⟨ps, by simp [hq], f1⟩
+      (f.good.sound.awake_waiting (p := View.pending ⟨op, request, false⟩) (by simp) rfl) hp free
     refine ⟨g', o', ?_, by simpa [View.pending] using h4⟩
     cases request <;> by_cases hs : g.samples.val = [] <;> simp [hs] at hf <;>
       simp [hn, ho, hs, hg, hq, h3]
@@ -213,64 +210,79 @@ theorem begin_pending (f : Fit past (View.state past g out) none 4) :
     by simpa using h3⟩
 
 theorem advance (f : Fit past (View.state past g out) none 5)
+    (c : Calm (View.state past g out))
     (hr : ∀ r, g.resume = some r → r.seed.val.length + 2 ≤ Usize.max) :
     Gives past (kernel.write.State.advance g out) (View.state past g out).advance := by
+  have k : Good (View.state past g out) := ⟨f.good, c⟩
   obtain ⟨g1, h1, h2⟩ := finish_resume (past := past) (f.small.le (by omega)) hr
   have f1 := f.free (walk_finishResume (i := .deliver))
-  rw [← h2] at f1
+  have k1 := k.acts (i := .childrenClosed) rfl walk_finishResume
+  rw [← h2] at f1 k1
   obtain ⟨g2, o2, h3, h4⟩ := dispatch (past := past) (f1.le (by omega : 4 ≤ 5)).fits
-  have f2 := f1.free (walk_dispatch (i := .deliver) f1.good.sound f1.good.distinct)
-  rw [← h4] at f2
-  obtain ⟨g3, o3, h5, h6⟩ := begin_pending (f2.le (by omega : 4 ≤ 5))
-  have f3 := f2.free (walk_begins (i := .deliver) (View.state past g2 o2).pending [] f2.good
+  have f2 := f1.free (walk_dispatch (i := .deliver) f1.good)
+  have k2 := k1.acts (i := .childrenClosed) rfl (walk_dispatch k1.toFair)
+  rw [← h4] at f2 k2
+  obtain ⟨g3, h5, h6⟩ := forget_untold (past := past) g2 o2
+  have f3 := f2.free (Act.forgetUntold (i := .deliver)).one
+  have k3 := k2.acts (i := .childrenClosed) rfl Act.forgetUntold.one
+  rw [← h6] at f3 k3
+  obtain ⟨g4, h7, h8⟩ := report_to_waits (f3.le (by omega : 4 ≤ 5)) k3.calm
+  have f4 := f3.free (walk_reportToWaits (i := .deliver) k3)
+  rw [← h8] at f4
+  obtain ⟨g5, o5, h9, h10⟩ := begin_pending (f4.le (by omega : 4 ≤ 5))
+  have f5 := f4.free (walk_begins (i := .deliver) (View.state past g4 o2).pending [] f4.good
     (by simp))
-  rw [show (View.state past g2 o2).pending.foldl beginNext
-    { View.state past g2 o2 with pending := [] } = _ from h6.symm] at f3
-  have h7 : (View.state past g3 o3) =
-      ((View.state past g out).finishResume.dispatch).beginPending := by rw [h6, h4, h2]
-  obtain ⟨g4, o4, h8, h9, f4⟩ : ∃ g4 o4, (
-        if (View.state past g3 o3).isEngaged then ok (g3, o3) else do
-          let b1 ← kernel.inbox.State.waits_for_input g3
-          if b1 then kernel.inbox.State.rest g3 o3 else ok (g3, o3)) = ok (g4, o4) ∧
-      View.state past g4 o4 = (if ¬ (View.state past g3 o3).isEngaged ∧
-        (View.state past g3 o3).waitsForInput then (View.state past g3 o3).rest
-        else View.state past g3 o3) ∧ Small g4 o4 1 := by
-    simp only [waits_for_input (past := past) g3 o3, bind_ok]
-    cases he : (View.state past g3 o3).isEngaged with
-    | true => exact ⟨g3, o3, by simp, by simp, f3.small.le (by omega)⟩
+  rw [show (View.state past g4 o2).pending.foldl beginNext
+    { View.state past g4 o2 with pending := [] } = _ from h10.symm] at f5
+  have h11 : (View.state past g5 o5) =
+      (View.state past g out).finishResume.dispatch.forgetUntold.reportToWaits.beginPending := by
+    rw [h10, h8, h6, h4, h2]
+  clear h2 h4 h6 h8 h10 k1 k2 k3 f1 f2 f3 f4
+  obtain ⟨g6, o6, h12, h13, f6⟩ : ∃ g6 o6, (
+        if (View.state past g5 o5).isEngaged then ok (g5, o5) else do
+          let b1 ← kernel.inbox.State.waits_for_input g5
+          if b1 then do
+            let b2 ← kernel.inbox.State.keeps_interrupt g5
+            if b2 then ok (g5, o5) else kernel.inbox.State.rest g5 o5
+          else ok (g5, o5)) = ok (g6, o6) ∧
+      View.state past g6 o6 = (if ¬ (View.state past g5 o5).isEngaged ∧
+        (View.state past g5 o5).waitsForInput ∧ ¬ (View.state past g5 o5).keepsInterrupt then
+          (View.state past g5 o5).rest else View.state past g5 o5) ∧ Small g6 o6 1 := by
+    have small := f5.small.le (by omega : 1 ≤ 5)
+    simp only [waits_for_input (past := past) g5 o5, keeps_interrupt (past := past) g5 o5, bind_ok]
+    cases he : (View.state past g5 o5).isEngaged with
+    | true => exact ⟨g5, o5, by simp, by simp, small⟩
     | false =>
-      cases hw : (View.state past g3 o3).waitsForInput with
-      | false => exact ⟨g3, o3, by simp, by simp, f3.small.le (by omega)⟩
+      cases hw : (View.state past g5 o5).waitsForInput with
+      | false => exact ⟨g5, o5, by simp, by simp, small⟩
       | true =>
-        obtain ⟨g4, o4, h8, h9⟩ := rest (past := past) (f3.small.le (by omega))
-        refine ⟨g4, o4, by simp [h8], by simp [h9], ?_⟩
-        have hp : (View.state past g3 o3).phase = .running := by
-          have := f3.good.sound.phase
-          have hw : (View.state past g3 o3).waits ≠ [] := by
-            intro h; rw [waitsForInput, h] at hw; simp at hw
-          cases hp : (View.state past g3 o3).phase <;> rw [hp] at this <;>
-            simp only [InPhase, idle_iff] at this <;> simp_all
-        have := f3.free (Act.one (Act.rest (i := .deliver) hp he))
-        rw [← h9] at this
-        exact this.small.le (by omega)
-  obtain ⟨g5, h10, h11⟩ := finish (past := past) f4
+        cases hk : (View.state past g5 o5).keepsInterrupt with
+        | true => exact ⟨g5, o5, by simp, by simp, small⟩
+        | false =>
+          obtain ⟨g6, o6, h12, h13⟩ := rest (past := past) (f5.small.le (by omega))
+          refine ⟨g6, o6, by simp [h12], by simp [h13], ?_⟩
+          have hp := f5.good.sound.waited fun h => by rw [waitsForInput, h] at hw; simp at hw
+          have := f5.free (Act.one (Act.rest (i := .deliver) hp he hk))
+          rw [← h13] at this
+          exact this.small.le (by omega)
+  obtain ⟨g7, h14, h15⟩ := finish (past := past) f6
   unfold kernel.write.State.advance State.advance
-  simp only [← h7, ← h9]
-  refine Gives.of_bind h1 (Gives.of_bind h3 (Gives.of_bind h5
-    (Gives.of_bind (is_engaged g3 o3) (Gives.of_bind h8 ?_))))
-  by_cases hp : View.phase g4.phase = .finishing
+  simp only [← h11, ← h13]
+  refine Gives.of_bind h1 (Gives.of_bind h3 (Gives.of_bind h5 (Gives.of_bind h7 (Gives.of_bind h9
+    (Gives.of_bind (is_engaged g5 o5) (Gives.of_bind h12 ?_))))))
+  by_cases hp : View.phase g6.phase = .finishing
   swap
-  · exact ⟨g4, o4, by simp [hp], by simp [hp]⟩
-  cases hc : g4.children_closed with
-  | false => exact ⟨g4, o4, by simp [hp, hc], by simp [hc]⟩
+  · exact ⟨g6, o6, by simp [hp], by simp [hp]⟩
+  cases hc : g6.children_closed with
+  | false => exact ⟨g6, o6, by simp [hp, hc], by simp [hc]⟩
   | true =>
-    have hg : ∀ o, g4.op = o → { g4 with op := o, children_closed := true } = g4 := by
+    have hg : ∀ o, g6.op = o → { g6 with op := o, children_closed := true } = g6 := by
       rintro o rfl; rw [← hc]
-    by_cases ho : g4.op = .None
-    · exact ⟨g5, o4, by simp [hp, hc, ho, hg _ ho, h10], by simp [hp, hc, ho, h11]⟩
-    · have ho' : ¬ View.op g4.op = .none := by cases h : g4.op <;> simp [h] at ho ⊢
-      refine ⟨g4, o4, ?_, by simp [ho']⟩
-      cases h : g4.op <;> simp [h] at ho <;> simp [hp, hc, h, hg _ h]
+    by_cases ho : g6.op = .None
+    · exact ⟨g7, o6, by simp [hp, hc, ho, hg _ ho, h14], by simp [hp, hc, ho, h15]⟩
+    · have ho' : ¬ View.op g6.op = .none := by cases h : g6.op <;> simp [h] at ho ⊢
+      refine ⟨g6, o6, ?_, by simp [ho']⟩
+      cases h : g6.op <;> simp [h] at ho <;> simp [hp, hc, h, hg _ h]
 
 theorem _root_.Machine.State.Seeded.view (h : Seeded Usize.max (View.state past g out)) (r :
     kernel.Resume)
@@ -278,16 +290,19 @@ theorem _root_.Machine.State.Seeded.view (h : Seeded Usize.max (View.state past 
   simpa [View.resume, View.messages] using h (View.resume r) (by simp [hr])
 
 theorem settle (f : Fit past (View.state past g out) none 11)
-    (hr : Seeded Usize.max (View.state past g out)) :
+    (c : Calm (View.state past g out)) (hr : Seeded Usize.max (View.state past g out)) :
     Gives past (kernel.write.State.settle g out) (View.state past g out).settle := by
-  obtain ⟨g1, o1, h1, h2⟩ := advance (f.le (by omega : 5 ≤ 11)) hr.view
-  have a1 := walk_advance (i := .deliver) f.good
+  obtain ⟨g1, o1, h1, h2⟩ := advance (f.le (by omega : 5 ≤ 11)) c hr.view
+  have k : Good (View.state past g out) := ⟨f.good, c⟩
+  have a1 := walk_advance (i := .deliver) k
+  have k1 := k.advance
   have f1 := Fit.acts (k := 9) f a1
-  rw [← h2] at f1
+  rw [← h2] at f1 k1
+  have k2 := k1.writeNext
   obtain ⟨b, g2, o2, h3, h4⟩ := write_next (f1.le (by omega))
   have a2 := walk_writeNext (s := View.state past g1 o1)
   have f2 := Fit.acts (k := 6) f1 a2
-  rw [h4] at a2 f2
+  rw [h4] at a2 f2 k2
   unfold kernel.write.State.settle State.settle
   simp only [← h2, h4]
   refine Gives.of_bind h1 (Gives.of_bind h3 ?_)
@@ -296,8 +311,8 @@ theorem settle (f : Fit past (View.state past g out) none 11)
   | false =>
     have hr2 : Seeded Usize.max (View.state past g2 o2) := (hr.acts (h2 ▸ a1) (by simp)).acts a2
         (by simp)
-    obtain ⟨g3, o3, h5, h6⟩ := advance (f2.le (by omega : 5 ≤ 6)) hr2.view
-    have a3 := walk_advance (i := .deliver) f2.good
+    obtain ⟨g3, o3, h5, h6⟩ := advance (f2.le (by omega : 5 ≤ 6)) k2.calm hr2.view
+    have a3 := walk_advance (i := .deliver) k2
     have f3 := Fit.acts (k := 4) f2 a3
     rw [← h6] at f3
     obtain ⟨b, g4, o4, h7, h8⟩ := write_next f3

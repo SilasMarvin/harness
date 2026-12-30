@@ -19,8 +19,10 @@ pub fn tool(results: &[u64]) -> Message {
 /// Which inputs a run draws from.
 #[derive(Clone, Copy, Default)]
 pub struct Menu {
-    /// Session operations other than samples, and how their chains end.
+    /// Session operations other than steps and samples, and how their chains end.
     pub ops: bool,
+    /// The calls of steps, and how they end.
+    pub steps: bool,
     pub samples: bool,
     /// Dispatches with these limits, and how calls end.
     pub dispatch: &'static [usize],
@@ -110,6 +112,9 @@ pub fn choices(world: &World, menu: &Menu) -> Vec<Input> {
                     begin(Request::Push(vec![tool(&open[..1])]));
                 }
             }
+            if menu.steps {
+                begin(Request::Step);
+            }
             for max in menu.dispatch {
                 begin(Request::Dispatch { max: *max });
             }
@@ -125,7 +130,8 @@ pub fn choices(world: &World, menu: &Menu) -> Vec<Input> {
         next.push(Input::Record { op });
     }
     if menu.drops {
-        // The operation begun last, too, whose reply may have been sent and not seen.
+        // The operation begun last and the waits told of a delivery, too, whose reply may have been
+        // sent and not seen.
         let dropped = world
             .asked
             .iter()
@@ -133,6 +139,7 @@ pub fn choices(world: &World, menu: &Menu) -> Vec<Input> {
             .map(|(op, _)| *op);
         let mut dropped: Vec<u64> = dropped.collect();
         dropped.extend(world.last_begun().filter(|op| !world.asked.contains_key(op)));
+        dropped.extend(&world.ready);
         next.extend(dropped.into_iter().map(Input::Drop));
     }
     if menu.inbox {

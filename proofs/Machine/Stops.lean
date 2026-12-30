@@ -127,9 +127,8 @@ theorem stopped_log {cause : Cause} (h1 : s.stop = none) (h2 : ¬ s.Ending) :
   simp only [Ending, not_or] at h2
   unfold stopped
   rw [ite_eq_right (by simp [h1, h2])]
-  have a := ((walk_abort (i := .deliver)
-    (s := ({ s with stop := some cause } : State).say (.stopped cause)) cause).trans
-    Act.forgetInterrupts.one).trans (Act.endWaits (.stopped cause)).one
+  have a := walk_halt (i := .deliver)
+    (s := ({ s with stop := some cause } : State).say (.stopped cause)) (cause := cause) rfl
   have key : ∀ {t n m}, Acts .deliver n m
       (({ s with stop := some cause } : State).say (.stopped cause)) none t none →
       t.stop = some cause ∧ ∃ es, t.log = s.log ++ .effect (.stopped cause) :: es ∧
@@ -153,13 +152,13 @@ theorem Good.stops (g : Good s) (c : i.Counted) :
           (∀ e ∈ es', e.isStopped = false) ∧ (s.step i).stop = some cause) ∨
         (∀ cause, ¬ s.Stopping i cause) ∧ (∀ e ∈ es, e.isStopped = false) ∧
           (s.step i).stop = s.stop) := by
-  rcases step_eq s i with ⟨⟨op, ht, -⟩, h⟩ | ⟨-, h⟩ <;> rw [h]
+  rcases step_eq s i with ⟨⟨op, ht, -⟩, h⟩ | ⟨fresh, h⟩ <;> rw [h]
   · refine ⟨[.effect (.refused .usedTicket)], by simp [State.say], by simp [Event.isEffect],
       .inr ⟨?_, by
       simp [Event.isStopped], rfl⟩⟩
     rintro cause ⟨rfl, -⟩
     simp [Input.ticket] at ht
-  · obtain ⟨h1, es, h2, h3⟩ := (walk_settle (g.take c)).unstopped (by simp)
+  · obtain ⟨h1, es, h2, h3⟩ := (walk_settle (g.take c fresh)).unstopped (by simp)
     by_cases hi : ∃ cause, i = .stop cause
     · obtain ⟨cause, rfl⟩ := hi
       by_cases hs : s.stop = none ∧ ¬ s.Ending
@@ -202,8 +201,7 @@ theorem Good.stops (g : Good s) (c : i.Counted) :
           intro n m h t h' a
           obtain ⟨h1, es, h2, h3⟩ := a.unstopped hi
           exact ⟨h1, es, by simp [h2, State.arrive], h3⟩
-        rcases walk_take (i := i) (g.sound.arrive _ _ : Sound (s.arrive i))
-          (by simp [State.arrive, Fresh]) with ⟨-, a⟩ | ⟨u, h, n, m, a, -, hu, -, b⟩
+        rcases g.walk fresh with ⟨-, a⟩ | ⟨u, h, n, m, a, -, hu, -, b⟩
         · exact key a
         · exact key (a.one.trans b)
       obtain ⟨g1, es', g2, g3⟩ := key

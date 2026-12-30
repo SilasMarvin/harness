@@ -8,10 +8,18 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::Fault;
+use common::FaultyJournal;
+use common::Gate;
 use common::ToolLoop;
+use common::cap;
+use common::policy;
+use common::provider;
 use futures::FutureExt;
 use futures::StreamExt;
+use futures::TryStreamExt;
 use futures::stream::FuturesUnordered;
+use harness_core::NoopJournal;
 use harness_core::middleware::*;
 use harness_core::*;
 use harness_testing::MemoryJournal;
@@ -165,8 +173,9 @@ async fn live_agents_lists_each_agent_with_its_parent_name_and_lifetime() {
     assert_eq!(seen, expected, "spawn middleware sees the lifetime");
 }
 
-/// A journal whose appends wait until released, after saying they have arrived, and then fail.
+/// A journal whose appends fail, the first once released, after saying it has arrived.
 struct HeldFailingJournal {
+    held: std::sync::atomic::AtomicBool,
     arrived: Notify,
     release: Notify,
 }
@@ -174,8 +183,10 @@ struct HeldFailingJournal {
 #[async_trait]
 impl Journal for HeldFailingJournal {
     async fn append(&self, _events: &[Arc<Event>]) -> Result<()> {
-        self.arrived.notify_one();
-        self.release.notified().await;
+        if self.held.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.arrived.notify_one();
+            self.release.notified().await;
+        }
         Err(Error::Journal("refused".into()))
     }
     fn load(&self, _agent: AgentId) -> futures::stream::BoxStream<'static, Result<Record>> {
@@ -188,7 +199,8 @@ impl Journal for HeldFailingJournal {
 
 #[tokio::test]
 async fn an_agent_is_not_listed_before_its_spawn_is_journaled() {
-    let journal = Arc::new(HeldFailingJournal { arrived: Notify::new(), release: Notify::new() });
+    let (arrived, release) = (Notify::new(), Notify::new());
+    let journal = Arc::new(HeldFailingJournal { held: true.into(), arrived, release });
     let harness = Arc::new(Harness::builder(journal.clone()).build());
     let spawn = tokio::spawn({
         let harness = harness.clone();
@@ -465,4 +477,162 @@ async fn usage_with_descendants_counts_every_sub_agent_of_this_run() {
     assert_eq!(resumed.usage_with_descendants().tokens, tokens(7));
     assert_eq!(lead.usage_with_descendants().tokens, tokens(105), "a resumed agent counts alone");
     harness.shutdown().await;
+}
+
+/// The agent between has finished, and nothing can read its usage any more.
+#[tokio::test]
+async fn usage_counts_for_an_ancestor_above_one_that_is_gone() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let (gate, opened) = oneshot::channel::<()>();
+    let detached = Arc::new(Mutex::new(None));
+    let spawner = SpawnDetached { gate: Mutex::new(Some(opened)), detached: detached.clone() };
+    let step = Step::text("between").usage(tokens(30));
+    let between = Agent::new(Arc::new(ScriptedProvider::new([step])), Arc::new(spawner));
+    let spawn = SpawnAll(Mutex::new(vec![between]), Arc::default());
+    let lead = Arc::new(ScriptedProvider::new([
+        Step::tool_use("c1", "spawn", json!({})).usage(tokens(10)),
+        Step::text("done").usage(tokens(5)),
+    ]));
+    let lead = Agent::new(lead, Arc::new(ToolLoop)).tool(Arc::new(spawn));
+    let lead = harness.spawn(lead).prompt("go").execute().await.unwrap();
+    lead.join().await.unwrap();
+    gate.send(()).unwrap();
+    let late = detached.lock().unwrap().take().unwrap();
+    late.join().await.unwrap();
+    assert_eq!(lead.usage_with_descendants().tokens, tokens(85));
+}
+
+#[derive(Default)]
+struct Counts(Mutex<Vec<usize>>);
+
+#[async_trait]
+impl Middleware<Spawn> for Counts {
+    async fn handle(&self, req: SpawnReq, next: Next<Spawn>) -> harness_core::Result<AgentHandle> {
+        self.0.lock().unwrap().push(req.live_agent_count());
+        next.run(req).await
+    }
+}
+
+/// `SpawnReq::live_agent_count`: "Live agents in this runtime, counting the one being spawned." The
+/// agent whose end was published is live no more, and `Harness::live_agents` says so.
+#[test]
+fn a_spawn_made_on_an_agents_end_does_not_count_it() {
+    const ROUNDS: usize = 500;
+    let counts = Arc::new(Counts::default());
+    let seen = counts.clone();
+    common::on_a_thread("spawning", move || {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let harness = Harness::builder(Arc::new(NoopJournal)).layer_spawn(seen).build();
+            let mut events = harness.subscribe(cap(64));
+            for _ in 0..ROUNDS {
+                let id = harness.spawn(agent(Done)).execute().await.unwrap().id();
+                loop {
+                    let next = events.next();
+                    let event = tokio::time::timeout(Duration::from_secs(5), next).await.unwrap();
+                    if matches!(&*event.unwrap(), Event::AgentFinished(e) if e.agent == id) {
+                        break;
+                    }
+                }
+                assert!(harness.live_agents().is_empty());
+            }
+        });
+    });
+    let counts = counts.0.lock().unwrap();
+    let wrong = counts.iter().filter(|count| **count != 1).count();
+    assert_eq!(wrong, 0, "of {ROUNDS} spawns while no agent was live, {wrong} counted another");
+}
+
+/// Its finish is lost with the journal, so only its end says that it is over. The spawn is made as
+/// the joiner is woken.
+#[tokio::test]
+async fn a_spawn_made_as_a_join_returns_does_not_count_the_agent() {
+    let memory = Arc::new(MemoryJournal::new());
+    let journal = FaultyJournal::new(&memory, |_, events| {
+        matches!(&*events[0], Event::AgentFinished(_)).then_some(Fault::Fail)
+    });
+    let counts = Arc::new(Counts::default());
+    let harness = Arc::new(Harness::builder(journal).layer_spawn(counts.clone()).build());
+    let gate = Gate::new();
+    let held = gate.clone();
+    let waits = policy(move |_: &mut Session| {
+        let held = held.clone();
+        async move {
+            held.hold().await;
+            Ok(Arc::new(Message::assistant("done")))
+        }
+        .boxed()
+    });
+    let handle = harness.spawn(Agent::new(provider([]), waits)).execute().await.unwrap();
+    let (told, spawned) = oneshot::channel();
+    let spawning = harness.clone();
+    common::run_inline(async move {
+        assert!(matches!(handle.join().await, Err(Error::Journal(_))));
+        let spawned = spawning.spawn(agent(Done)).execute().await;
+        assert!(told.send(spawned.is_ok()).is_ok());
+    });
+    gate.reached().await;
+    gate.open();
+    assert!(spawned.await.unwrap());
+    assert_eq!(*counts.0.lock().unwrap(), [1, 1]);
+}
+
+/// Whoever hears of a model call finds its usage counted.
+#[test]
+fn a_completed_model_call_is_counted_by_the_time_it_is_seen() {
+    const ROUNDS: u64 = 500;
+    common::on_a_thread("counting", || {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let usage = Usage { output_tokens: 1, ..Usage::default() };
+            let harness = Harness::builder(Arc::new(NoopJournal)).build();
+            let mut events = harness.subscribe(cap(64));
+            let calls = policy(move |session: &mut Session| {
+                async move {
+                    for _ in 0..ROUNDS {
+                        let message = Arc::new(Message::assistant("ok"));
+                        let reply = Outcome::new(message, StopReason::EndTurn, usage);
+                        session.append_reply(reply).await?;
+                        session.recv().await?;
+                    }
+                    Ok(Arc::new(Message::assistant("done")))
+                }
+                .boxed()
+            });
+            let agent = Agent::new(provider([]), calls);
+            let handle = harness.spawn(agent).execute().await.unwrap();
+            let me = harness.endpoint();
+            for round in 1..=ROUNDS {
+                loop {
+                    let next = tokio::time::timeout(Duration::from_secs(5), events.next()).await;
+                    if matches!(&*next.unwrap().unwrap(), Event::MessageAppended(_)) {
+                        break;
+                    }
+                }
+                assert_eq!(handle.usage().tokens.output_tokens, round);
+                me.send(handle.id(), text_content("go on")).unwrap();
+            }
+        });
+    });
+}
+
+#[tokio::test]
+async fn the_usage_of_an_appended_reply_counts_though_a_sample_follows_it() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let policy = policy(move |session| {
+        async move {
+            let request = session.build_request().await?;
+            let reply = Arc::new(Message::assistant("made elsewhere"));
+            session.append_reply(Outcome::new(reply, StopReason::EndTurn, tokens(100))).await?;
+            session.sample(request).await?;
+            Ok(Arc::new(Message::assistant("done")))
+        }
+        .boxed()
+    });
+    let agent = Agent::new(provider([Step::text("sampled").usage(tokens(1))]), policy);
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+    let records: Vec<Record> = journal.load(handle.id()).try_collect().await.unwrap();
+    assert_eq!(harness_core::usage(records), handle.usage());
 }

@@ -1,0 +1,70 @@
+{
+  "agents": [
+    {
+      "policy": "Chat",
+      "tools_at_once": 2,
+      "replies": [
+        {
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Spawn": {
+                    "agent": 1,
+                    "lifetime": "call",
+                    "join": 1000
+                  }
+                }
+              ]
+            },
+            {
+              "acts": [
+                {
+                  "Spawn": {
+                    "agent": 1,
+                    "lifetime": "agent",
+                    "join": 10
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "policy": "Chat",
+      "tools_at_once": 1,
+      "replies": [
+        {
+          "wait": 10,
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Wait": 50
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Join": {
+          "agent": 0,
+          "wait": 5000
+        }
+      }
+    ]
+  ]
+}

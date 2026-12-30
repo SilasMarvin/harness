@@ -28,38 +28,44 @@ theorem told (op : U64) (r : core.result.Result io.Outcome io.Error) (f : Small 
 
 /-! ### Stopping what runs -/
 
-theorem abort_samples_loop (s : Slice kernel.Sample) (cause : rules.Cause)
+/-- A sample once what runs is told to stop because of the interrupt `by_`. -/
+def cutBy (by_ : Option Nat) (x : Sample) : Sample :=
+  if !x.cut && !x.ended then { x with cut := true, by_ := by_ } else x
+
+theorem abort_samples_loop (s : Slice kernel.Sample) (cause : rules.Cause) (by_ : Option U64)
     (hl : out.val.length + s.val.length ≤ Usize.max) :
-    ∃ w v, kernel.stop.State.abort_loop ⟨s, 0⟩ cause out (alloc.vec.Vec.new kernel.Sample) =
+    ∃ w v, kernel.stop.State.abort_loop ⟨s, 0⟩ cause out by_ (alloc.vec.Vec.new kernel.Sample) =
         ok (w, v) ∧
       View.effects w = View.effects out ++ ((s.val.map View.sample).filter
         fun x => !x.cut && !x.ended).map (fun x => .abort x.op (History.View.cause cause)) ∧
-      v.val.map View.sample = (s.val.map View.sample).map fun x => { x with cut := true } := by
+      v.val.map View.sample = (s.val.map View.sample).map (cutBy (by_.map (·.val))) := by
   unfold kernel.stop.State.abort_loop
   obtain ⟨⟨w, v⟩, h1, h2, h3, h4, h5⟩ := over_slice
     (fun it (st : alloc.vec.Vec io.Effect × alloc.vec.Vec kernel.Sample) => (it, st.1, st.2)) id
-    (body := fun (it, w, v) => kernel.stop.State.abort_loop.body cause it w v)
+    (body := fun (it, w, v) => kernel.stop.State.abort_loop.body cause by_ it w v)
     (P := fun st l => st.1.val.length + l.length ≤ out.val.length + s.val.length ∧
       st.2.val.length + l.length ≤ s.val.length ∧
       View.effects st.1 ++ ((l.map View.sample).filter fun x => !x.cut && !x.ended).map
           (fun x => .abort x.op (History.View.cause cause)) =
         View.effects out ++ ((s.val.map View.sample).filter fun x => !x.cut && !x.ended).map
           (fun x => .abort x.op (History.View.cause cause)) ∧
-      st.2.val.map View.sample ++ (l.map View.sample).map (fun x => { x with cut := true }) =
-        (s.val.map View.sample).map fun x => { x with cut := true })
+      st.2.val.map View.sample ++ (l.map View.sample).map (cutBy (by_.map (·.val))) =
+        (s.val.map View.sample).map (cutBy (by_.map (·.val))))
     (by intro it st hn _; simp [kernel.stop.State.abort_loop.body, hn])
     (by
       rintro it it' ⟨w, v⟩ x xs hn ⟨h1, h2, h3, h4⟩
       simp only [List.length_cons] at h1 h2
-      obtain ⟨v', h5, h6⟩ := push v { x with cut := true } (by omega)
+      obtain ⟨v', h5, h6⟩ := push v (if !x.cut && !x.ended then
+        { x with cut := true, «by» := by_ } else x) (by omega)
       obtain ⟨w', h7, h8⟩ := push w (.Abort x.op cause) (by omega)
-      cases hc : x.cut <;> cases he : x.ended <;> simp only [hc, he] at h5 h6 <;>
+      cases hc : x.cut <;> cases he : x.ended <;>
+        simp only [hc, he, Bool.not_false, Bool.not_true, Bool.and_true, Bool.and_false,
+          Bool.false_eq_true, ite_true, ite_false] at h5 h6 <;>
       refine ⟨(if !x.cut && !x.ended then w' else w, v'), ?_, ?_, ?_, ?_, ?_⟩ <;>
       first
         | rw [← h3]; simp [View.effects, View.sample, hc, he, h8, h6]; done
-        | rw [← h4]; simp [View.sample, hc, he, h6]; done
-        | try simp only [Bool.not_false, Bool.not_true, Bool.or_true, Bool.or_false] at h5
-          simp [kernel.stop.State.abort_loop.body, hn, hc, he, h7, h5]; done
+        | rw [← h4]; simp [View.sample, cutBy, hc, he, h6]; done
+        | simp [kernel.stop.State.abort_loop.body, hn, hc, he, h7, h5]; done
         | simp [h8, h6, hc, he]; omega)
     (s := s) (st := (out, alloc.vec.Vec.new kernel.Sample)) ⟨by simp, by simp, by simp, by simp⟩
   exact ⟨w, v, h1, by simpa using h4, by simpa using h5⟩
@@ -138,7 +144,7 @@ theorem abort (cause : rules.Cause) (f : Small g out 1) :
         ok (.Call op b1, v)
       | .Dispatch _ _ => ok (g.op, out)
       | .Writing _ => ok (g.op, out)
-      | .Reporting => ok (.Reporting, out)) = ok (o, w) ∧
+      | .Reporting _ => ok (g.op, out)) = ok (o, w) ∧
       View.state past { g with op := o } w =
         (View.state past g out).abortOp (History.View.cause cause) ∧
       w.val.length ≤ out.val.length + 1 ∧ True := by
@@ -152,7 +158,7 @@ theorem abort (cause : rules.Cause) (f : Small g out 1) :
           simp [State.abortOp, View.state, ho, View.effects, h2], by simp [h2], trivial⟩
     | _ => exact ⟨_, out, by simp; rfl, by simp [State.abortOp, View.state, ho], by omega, trivial⟩
   obtain ⟨w2, samples, h7, h8, h9⟩ := abort_samples_loop (out := w) g.samples.deref cause
-    (by rw [deref_val]; omega)
+    (g.interrupt.map (·.op)) (by rw [deref_val]; omega)
   rw [deref_val] at h8 h9
   have hw : w2.val.length ≤ w.val.length + g.samples.val.length := by
     have := congrArg List.length h8
@@ -164,10 +170,16 @@ theorem abort (cause : rules.Cause) (f : Small g out 1) :
     (g := { g with op := o, samples := samples }) cause (by dsimp only; omega)
   refine ⟨g', o', ?_, ?_⟩
   · unfold kernel.stop.State.abort
-    cases ho : g.op <;> simp only [ho] at h3 <;> simp [h3, h7, h10]
+    cases ho : g.op <;> simp only [ho] at h3 <;> cases hi : g.interrupt <;>
+      simp only [hi, Option.map_none, Option.map_some] at h7 h10 <;> simp [h3, h7, h10]
   · rw [h11, State.abort, ← h4]
     congr 1
-    simp [State.abortSamples, State.sayAll, View.state, h8, h9]
+    have hc : (g.interrupt.map (·.op)).map (·.val) =
+        (g.interrupt.map View.interrupt).map (·.op) := by
+      cases g.interrupt <;> rfl
+    simp only [State.abortSamples, State.sayAll, View.state, h8, h9, hc, List.map_append,
+      List.append_assoc]
+    rfl
 
 /-! ### Interrupts -/
 
@@ -207,8 +219,11 @@ theorem forget_interrupts (f : Small g out 0) :
       View.state past g' w = (View.state past g out).forgetInterrupts ∧
       w.val.length = out.val.length + (g.interrupt.map View.interrupt).toList.length +
         g.marks.val.length := by
-  obtain ⟨g1, w, h1, h2, h3, h4⟩ := forget_interrupt (past := past) f
   have hl := f.lists
+  obtain ⟨g1, w, h1, h2, h3, h4⟩ := forget_interrupt (past := past)
+    (g := { g with untold := alloc.vec.Vec.new U64 }) (out := out)
+    ⟨by simp; omega, f.opened, f.starting⟩
+  dsimp only at h4
   have hm : g1.marks = g.marks := by rw [h3]
   obtain ⟨w', h5, h6⟩ := push_slice (fun m : kernel.Mark => io.Effect.Reply m.interrupt.op
       (.Ok .Ignored))
@@ -222,10 +237,30 @@ theorem forget_interrupts (f : Small g out 0) :
   refine ⟨{ g1 with marks := alloc.vec.Vec.new kernel.Mark }, w', ?_, ?_, ?_⟩
   · simp [kernel.stop.State.forget_interrupts, h1, h5]
   · have : (View.state past g out).marks = (View.state past g1 w).marks := by rw [h2]; rfl
+    have hu : ({ (View.state past g out).forgetInterrupt with untold := [] } : State) =
+        View.state past g1 w := by
+      rw [h2]; rfl
     unfold State.forgetInterrupts
-    rw [this, ← h2]
+    rw [this]
+    change _ = ({ ({ (View.state past g out).forgetInterrupt with untold := [] } : State) with
+      marks := [] } : State).sayAll _
+    rw [hu]
     simp [View.state, State.sayAll, View.effects, h6, View.mark, View.interrupt, Function.comp_def]
   · simp [h6, h4, hm]
+
+theorem waits_for_input (g : kernel.State) (out) :
+    kernel.inbox.State.waits_for_input g = ok (View.state past g out).waitsForInput := by
+  have := any_slice (fun x : kernel.Wait => decide (View.receive x.how = .ready))
+    (body := fun it => kernel.inbox.State.waits_for_input_loop.body it)
+    (by intro it hn; simp [kernel.inbox.State.waits_for_input_loop.body, hn])
+    (by intro it it' x hn; cases h : x.how <;>
+          simp [kernel.inbox.State.waits_for_input_loop.body, hn, h]) g.waits.deref
+  unfold State.waitsForInput
+  have e : (fun x : Wait => decide (x.how = .ready)) ∘ View.wait =
+      fun x : kernel.Wait => decide (View.receive x.how = .ready) := by
+    funext x; exact decide_eq_decide.mpr Iff.rfl
+  rw [state_waits, List.any_map, e]
+  simpa [kernel.inbox.State.waits_for_input, kernel.inbox.State.waits_for_input_loop] using this
 
 theorem end_waits (e : io.Error) (hl : out.val.length + g.waits.val.length ≤ Usize.max) :
     Gives past (kernel.inbox.State.end_waits g e out)
@@ -237,14 +272,29 @@ theorem end_waits (e : io.Error) (hl : out.val.length + g.waits.val.length ≤ U
         hp])
     g.waits.deref out (by rwa [deref_val])
   have h5 : kernel.inbox.State.end_waits_loop ⟨g.waits.deref, 0⟩ e out = ok w' := h5
-  exact ⟨{ g with waits := alloc.vec.Vec.new kernel.Wait }, w',
-    by simp [kernel.inbox.State.end_waits, h5], by
-    simp [View.state, State.endWaits, State.sayAll, View.effects, h6, View.wait, Function.comp_def]⟩
+  have h7 := waits_for_input (past := past) g out
+  unfold State.endWaits
+  cases hw : (View.state past g out).waitsForInput <;> rw [hw] at h7
+  · refine ⟨{ g with waits := alloc.vec.Vec.new kernel.Wait }, w',
+      by simp [kernel.inbox.State.end_waits, h5, h7], ?_⟩
+    simp [View.state, State.sayAll, View.effects, h6, View.wait, Function.comp_def]
+  · refine ⟨{ g with
+        waits := alloc.vec.Vec.new kernel.Wait
+        resting := false
+        roused := alloc.vec.Vec.new U64 }, w',
+      by simp [kernel.inbox.State.end_waits, h5, h7, kernel.inbox.State.wake], ?_⟩
+    simp [View.state, State.sayAll, State.wake, View.effects, h6, View.wait, Function.comp_def]
 
 theorem close_inbox (f : Small g out 0) :
     Gives past (kernel.inbox.State.close_inbox g out) (View.state past g out).closeInbox := by
   have := f.lists
-  exact end_waits (g := { g with inbox_closed := true }) .Closed (by dsimp only; omega)
+  unfold kernel.inbox.State.close_inbox State.closeInbox
+  cases h : g.inbox_closed with
+  | true => exact ⟨g, out, by simp, by simp [h]⟩
+  | false =>
+    obtain ⟨g', w, h1, h2⟩ := end_waits (past := past) (g := { g with inbox_closed := true })
+      (out := out) .Closed (by dsimp only; omega)
+    exact ⟨g', w, by simpa using h1, by simp only [state_inboxClosed, h]; exact h2⟩
 
 theorem over (journaled : Bool) (f : Small g out 1) :
     Gives past (kernel.write.State.over g journaled out)
@@ -353,15 +403,23 @@ theorem stopped (cause : rules.Cause) (f : Fit past (View.state past g out) none
       exact .stop rfl hf (by simp [hc.1]) (by simpa using hc.2.1) (by simpa using hc.2.2)
     have f0 := Fit.acts (k := 3) f a0.one
     obtain ⟨g1, o1, h3, h4⟩ := abort (past := past) cause (f0.small.le (by omega))
-    have f1 := f0.free (State.walk_abort (i := .deliver) (History.View.cause cause))
+    have f1 := f0.free
+      (State.walk_abort (i := .deliver) (cause := History.View.cause cause) (.inl rfl))
     rw [← h4] at f1
+    have c1 : (View.state past g1 o1).canBeInterrupted = false := by
+      rw [h4]
+      have : ((View.state past { g with stop := some cause } w).abort
+          (History.View.cause cause)).stop = some (History.View.cause cause) :=
+        (State.abort_same _).2.2.2
+      simp [State.canBeInterrupted, this]
     obtain ⟨g2, o2, h5, h6, -⟩ := forget_interrupts (past := past) (f1.small.le (by omega))
-    have f2 := f1.free (Act.forgetInterrupts (i := .deliver)).one
+    have f2 := f1.free (Act.forgetInterrupts (i := .deliver) c1).one
     rw [← h6] at f2
     have l2 := f2.small.lists
     obtain ⟨g3, o3, h7, h8⟩ := end_waits (past := past) (g := g2) (out := o2) (.Stopped cause)
       (by omega)
-    have f3 := f2.free (Act.endWaits (i := .deliver) (.stopped (History.View.cause cause))).one
+    have f3 := f2.free (Act.endWaits (i := .deliver) (.stopped (History.View.cause cause))
+      (by rw [h6]; exact c1) rfl).one
     rw [View.error.eq_2] at h8
     rw [← h8] at f3
     have hm : (((({ View.state past g out with stop := some (History.View.cause cause) } :

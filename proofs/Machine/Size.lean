@@ -108,7 +108,7 @@ namespace State
 variable {i : Input} {n m : Nat} {s s' : State} {h h' : Option Held}
   {K : Nat → Prop}
 
-theorem load_acts (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (g : Good s) (a : Acts i n m s h s' h') :
+theorem load_acts (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (g : Fair s) (a : Acts i n m s h s' h') :
     s'.load κ h' ≤ s.load κ h + n + 8 * κ * m := by
   induction a with
   | refl => omega
@@ -163,18 +163,17 @@ theorem _root_.Machine.Acts.returns (a : Acts i n m s h s' h') :
 /-- A step takes one input and returns effects. -/
 theorem step_log (g : Good s) (c : i.Counted) :
     ∃ es, (s.step i).log = s.log ++ .input i :: es ∧ ∀ e ∈ es, e.isEffect := by
-  rcases step_eq s i with ⟨-, h⟩ | ⟨-, h⟩ <;> rw [h]
+  rcases step_eq s i with ⟨-, h⟩ | ⟨fresh, h⟩ <;> rw [h]
   · exact ⟨[.effect (.refused .usedTicket)], by simp [State.say], by simp [Event.isEffect]⟩
   · have t : ∃ es, ((s.arrive i).take i).log = (s.arrive i).log ++ es ∧ ∀ e ∈ es, e.isEffect := by
-      rcases walk_take (i := i) (g.sound.arrive _ _ : Sound (s.arrive i))
-        (by simp [State.arrive, Fresh]) with ⟨-, a⟩ | ⟨u, h, n, m, a, -, -, -, b⟩
+      rcases g.walk fresh with ⟨-, a⟩ | ⟨u, h, n, m, a, -, -, -, b⟩
       · exact a.returns
       · obtain ⟨es, h1, h2⟩ := a.returns
         obtain ⟨es', h3, h4⟩ := b.returns
         exact ⟨es ++ es', (h3.trans (congrArg (· ++ es') h1)).trans (List.append_assoc ..),
             by grind⟩
     obtain ⟨es, h1, h2⟩ := t
-    obtain ⟨es', h3, h4⟩ := (walk_settle (g.take c)).returns
+    obtain ⟨es', h3, h4⟩ := (walk_settle (g.take c fresh)).returns
     exact ⟨es ++ es', by rw [h3, h1]; simp [State.arrive], by grind⟩
 
 theorem effects_only {es : List Event} (h : ∀ e ∈ es, e.isEffect) :
@@ -234,20 +233,19 @@ theorem Kept.step (k : Kept s) (c : i.Counted) : Kept (s.step i) := by
     exact (k.known.mono fun id h => List.mem_append_left _ h).step k.good c
       fun id h => List.mem_append_right _ h
   · generalize size (s.step i).log + 1 = N at *
-    rcases step_eq s i with ⟨-, h⟩ | ⟨-, h⟩ <;> rw [h]
+    rcases step_eq s i with ⟨-, h⟩ | ⟨fresh, h⟩ <;> rw [h]
     · exact k0
     · have ka : (s.arrive i).Seeded N := k0
       have kt : ((s.arrive i).take i).Seeded N := by
-        rcases walk_take (i := i) (k.good.sound.arrive _ _ : Sound (s.arrive i))
-          (by simp [State.arrive, Fresh]) with ⟨-, a⟩ | ⟨u, h, n, m, a, -, -, -, b⟩
+        rcases k.good.walk fresh with ⟨-, a⟩ | ⟨u, h, n, m, a, -, -, -, b⟩
         · exact ka.acts a hi
         · exact (ka.acts a.one hi).acts b hi
-      exact kt.acts (walk_settle (k.good.take c)) (by simp)
+      exact kt.acts (walk_settle (k.good.take c fresh)) (by simp)
   · rw [ht]
     have hk := k.load
     have hh : State.held i.held ≤ 3 := by unfold State.held; split <;> omega
     have hw := logLoad_append 0 s.log
-    rcases step_eq s i with ⟨-, h⟩ | ⟨-, h⟩ <;> rw [h]
+    rcases step_eq s i with ⟨-, h⟩ | ⟨fresh, h⟩ <;> rw [h]
     · simp only [State.load, State.say, logLoad_append, logLoad_cons, logLoad_nil, Event.load]
         at hk ⊢
       omega
@@ -258,14 +256,15 @@ theorem Kept.step (k : Kept s) (c : i.Counted) : Kept (s.step i) := by
         omega
       have ks : Sound (s.arrive i) := k.good.sound.arrive _ _
       have kt : ((s.arrive i).take i).load 0 none ≤ (s.arrive i).load 0 i.held + 12 := by
-        rcases walk_take (i := i) ks (by simp [State.arrive, Fresh]) with
+        rcases k.good.walk fresh with
           ⟨hw, a⟩ | ⟨u, h, n, m, a, -, hu, hn, b⟩
-        · have := load_acts 0 (.inl rfl) (k.good.arrive c hw) a
+        · have := load_acts 0 (.inl rfl) (k.good.arrive c fresh hw).toFair a
           omega
         · have h1 := load_act 0 (.inl rfl) ks k.good.distinct a
-          have h2 := load_acts 0 (.inl rfl) (k.good.first c a hu) b
+          have h2 := load_acts 0 (.inl rfl) (k.good.first c fresh a hu) b
           omega
-      have := load_acts 0 (.inl rfl) (k.good.take c) (walk_settle (k.good.take c))
+      have := load_acts 0 (.inl rfl) (k.good.take c fresh).toFair
+        (walk_settle (k.good.take c fresh))
       omega
 
 /-- With inputs of the size `size`, a step that takes `i` has room for `26 * size`. -/
@@ -318,7 +317,9 @@ theorem Kept.room (k : Kept s) (c : i.Counted) :
   have h6 := uses_le s.log
   have h7 := i.uses_le
   have h8 : logLoad 1 s.log = s.log.length := logLoad_one _
-  unfold State.load at h5 ⊢
+  have h9 : s.load 1 none ≤ s.load 0 none + s.log.length + callsLoad s.history.opened s.calls := by
+    simp only [State.load, h8, Nat.one_mul, Nat.zero_mul]
+    omega
   omega
 
 end State

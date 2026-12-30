@@ -22,9 +22,11 @@ sends `Input::Drop`.
 |---|---|
 | Spawn | sends `Spawn` from a task the runtime owns, and starts the policy on the reply |
 | Resume | reads the journal and sends `Resume`; answers each `Recover` once the tool has recovered or given up; appends the first `Write` as a claim, see below |
-| `push`, `checkpoint_context` | sends `Begin` and awaits the reply |
+| `push` | sends `Begin` and awaits the reply |
+| `checkpoint_context` | sends `Begin` with an empty push until one is answered at once, so that nothing is changing the history, then in the same lock compares the history with the one the policy saw and sends `Begin` with the checkpoint |
 | `build_request`, `call`, `sample` | sends `Begin`; on `Run`, runs the middleware chain in the same future until it ends or `Abort` stops it; sends `ContextEnded` or `ModelEnded` and awaits the reply |
 | `dispatch` | sends `Begin` and awaits the reply, while each `StartCall` runs as a task and ends with `CallEnded` |
+| `step` | does what `call` does, but with `Step`, then in the same poll what `dispatch` does |
 | `recv` | sends `Receive` with `Ready`, awaits the reply, then sends `Take` in the same poll |
 | `try_recv` | sends `Receive` with `Take`, which replies at once |
 | `wait_for_delivery` | sends `Receive` with `Ready` for the policy, with `Peek` for a tool |
@@ -79,12 +81,25 @@ Operations:
 Stops and interrupts:
 
 - The first cause is recorded before anything is told to stop, and everything is told that one.
-- Work begins when the policy takes a delivery or starts an operation after waiting for input, and
-  ends when it next waits for input with no operation in progress. An interrupt belongs to the work
-  it finds, or to the one that will serve its delivery.
-- An interrupt is answered once. `Reported`: every open call is answered, and the note and the
-  interrupt are journaled, in one write, and only then does an operation report it. `Ignored`: there
-  was no work, it was already interrupted, or it ended first.
+- Work ends when the report of its interrupt is queued, or when the policy waits for input
+  (`Receive` with `Ready`) with no operation in progress. The deliveries taken by then are served.
+  A step counts as one operation: from its `Step` until its dispatch ends, or until it is dropped.
+  After a `Call` the policy is free to wait, as for an approval, before it dispatches.
+  Such a wait forgets a pending interrupt, but for one that finds the inbox closed: it reports the
+  interrupt instead, once a dropped operation has settled.
+- The agent then rests, and an interrupt finds no work, until the policy takes a delivery or begins
+  an operation. Without either it rests no longer once its wait is answered `Closed`, or the last of
+  its waits is dropped before it returned. A wait that finds a delivery queued takes the place of
+  those told before it.
+- An interrupt belongs to the work it finds, or to the one that will serve its delivery. It is
+  answered once. `Reported`: every open call is answered, and the note and the interrupt are
+  journaled, in one write, and only then does an operation learn of it. `Ignored`: there was no
+  work, it was already interrupted, it ended first, or a write failed before the report was durable.
+- A further `Interrupt` is ignored from the time one is accepted until someone was told of it, or
+  everyone who was to be told was dropped: the operations that wait for the report, and the samples
+  it cut that have not ended. `InterruptDelivery` of a delivery taken since the report was queued is
+  not, as it belongs to the work that follows.
+- A sample learns of the interrupt that cut it, and of no other.
 - A stop, a failed write or the return of the policy answers at once every interrupt whose report is
   not already queued.
 - Cancels and interrupts answer parked calls. A shutdown, a finish and a dropped dispatch leave them

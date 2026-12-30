@@ -948,11 +948,7 @@ async fn json_nested_too_deep_is_an_error_the_program_can_catch() -> Result<()> 
             "return typeof await tools.nests({levels: N});",
             "result nests more than 127 levels deep",
         ),
-        (
-            128,
-            "return await tools.nests({levels: N, fail: true});",
-            "failure value nests more than 127",
-        ),
+        (128, "return await tools.nests({levels: N, fail: true});", "error nests more than 127"),
         (126, "return typeof await tools.nests({deep: nest(N)});", "object"),
         (127, "return typeof await tools.nests({deep: nest(N)});", "arguments are not valid JSON"),
         (5000, "return typeof await tools.nests({deep: nest(N)});", "call stack exhausted"),
@@ -1083,4 +1079,131 @@ async fn positions_on_the_first_line_count_from_the_start_of_the_program() -> Re
         );
     }
     Ok(())
+}
+
+/// Returns the value it was built with, or fails with it when the input says so, and keeps every
+/// input it gets.
+struct Echoes {
+    value: Value,
+    inputs: Mutex<Vec<Value>>,
+}
+
+#[async_trait]
+impl DynTool for Echoes {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "echoes".into(),
+            description: "Return a value, or take one".into(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    fn output_schema(&self) -> Value {
+        json!({"type": "object", "properties": {"id": {"type": "integer", "format": "uint64"}}})
+    }
+
+    async fn invoke(&self, input: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        let fails = input.get("fail").is_some();
+        self.inputs.lock().unwrap().push(input);
+        let value = ToolValue::Json(self.value.clone());
+        if fails { Err(ToolError::Failed(value)) } else { Ok(value) }
+    }
+}
+
+/// Runs `source` with a tool that returns `value`. Returns its output or error, and the inputs the
+/// tool got.
+async fn echoed(value: Value, source: &str) -> (Result<String, String>, Vec<Value>) {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let vm = Arc::new(Vm::new(VmLimits::default()).unwrap());
+    let tool = Arc::new(Echoes { value, inputs: Mutex::default() });
+    let code = common::code_tool(vm, vec![tool.clone()]).build().unwrap();
+    let result = code.invoke(json!({ "source": source }), Cx::for_test(&harness)).await;
+    harness.shutdown().await;
+    let inputs = std::mem::take(&mut *tool.inputs.lock().unwrap());
+    let result = result.map(|value| common::body(&value));
+    (result.map_err(|error| error.to_string()), inputs)
+}
+
+/// JavaScript cuts strings between UTF-16 units, so cutting text to a length can halve an emoji.
+#[tokio::test]
+async fn text_cut_inside_an_emoji_is_still_added_to_the_output() {
+    let cut = "'ab\u{1F600}cd'.slice(0, 3)";
+    for (source, expected) in [
+        (format!("text({cut});"), "ab\u{FFFD}"),
+        (format!("console.log({cut});"), "ab\u{FFFD}"),
+        (format!("return {cut};"), "ab\u{FFFD}"),
+        (format!("return {{summary: {cut}}};"), "{\"summary\":\"ab\u{FFFD}\"}"),
+        (format!("return {{[{cut}]: 1}};"), "{\"ab\u{FFFD}\":1}"),
+        // The low half, and halves in the wrong order.
+        ("return '\u{1F600}'.slice(1) + '\u{1F600}'.slice(0, 1);".into(), "\u{FFFD}\u{FFFD}"),
+        // Text that only looks like an escape, whole pairs, and an escape after a backslash.
+        (
+            "return {t: '\\\\ud83d \u{1F600}' + '\\\\' + '\\ud83d'};".into(),
+            "{\"t\":\"\\\\ud83d \u{1F600}\\\\\u{FFFD}\"}",
+        ),
+    ] {
+        let (result, _) = echoed(json!(null), &source).await;
+        let output = result.unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert!(output.contains(expected), "{source}: {output}");
+    }
+    for source in [format!("throw new Error({cut});"), format!("throw {cut};")] {
+        let (result, _) = echoed(json!(null), &source).await;
+        let error = result.unwrap_err();
+        assert!(error.contains("ab\u{FFFD}"), "{source}: {error}");
+    }
+    let (result, _) = echoed(json!(null), &format!("await callTool({cut}, {{}});")).await;
+    let error = result.unwrap_err();
+    assert!(error.contains("unknown tool: ab"), "{error}");
+}
+
+#[tokio::test]
+async fn text_cut_inside_an_emoji_is_still_an_argument() {
+    let source = "await tools.echoes({text: 'ab\u{1F600}cd'.slice(0, 3)}); return 'done';";
+    let (result, inputs) = echoed(json!(null), source).await;
+    result.unwrap();
+    assert_eq!(inputs, [json!({"text": "ab\u{FFFD}"})]);
+}
+
+#[tokio::test]
+async fn an_id_from_one_call_is_the_same_id_in_the_next() {
+    let ids = [json!(9_007_199_254_740_993_u64), json!(u64::MAX), json!(i64::MIN)];
+    for id in ids {
+        let value = json!({"id": id, "all": [{"id": id}], "near": 1.5, "far": 1e300, "n": 7});
+        let source = "const {id, all, near, far, n} = await tools.echoes({});
+            const failed = await tools.echoes({fail: 1}).catch(e => e.value);
+            await tools.echoes({id, all, failed: failed.id});
+            text(id); console.log({id}); text(JSON.stringify([id]));
+            return [typeof id, typeof near, typeof far, typeof n, id];";
+        let (result, inputs) = echoed(value, source).await;
+        let output = result.unwrap_or_else(|error| panic!("{id}: {error}"));
+        assert_eq!(inputs[2], json!({"id": id, "all": [{"id": id}], "failed": id}));
+        for shown in [
+            format!("\n{id}\n"),
+            format!("{{\"id\":{id}}}"),
+            format!("[{id}]"),
+            format!(r#"["bigint","number","number","number",{id}]"#),
+        ] {
+            assert!(output.contains(&shown), "{id}: {output}");
+        }
+    }
+    let safe = json!({"id": 9_007_199_254_740_991_u64, "least": -9_007_199_254_740_991_i64});
+    let (result, _) =
+        echoed(safe, "const r = await tools.echoes({}); return typeof r.id + typeof r.least;")
+            .await;
+    assert!(result.unwrap().contains("numbernumber"));
+}
+
+#[tokio::test]
+async fn an_integer_that_would_be_rounded_is_refused_loudly() {
+    let id = json!({"id": 9_007_199_254_740_993_u64});
+    for (source, expected) in [
+        ("const {id} = await tools.echoes({}); return id + 1;", "TypeError"),
+        ("await tools.echoes({id: 2n ** 64n});", "18446744073709551616 is not a 64-bit integer"),
+        ("await tools.echoes({id: -(2n ** 63n) - 1n});", "is not a 64-bit integer"),
+    ] {
+        let (result, inputs) = echoed(id.clone(), source).await;
+        let error = result.unwrap_err();
+        assert!(error.contains(expected), "{source}: {error}");
+        assert!(inputs.iter().all(|input| input.get("id").is_none()), "{inputs:?}");
+    }
 }

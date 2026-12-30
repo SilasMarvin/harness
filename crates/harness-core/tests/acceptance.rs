@@ -221,10 +221,7 @@ async fn tool_input_that_is_not_an_object_is_rejected_with_the_raw_arguments() {
         harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
         let (text, is_error) = last_tool_result(&provider);
         assert!(is_error, "{raw}");
-        assert_eq!(
-            text,
-            format!("invalid tool arguments: expected a JSON object, got: {expected}")
-        );
+        assert_eq!(text, format!("invalid arguments: expected a JSON object, got: {expected}"));
         harness.shutdown().await;
     }
 }

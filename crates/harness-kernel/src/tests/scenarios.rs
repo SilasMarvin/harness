@@ -166,6 +166,20 @@ fn a_late_end_of_a_call_whose_id_is_used_again_answers_nothing() {
 }
 
 #[test]
+fn the_next_call_starts_as_one_ends_and_in_the_order_they_are_open() {
+    let mut state = running(false, vec![assistant(&[3, 1, 2])]);
+    let start = |call| Effect::StartCall { dispatch: 2, call };
+    assert_eq!(step(&mut state, begin(2, Request::Dispatch { max: 1 })), [start(3)]);
+    let answer = Effect::Write(vec![result(3, Source::Returned { dispatch: 2, call: 3 })]);
+    let effects = step(&mut state, returned(2, 3));
+    assert!(effects.contains(&start(1)), "its write is still in progress: {effects:?}");
+    assert!(effects.contains(&answer) && effects.len() == 2, "{effects:?}");
+    assert_eq!(step(&mut state, DURABLE), []);
+    let effects = step(&mut state, returned(2, 1));
+    assert!(effects.contains(&start(2)) && effects.len() == 2, "{effects:?}");
+}
+
+#[test]
 fn a_shutdown_leaves_a_parked_call_open_whatever_it_then_returns() {
     let mut state = dispatching(true);
     let parked = vec![Item { entry: Entry::Parked(1), source: Source::Agent }];
@@ -302,4 +316,353 @@ fn an_agent_whose_last_result_cannot_be_written_still_finishes() {
     state.spoil_queue();
     assert_eq!(step(&mut state, DURABLE), [Effect::Write(vec![finish(None)])]);
     assert_eq!(step(&mut state, DURABLE), [Effect::Over { journaled: true }]);
+}
+
+fn interrupt(op: u64) -> Input {
+    Input::Interrupt { op, note: None }
+}
+
+fn interrupt_delivery(op: u64, delivery: u64) -> Input {
+    Input::InterruptDelivery { op, delivery, note: None }
+}
+
+fn receive(op: u64, how: Receive) -> Input {
+    Input::Receive { op, how }
+}
+
+/// The report of the interrupt with this ticket, which left no call open.
+fn report(interrupt: u64) -> Effect {
+    let source = Source::Interrupt(interrupt);
+    Effect::Write(vec![Item { entry: Entry::Interrupted { note: false }, source }])
+}
+
+const IGNORED: Reply = Ok(Outcome::Ignored);
+const REPORTED: Reply = Ok(Outcome::Reported);
+const INTERRUPTED: Reply = Err(Error::Interrupted);
+const READY: Reply = Ok(Outcome::Ready);
+const CUT_OFF: Effect = Effect::Abort { op: 2, cause: Cause::Cancelled };
+
+/// Feed inputs one at a time, each with the effects it must have.
+fn expect(state: &mut State, script: impl IntoIterator<Item = (Input, Vec<Effect>)>) {
+    for (at, (input, effects)) in script.into_iter().enumerate() {
+        assert_eq!(step(state, input.clone()), effects, "input {at}, {input:?}");
+    }
+}
+
+#[test]
+fn a_wait_on_a_closed_inbox_ends_the_work_on_the_delivery_before() {
+    let mut state = running(false, vec![user()]);
+    let script = [
+        (Input::Deliver, vec![Effect::Queued(1)]),
+        (Input::Deliver, vec![Effect::Queued(2)]),
+        (Input::CloseInbox, vec![]),
+        (receive(2, Receive::Take), vec![reply(2, Ok(Outcome::Took(1)))]),
+        (receive(3, Receive::Ready), vec![reply(3, READY)]),
+        (receive(4, Receive::Take), vec![reply(4, Ok(Outcome::Took(2)))]),
+        (interrupt_delivery(5, 1), vec![reply(5, IGNORED)]),
+        (begin(6, Request::Call), vec![Effect::Run(6)]),
+        (interrupt_delivery(7, 2), vec![Effect::Abort { op: 6, cause: Cause::Cancelled }]),
+    ];
+    expect(&mut state, script);
+}
+
+#[test]
+fn waits_on_a_closed_inbox_report_an_interrupt_once_a_dropped_push_settles() {
+    let mut state = running(false, vec![user()]);
+    let push = begin(2, Request::Push(vec![user()]));
+    let given = Entry::Message { message: user(), reply: false };
+    let pushed = vec![Item { entry: given, source: Source::Given(2) }];
+    let told = [reply(4, REPORTED), reply(5, INTERRUPTED), reply(6, INTERRUPTED), Effect::Run(7)];
+    let script = [
+        (Input::Deliver, vec![Effect::Queued(1)]),
+        (push, vec![Effect::Write(pushed)]),
+        (Input::Drop(2), vec![reply(2, Err(Error::Dropped))]),
+        (Input::CloseInbox, vec![]),
+        (interrupt(4), vec![]),
+        (receive(5, Receive::Ready), vec![]),
+        (receive(6, Receive::Ready), vec![]),
+        // Closing it again does not end them.
+        (Input::CloseInbox, vec![]),
+        (begin(7, Request::Call), vec![]),
+        (DURABLE, vec![report(4)]),
+        (DURABLE, told.to_vec()),
+    ];
+    expect(&mut state, script);
+}
+
+#[test]
+fn an_operation_reports_the_interrupt_that_a_wait_beside_it_finds() {
+    let mut state = running(false, vec![user()]);
+    let script = [
+        (Input::Deliver, vec![Effect::Queued(1)]),
+        (Input::CloseInbox, vec![]),
+        (begin(2, Request::Call), vec![Effect::Run(2)]),
+        (interrupt(3), vec![CUT_OFF]),
+        (receive(4, Receive::Ready), vec![reply(4, READY)]),
+        (Input::ModelEnded { op: 2, reply: None, text: false }, vec![report(3)]),
+        (DURABLE, vec![reply(3, REPORTED), reply(2, INTERRUPTED)]),
+    ];
+    expect(&mut state, script);
+}
+
+/// An agent whose policy waits for a delivery beside `request`, ticket 2, which has replied with
+/// call 1 open.
+fn landed(request: Request) -> State {
+    let mut state = running(false, vec![user()]);
+    let asked = Input::ModelEnded { op: 2, reply: Some(assistant(&[1])), text: false };
+    feed(&mut state, [begin(2, request), receive(3, Receive::Ready), asked]);
+    assert_eq!(step(&mut state, DURABLE), [reply(2, DONE)]);
+    state
+}
+
+#[test]
+fn a_policy_is_at_work_between_a_steps_reply_and_its_dispatch() {
+    let mut state = landed(Request::Step);
+    assert!(!state.is_waiting());
+    let source = Source::Interrupt(4);
+    let mark = Item { entry: Entry::Interrupted { note: false }, source };
+    let script = [
+        (interrupt(4), vec![]),
+        (
+            begin(5, Request::Dispatch { max: 1 }),
+            vec![Effect::Write(vec![result(1, Source::Cancelled), mark])],
+        ),
+        (DURABLE, vec![reply(4, REPORTED), reply(5, INTERRUPTED)]),
+    ];
+    expect(&mut state, script);
+    assert!(state.is_waiting());
+}
+
+#[test]
+fn a_policy_that_waits_after_a_call_rests_though_its_reply_left_calls_open() {
+    let mut state = landed(Request::Call);
+    assert!(state.is_waiting());
+    expect(&mut state, [(interrupt(4), vec![reply(4, IGNORED)])]);
+}
+
+#[test]
+fn a_step_dropped_with_its_reply_unseen_is_work_no_more() {
+    let mut state = landed(Request::Step);
+    let answer = result(1, Source::Cancelled);
+    let script = [
+        (Input::Drop(2), vec![Effect::Write(vec![answer])]),
+        (interrupt(4), vec![reply(4, IGNORED)]),
+    ];
+    expect(&mut state, script);
+    assert!(state.is_waiting());
+}
+
+/// The report of interrupt 4 is being written for call 2, which was interrupted while it served
+/// delivery 1. Two more are queued.
+fn reporting() -> State {
+    let mut state = running(false, vec![user()]);
+    feed(&mut state, [Input::Deliver, Input::Deliver, Input::Deliver]);
+    let script = [
+        (receive(2, Receive::Take), vec![reply(2, Ok(Outcome::Took(1)))]),
+        (begin(3, Request::Call), vec![Effect::Run(3)]),
+        (interrupt(4), vec![Effect::Abort { op: 3, cause: Cause::Cancelled }]),
+        (interrupt_delivery(5, 1), vec![reply(5, IGNORED)]),
+        (Input::ModelEnded { op: 3, reply: None, text: false }, vec![report(4)]),
+        (interrupt_delivery(6, 1), vec![reply(6, IGNORED)]),
+        (interrupt(7), vec![reply(7, IGNORED)]),
+    ];
+    expect(&mut state, script);
+    state
+}
+
+#[test]
+fn an_interrupt_ends_the_work_it_found_once_and_the_next_belongs_to_what_follows() {
+    let mut state = reporting();
+    let script = [
+        (DURABLE, vec![reply(4, REPORTED), reply(3, INTERRUPTED)]),
+        (interrupt_delivery(8, 1), vec![reply(8, IGNORED)]),
+        (interrupt(9), vec![]),
+        (begin(10, Request::Call), vec![report(9)]),
+        (DURABLE, vec![reply(9, REPORTED), reply(10, INTERRUPTED)]),
+    ];
+    expect(&mut state, script);
+}
+
+#[test]
+fn a_delivery_taken_after_everyone_to_be_told_was_dropped_is_not_served() {
+    let mut state = reporting();
+    let script = [
+        (Input::Drop(3), vec![reply(3, Err(Error::Dropped))]),
+        (receive(8, Receive::Take), vec![reply(8, Ok(Outcome::Took(2)))]),
+        (DURABLE, vec![reply(4, REPORTED)]),
+        (interrupt_delivery(9, 1), vec![reply(9, IGNORED)]),
+        (interrupt_delivery(10, 2), vec![]),
+        (begin(11, Request::Call), vec![report(10)]),
+    ];
+    expect(&mut state, script);
+}
+
+#[test]
+fn a_delivery_taken_during_a_report_is_interrupted_by_name_for_the_work_that_follows() {
+    for marked in [false, true] {
+        let mut state = reporting();
+        let took = reply(9, Ok(Outcome::Took(2)));
+        let by_name = (interrupt_delivery(if marked { 8 } else { 10 }, 2), vec![]);
+        let take = (receive(9, Receive::Take), vec![took]);
+        let (first, second) = if marked { (by_name, take) } else { (take, by_name) };
+        let pending = if marked { 8 } else { 10 };
+        let script = [
+            first,
+            second,
+            (interrupt(11), vec![reply(11, IGNORED)]),
+            (interrupt_delivery(12, 2), vec![reply(12, IGNORED)]),
+            (DURABLE, vec![reply(4, REPORTED), reply(3, INTERRUPTED)]),
+            (interrupt(13), vec![reply(13, IGNORED)]),
+            (begin(14, Request::Call), vec![report(pending)]),
+        ];
+        expect(&mut state, script);
+    }
+}
+
+/// Samples 2 and 3, which interrupt 4 cut. The first has ended, and its report is being written.
+fn sampling() -> State {
+    let mut state = running(false, vec![user()]);
+    let cut = |op| Effect::Abort { op, cause: Cause::Cancelled };
+    let script = [
+        (begin(2, Request::Sample), vec![Effect::Run(2)]),
+        (begin(3, Request::Sample), vec![Effect::Run(3)]),
+        (interrupt(4), vec![cut(2), cut(3)]),
+        (ended(2), vec![report(4)]),
+    ];
+    expect(&mut state, script);
+    state
+}
+
+fn ended(op: u64) -> Input {
+    Input::ModelEnded { op, reply: None, text: false }
+}
+
+#[test]
+fn a_cut_sample_is_to_be_told_until_it_ends() {
+    let dropped = || (Input::Drop(2), vec![reply(2, Err(Error::Dropped))]);
+    let again = |op| (interrupt(op), vec![reply(op, IGNORED)]);
+    let durable = |told: &[Effect]| {
+        let mut effects = vec![reply(4, REPORTED)];
+        effects.extend_from_slice(told);
+        (DURABLE, effects)
+    };
+    let last = reply(3, INTERRUPTED);
+    let before =
+        [dropped(), again(5), (ended(3), vec![]), again(6), durable(std::slice::from_ref(&last))];
+    let after = [dropped(), durable(&[]), again(5), (ended(3), vec![last]), (interrupt(6), vec![])];
+    expect(&mut sampling(), before);
+    expect(&mut sampling(), after);
+    let gone = (Input::Drop(3), vec![reply(3, Err(Error::Dropped))]);
+    expect(&mut sampling(), [dropped(), gone, (interrupt(5), vec![])]);
+}
+
+#[test]
+fn a_cut_sample_learns_of_the_interrupt_that_cut_it_alone() {
+    let mut state = sampling();
+    let cut = Effect::Abort { op: 5, cause: Cause::Cancelled };
+    let script = [
+        (DURABLE, vec![reply(4, REPORTED), reply(2, INTERRUPTED)]),
+        (begin(5, Request::Sample), vec![Effect::Run(5)]),
+        (interrupt(6), vec![cut]),
+        (ended(5), vec![report(6)]),
+        (ended(3), vec![reply(3, INTERRUPTED)]),
+        (interrupt(7), vec![reply(7, IGNORED)]),
+        (DURABLE, vec![reply(6, REPORTED), reply(5, INTERRUPTED)]),
+    ];
+    expect(&mut state, script);
+
+    // As it does while the later one is pending.
+    let mut state = sampling();
+    let script = [
+        (DURABLE, vec![reply(4, REPORTED), reply(2, INTERRUPTED)]),
+        (interrupt(5), vec![]),
+        (ended(3), vec![reply(3, INTERRUPTED)]),
+        (begin(6, Request::Call), vec![report(5)]),
+    ];
+    expect(&mut state, script);
+}
+
+#[test]
+fn the_first_cut_sample_told_ends_the_telling() {
+    let mut state = running(false, vec![user()]);
+    let start = [2, 3, 4].map(|op| begin(op, Request::Sample));
+    feed(&mut state, start);
+    feed(&mut state, [interrupt(5), ended(2), Input::Drop(2), DURABLE]);
+    let script = [
+        (interrupt(6), vec![reply(6, IGNORED)]),
+        (ended(3), vec![reply(3, INTERRUPTED)]),
+        (interrupt(7), vec![]),
+        (ended(4), vec![reply(4, INTERRUPTED)]),
+        (begin(8, Request::Call), vec![report(7)]),
+    ];
+    expect(&mut state, script);
+}
+
+#[test]
+fn an_interrupt_counts_once_the_wait_for_input_is_over() {
+    let waits = || (receive(2, Receive::Ready), vec![]);
+    let dropped = || (Input::Drop(2), vec![reply(2, Err(Error::Dropped))]);
+    let early = || (interrupt(3), vec![reply(3, IGNORED)]);
+    let delivered = || (Input::Deliver, vec![Effect::Queued(1), reply(2, READY)]);
+    let closed = |told: Vec<Effect>| (Input::CloseInbox, told);
+    let ways = [
+        vec![waits(), early(), dropped()],
+        vec![waits(), delivered(), early(), (Input::Drop(2), vec![])],
+        vec![waits(), early(), closed(vec![reply(2, Err(Error::Closed))])],
+        vec![closed(vec![]), (receive(2, Receive::Ready), vec![reply(2, Err(Error::Closed))])],
+    ];
+    for way in ways {
+        let mut state = running(false, vec![user()]);
+        expect(&mut state, way);
+        let script = [(interrupt(4), vec![]), (begin(5, Request::Call), vec![report(4)])];
+        expect(&mut state, script);
+    }
+}
+
+#[test]
+fn the_agent_rests_while_a_wait_is_left() {
+    let mut state = running(false, vec![user()]);
+    let script = [
+        (receive(2, Receive::Ready), vec![]),
+        (receive(3, Receive::Ready), vec![]),
+        (Input::Drop(2), vec![reply(2, Err(Error::Dropped))]),
+        (interrupt(4), vec![reply(4, IGNORED)]),
+        (receive(5, Receive::Ready), vec![]),
+        (Input::Deliver, vec![Effect::Queued(1), reply(3, READY), reply(5, READY)]),
+        (Input::Drop(3), vec![]),
+        (interrupt(6), vec![reply(6, IGNORED)]),
+        (Input::Drop(5), vec![]),
+        (interrupt(7), vec![]),
+        // A new wait drops it, as the inbox is open.
+        (receive(8, Receive::Ready), vec![reply(7, IGNORED), reply(8, READY)]),
+    ];
+    expect(&mut state, script);
+}
+
+#[test]
+fn a_policy_that_waits_again_and_again_rests_with_its_last_wait() {
+    let mut state = running(false, vec![user()]);
+    step(&mut state, Input::Deliver);
+    for op in 2..10 {
+        assert_eq!(step(&mut state, receive(op, Receive::Ready)), [reply(op, READY)]);
+    }
+    let script = [
+        (Input::Drop(2), vec![]),
+        (interrupt(10), vec![reply(10, IGNORED)]),
+        (Input::Drop(9), vec![]),
+        (interrupt(11), vec![]),
+        (begin(12, Request::Call), vec![report(11)]),
+    ];
+    expect(&mut state, script);
+}
+
+#[test]
+fn an_interrupt_is_ignored_when_a_write_fails_before_it_is_reported() {
+    let failed = || Input::Written(Written::Failed);
+    let told = vec![reply(4, IGNORED), reply(3, Err(Error::Journal))];
+    expect(&mut reporting(), [(failed(), told)]);
+    let mut state = running(false, vec![user()]);
+    let push = begin(2, Request::Push(vec![user()]));
+    feed(&mut state, [push, interrupt(3)]);
+    expect(&mut state, [(failed(), vec![reply(2, Err(Error::Journal)), reply(3, IGNORED)])]);
 }

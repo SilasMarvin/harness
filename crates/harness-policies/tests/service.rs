@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::Block;
 use harness_core::Content;
+use harness_core::DeliveryId;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
@@ -17,8 +18,11 @@ use harness_core::NoopJournal;
 use harness_core::Outcome;
 use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
+use harness_core::Record;
 use harness_core::Result;
 use harness_core::Role;
+use harness_core::StopReason;
+use harness_core::ToolUse;
 use harness_core::event::DropReason;
 use harness_core::middleware::Middleware;
 use harness_core::middleware::ModelCall;
@@ -27,6 +31,8 @@ use harness_core::middleware::Next;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
+use harness_policies::ServeEnd;
+use harness_policies::Served;
 use harness_policies::Service;
 use harness_policies::Serving;
 use harness_policies::StructuredOutput;
@@ -290,8 +296,6 @@ async fn a_service_serves_past_a_prompt_whose_turn_fails() {
 
 #[tokio::test]
 async fn a_resumed_service_does_not_repeat_a_turn_that_stopped_short() {
-    use harness_core::StopReason;
-
     let harness = Harness::builder(Arc::new(harness_testing::MemoryJournal::new())).build();
     for stop in [
         StopReason::EndTurn,
@@ -331,8 +335,6 @@ async fn a_resumed_service_does_not_repeat_a_turn_that_stopped_short() {
 
 #[tokio::test]
 async fn a_service_resumed_after_a_failed_delivery_turn_serves_the_next_delivery() {
-    use harness_core::StopReason;
-
     let harness = Harness::builder(Arc::new(harness_testing::MemoryJournal::new())).build();
     let provider =
         Arc::new(ScriptedProvider::new([Step::text("refused").stop(StopReason::Refusal)]));
@@ -447,8 +449,6 @@ async fn a_service_appends_the_content_its_delivery_hook_builds() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_service_continues_a_cut_off_reply_up_to_the_bound() {
-    use harness_core::StopReason;
-
     for (max, expected) in [(1, Ok("tial")), (0, Err(()))] {
         let provider = Arc::new(ScriptedProvider::new([
             Step::text("par").stop(StopReason::MaxTokens),
@@ -586,7 +586,7 @@ async fn a_requester_tells_budget_interrupt_and_cancel_apart() {
 
     let interrupt = async {
         started.notified().await;
-        service.interrupt(None);
+        service.interrupt(None).unwrap();
     };
     let (interrupted, ()) =
         tokio::join!(main.request(to, text("two"), Duration::from_secs(3)), interrupt);
@@ -684,7 +684,7 @@ async fn a_resumed_service_serves_a_restored_seed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_service_records_serving_before_each_serve() {
+async fn a_service_records_when_each_serve_begins_and_ends() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
     let main = harness.endpoint();
@@ -696,7 +696,7 @@ async fn a_service_records_serving_before_each_serve() {
     );
     let reservation = harness.reserve_inbox();
     let id = reservation.id();
-    main.send(id, text("a send")).unwrap();
+    let sent = main.send(id, text("a send")).unwrap();
     let spawn = async {
         tokio::task::yield_now().await;
         harness.spawn(agent).inbox(&reservation).execute().await.unwrap()
@@ -709,13 +709,24 @@ async fn a_service_records_serving_before_each_serve() {
     handle.join().await.unwrap();
 
     let events = journal.events_of(id);
+    let mut named: Vec<Vec<DeliveryId>> = Vec::new();
     let order: Vec<String> = events
         .iter()
         .filter_map(|e| match &**e {
-            Event::Custom(custom) => {
-                let serving = custom.parse::<Serving>().unwrap().unwrap();
-                Some(format!("serving, requests only: {}", serving.requests_only))
-            }
+            Event::Custom(custom) => Some(match custom.parse::<Serving>() {
+                Some(serving) => {
+                    let serving = serving.unwrap();
+                    named.push(serving.deliveries);
+                    format!("serving, requests only: {}", serving.requests_only)
+                }
+                None => {
+                    let served = custom.parse::<Served>().unwrap().unwrap();
+                    let stop = Some(StopReason::EndTurn);
+                    assert_eq!(served.end, ServeEnd::Answered { stop });
+                    assert_eq!(Some(&served.deliveries), named.last(), "it names the same");
+                    "served".into()
+                }
+            }),
             Event::MessageAppended(m) if m.message.role == Role::User => Some(m.message.text()),
             _ => None,
         })
@@ -726,9 +737,79 @@ async fn a_service_records_serving_before_each_serve() {
             "serving, requests only: false",
             "a send",
             "a request",
+            "served",
             "serving, requests only: true",
             "another request",
+            "served",
         ]
     );
+    assert_eq!(named.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
+    assert_eq!(named[0][0], sent, "a sender finds what it sent by the id it was given");
     harness.shutdown().await;
+}
+
+/// Content no user message may hold: what an agent forwards when it sends its own reply on.
+fn unappendable() -> Content {
+    vec![Block::ToolUse(ToolUse { id: "c1".into(), name: "echo".into(), input: json!({}) })]
+}
+
+const GUARD: Duration = Duration::from_secs(10);
+
+#[tokio::test]
+async fn a_delivery_that_cannot_be_appended_does_not_end_the_service() {
+    let provider = Arc::new(ScriptedProvider::new([Step::text("answer")]));
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let handle = harness.spawn(service(&provider)).execute().await.unwrap();
+    let me = harness.endpoint();
+    let refused = me.request(handle.id(), unappendable(), GUARD).await.unwrap_err();
+    let next = me.request(handle.id(), text("hello"), GUARD).await;
+    handle.close_inbox();
+    let ended = tokio::time::timeout(GUARD, handle.join()).await.unwrap();
+    harness.shutdown().await;
+    assert!(next.is_ok(), "first: {refused:?}; next: {next:?}; service: {ended:?}");
+    assert!(!matches!(refused, Error::NoReply(_)), "{refused:?}");
+}
+
+#[tokio::test]
+async fn a_serve_whose_delivery_cannot_be_appended_is_reported_as_ended() {
+    let provider = Arc::new(ScriptedProvider::new([]));
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let handle = harness.spawn(service(&provider)).execute().await.unwrap();
+    let _ = harness.endpoint().request(handle.id(), unappendable(), GUARD).await;
+    handle.close_inbox();
+    let _ = tokio::time::timeout(GUARD, handle.join()).await.unwrap();
+    harness.shutdown().await;
+    let records = journal.records();
+    let serving = |r: &&Record| r.custom::<Serving>().is_some();
+    let served = |r: &&Record| r.custom::<Served>().is_some();
+    assert_eq!(records.iter().filter(serving).count(), 1);
+    assert_eq!(records.iter().filter(served).count(), 1);
+}
+
+#[tokio::test]
+async fn a_batch_is_served_without_the_delivery_that_cannot_be_appended() {
+    let provider = Arc::new(ScriptedProvider::new([Step::text("both")]));
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let inbox = harness.reserve_inbox();
+    let main = harness.endpoint();
+    let contents = [text("a"), unappendable(), text("c")];
+    let sent = contents.map(|content| main.send(inbox.id(), content).unwrap());
+    let policy = Service::new(Arc::new(Chat::new(turns()))).batch_deliveries();
+    let agent = Agent::new(provider.clone(), Arc::new(policy));
+    let handle = harness.spawn(agent).inbox(&inbox).execute().await.unwrap();
+    handle.close_inbox();
+    assert_eq!(handle.join().await.unwrap().text(), "both");
+    harness.shutdown().await;
+
+    let asked: Vec<String> = provider.requests()[0].messages.iter().map(|m| m.text()).collect();
+    assert_eq!(asked, ["a", "c"]);
+    let served: Vec<Served> = journal.records().iter().filter_map(|r| r.custom()?.ok()).collect();
+    let [refused, answered] = &served[..] else { panic!("{served:?}") };
+    assert_eq!(refused.deliveries, [sent[1]]);
+    assert!(matches!(refused.end, ServeEnd::Failed { .. }), "{refused:?}");
+    assert_eq!(answered.deliveries, [sent[0], sent[2]]);
+    assert!(matches!(answered.end, ServeEnd::Answered { .. }), "{answered:?}");
 }

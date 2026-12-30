@@ -33,7 +33,7 @@ inductive Op where
   | call (op : Nat) (cut : Bool)
   | dispatch (op max : Nat)
   | writing (op : Nat)
-  | reporting
+  | reporting (interrupt : Nat)
 deriving DecidableEq, Repr
 
 structure Resume where
@@ -52,6 +52,7 @@ deriving DecidableEq, Repr
 structure Sample where
   op : Nat
   cut : Bool
+  by_ : Option Nat
   ended : Bool
 deriving DecidableEq, Repr
 
@@ -114,6 +115,8 @@ structure State where
   op : Op
   dropped : Bool
   landed : Option Nat
+  /-- The operation begun last is a step. -/
+  stepping : Bool
   pending : List Pending
   samples : List Sample
   calls : List Call
@@ -122,8 +125,10 @@ structure State where
   inboxClosed : Bool
   waits : List Wait
   resting : Bool
+  roused : List Nat
   served : Nat
   interrupt : Option Interrupt
+  untold : List Nat
   marks : List Mark
   telling : List Nat
   childrenClosed : Bool
@@ -183,6 +188,7 @@ def new (keepParked : Bool) : State where
   op := .none
   dropped := false
   landed := none
+  stepping := false
   pending := []
   samples := []
   calls := []
@@ -191,8 +197,10 @@ def new (keepParked : Bool) : State where
   inboxClosed := false
   waits := []
   resting := false
+  roused := []
   served := 0
   interrupt := none
+  untold := []
   marks := []
   telling := []
   childrenClosed := false
@@ -235,27 +243,30 @@ def report (s : State) (op : Nat) (text : Bool) : State :=
   | some interrupt =>
     ({ s with
       interrupt := none
-      op := .reporting
+      op := .reporting interrupt.op
       landed := none
+      served := s.taken
+      untold := s.untold ++ [interrupt.op]
       telling := s.telling ++ [op] } : State).enqueue (s.reportItems interrupt op text)
           (.reported interrupt.op)
 
 /-! ## `calls.rs` -/
 
-/-- Start the calls among `ids` that have not begun, while fewer than `max` run or none does. -/
-def startEach (dispatch max : Nat) (begun : List Nat) : List Nat → Nat → State → State
+/-- Start the calls `ids` in order, while fewer than `max` run or none does. -/
+def startEach (dispatch max : Nat) : List Nat → Nat → State → State
   | [], _, s => s
   | id :: ids, running, s =>
-    if (running < max ∨ running = 0) ∧ id ∉ begun then
-      startEach dispatch max begun ids (running + 1)
+    if running < max ∨ running = 0 then
+      startEach dispatch max ids (running + 1)
         (({ s with
           calls := s.calls ++ [⟨id, false, false, decide (id ∈ s.history.parked), false, 0⟩] } :
               State).say
           (.startCall dispatch id))
-    else startEach dispatch max begun ids running s
+    else s
 
+/-- The calls started are the first of the open ones. -/
 def startCalls (s : State) (dispatch max : Nat) : State :=
-  startEach dispatch max (s.calls.map (·.id)) s.history.opened (s.calls.countP (!·.ended)) s
+  startEach dispatch max (s.history.opened.drop s.calls.length) (s.calls.countP (!·.ended)) s
 
 /-- An answer leaves the parked calls open. -/
 def keeps (s : State) : Bool :=
@@ -382,7 +393,9 @@ def abortOp (s : State) (cause : Cause) : State :=
       | _ => [] }
 
 def abortSamples (s : State) (cause : Cause) : State :=
-  ({ s with samples := s.samples.map fun x => { x with cut := true } } : State).sayAll
+  ({ s with samples := s.samples.map fun x =>
+      if !x.cut && !x.ended then { x with cut := true, by_ := s.interrupt.map (·.op) } else x } :
+        State).sayAll
     ((s.samples.filter fun x => !x.cut && !x.ended).map fun x => .abort x.op cause)
 
 def abortCalls (s : State) (cause : Cause) : State :=
@@ -423,21 +436,40 @@ def forgetInterrupt (s : State) : State :=
 
 /-- No operation will report the interrupts there are. -/
 def forgetInterrupts (s : State) : State :=
-  ({ s.forgetInterrupt with marks := [] } : State).sayAll
+  ({ s.forgetInterrupt with marks := [], untold := [] } : State).sayAll
     (s.marks.map fun m => .reply m.interrupt.op (.ok .ignored))
+
+/-- An operation waits for the report of `interrupt`, or a sample it cut has yet to end. -/
+def isToBeTold (s : State) (interrupt : Nat) : Bool :=
+  decide (s.op = .reporting interrupt ∧ s.telling ≠ []) ||
+    s.samples.any fun x => !x.ended && decide (x.by_ = some interrupt)
+
+/-- Forget the interrupts nobody is left to be told of. -/
+def forgetUntold (s : State) : State := { s with untold := s.untold.filter s.isToBeTold }
 
 /-! ## `inbox.rs` -/
 
+def waitsForInput (s : State) : Bool := s.waits.any (·.how = .ready)
+
+/-- The policy goes on, with or without a delivery. -/
+def wake (s : State) : State := { s with resting := false, roused := [] }
+
 def endWaits (s : State) (error : Error) : State :=
-  ({ s with waits := [] } : State).sayAll (s.waits.map fun w => .reply w.op (.error error))
+  ({ (if s.waitsForInput then s.wake else s) with waits := [] } : State).sayAll
+    (s.waits.map fun w => .reply w.op (.error error))
+
+/-- Tell a wait that a delivery is queued. -/
+def rouse (s : State) (w : Wait) : State :=
+  ({ s with roused := s.roused ++ if s.resting ∧ w.how = .ready then [w.op] else [] } : State).tell
+    w.op (.ok .ready)
 
 def deliver (s : State) : State :=
   if s.inboxClosed ∨ s.queued = maxDelivery then s.say (.refused .closed)
-  else
-    (({ s with queued := s.queued + 1, waits := [] } : State).say (.queued (s.queued + 1))).sayAll
-      (s.waits.map fun w => .reply w.op (.ok .ready))
+  else s.waits.foldl rouse
+    (({ s with queued := s.queued + 1, waits := [] } : State).say (.queued (s.queued + 1)))
 
-def closeInbox (s : State) : State := ({ s with inboxClosed := true } : State).endWaits .closed
+def closeInbox (s : State) : State :=
+  if s.inboxClosed then s else ({ s with inboxClosed := true } : State).endWaits .closed
 
 /-- Why the agent may not receive, if it may not. -/
 def refuses (s : State) (how : Receive) : Option Error :=
@@ -446,26 +478,35 @@ def refuses (s : State) (how : Receive) : Option Error :=
   else if s.failed then some .journal
   else s.stop.map .stopped
 
-/-- The policy is in an operation it has not dropped. -/
+/-- The policy is in an operation it has not dropped, or between the two of a step. -/
 def isEngaged (s : State) : Bool :=
   (match s.op with
-    | .none => false
-    | .reporting => decide (s.telling ≠ [])
+    | .none => s.stepping && s.landed.isSome
+    | .reporting _ => decide (s.telling ≠ [])
     | _ => !s.dropped) ||
   decide (s.samples ≠ []) || s.pending.any (!·.dropped)
 
-def waitsForInput (s : State) : Bool := s.waits.any (·.how = .ready)
+/-- An interrupt is pending that a wait for input reports. -/
+def keepsInterrupt (s : State) : Bool := s.inboxClosed && s.interrupt.isSome
 
 /-- The current work is over, and an interrupt no operation reported with it. -/
 def rest (s : State) : State := ({ s with resting := true, served := s.taken } :
     State).forgetInterrupt
 
-/-- The policy is about to wait for input. True if `op` learns of an interrupt instead. -/
+/-- The policy is about to wait for input. True if `op` learns of an interrupt instead, once
+nothing else is in progress. -/
 def endWork (s : State) (op : Nat) : Bool × State :=
   if s.isEngaged then (false, s)
-  else if ¬ s.inboxClosed ∨ s.interrupt.isNone then (false, s.rest)
-  else if s.op = .none then (true, s.report op false)
-  else (false, s)
+  else if s.keepsInterrupt then (true, { s with waits := s.waits ++ [⟨op, .ready⟩] })
+  else (false, s.rest)
+
+/-- The wait `w` learns of the interrupt that is pending, or of the one being reported. -/
+def reportToWait (s : State) (w : Wait) : State :=
+  if s.interrupt.isSome then s.report w.op false else { s with telling := s.telling ++ [w.op] }
+
+/-- Report the interrupt to the waits that are there for it, once nothing is in progress. -/
+def reportToWaits (s : State) : State :=
+  if s.keepsInterrupt ∧ s.op = .none then s.waits.foldl reportToWait { s with waits := [] } else s
 
 /-- What the delivery taken does to the interrupt of a delivery. -/
 def takeMark (s : State) (m : Mark) : State :=
@@ -473,13 +514,14 @@ def takeMark (s : State) (m : Mark) : State :=
 
 def takeDelivery (s : State) (op : Nat) : State :=
   s.marks.foldl takeMark
-    (({ s with taken := s.taken + 1, resting := false, marks := [] } : State).tell op
+    (({ s.wake with taken := s.taken + 1, marks := [] } : State).tell op
       (.ok (.took (s.taken + 1))))
 
 def receiveQueued (s : State) (op : Nat) (how : Receive) : State :=
   if s.taken < s.queued then
-    if how = .take then s.takeDelivery op else s.tell op (.ok .ready)
-  else if s.inboxClosed then s.tell op (.error .closed)
+    if how = .take then s.takeDelivery op
+    else (if how = .ready then { s with roused := [] } else s).rouse ⟨op, how⟩
+  else if s.inboxClosed then (if how = .ready then s.wake else s).tell op (.error .closed)
   else if how = .take then s.tell op (.ok .empty)
   else { s with waits := s.waits ++ [⟨op, how⟩] }
 
@@ -520,7 +562,7 @@ def startCall (s : State) (op : Nat) : State :=
   else ({ s with op := .call op false } : State).say (.run op)
 
 def startSample (s : State) (op : Nat) : State :=
-  ({ s with samples := s.samples ++ [⟨op, false, false⟩] } : State).say (.run op)
+  ({ s with samples := s.samples ++ [⟨op, false, none, false⟩] } : State).say (.run op)
 
 /-- Start a chain with `start`, unless something stopped the work. -/
 def startChain (s : State) (op : Nat) (start : State → State) : State :=
@@ -529,7 +571,7 @@ def startChain (s : State) (op : Nat) (start : State → State) : State :=
   | none => if s.interrupt.isSome then s.report op false else start s
 
 def begin (s : State) (op : Nat) (request : Request) : State :=
-  let s : State := { s with landed := none }
+  let s : State := { s with landed := none, stepping := decide (request = .step) }
   if s.failed then s.tell op (.error .journal)
   else match request with
     | .push messages => s.push op messages
@@ -538,7 +580,7 @@ def begin (s : State) (op : Nat) (request : Request) : State :=
       if s.history.opened = [] then s.tell op (.ok .completed)
       else ({ s with op := .dispatch op max } : State).dispatch
     | .context => s.startChain op (·.startContext op)
-    | .call => s.startChain op (·.startCall op)
+    | .call | .step => s.startChain op (·.startCall op)
     | .sample => s.startChain op (·.startSample op)
 
 /-- End the chain `op`. If nothing cut it short, `next` says what follows. -/
@@ -560,9 +602,9 @@ def contextEnded (s : State) (op : Nat) (how : ContextEnd) : State :=
     else s
   | _ => s
 
-/-- Whether the sample had been told to stop, if there is one, and the state without it. -/
-def removeSample (s : State) (op : Nat) : Option Bool × State :=
-  (s.samples.foldl (fun found x => if x.op = op then some x.cut else found) none,
+/-- The sample `op`, if there is one, and the state without it. -/
+def removeSample (s : State) (op : Nat) : Option Sample × State :=
+  (s.samples.foldl (fun found x => if x.op = op then some x else found) none,
     { s with samples := s.samples.filter (·.op ≠ op) })
 
 /-- The chain of sample `op` is running. -/
@@ -571,25 +613,29 @@ def isSampling (s : State) (op : Nat) : Bool :=
   | some x => !x.ended
   | none => false
 
+/-- Sample `op`, which `interrupt` cut, has ended. It learns of that interrupt alone. -/
+def sampleInterrupted (s : State) (op interrupt : Nat) : State :=
+  if s.interrupt.map (·.op) = some interrupt then s.report op false
+  else if s.op = .reporting interrupt then { s with telling := s.telling ++ [op] }
+  else ({ s with untold := St.without s.untold interrupt } : State).tell op (.error .interrupted)
+
 def sampleEnded (s : State) (op : Nat) (reply : Option Msg) : State :=
   if ¬ s.isSampling op then s
-  else
-    let (found, s) := s.removeSample op
-    let cut := found.getD false
-    if s.failed then s.tell op (.error .journal)
-    else match s.stop with
-      | some cause => s.tell op (.error (.stopped cause))
-      | none =>
-        if s.op = .reporting then { s with telling := s.telling ++ [op] }
-        else if s.interrupt.isSome then s.report op false
-        else if cut then s.tell op (.error .interrupted)
-        else match reply with
-          | none => s.tell op (.error .failed)
-          | some m => match St.new.next (.message m true) with
-            | .error rule => s.tell op (invalid rule)
-            | .ok _ =>
-              ({ s with samples := s.samples ++ [⟨op, cut, true⟩] } : State).enqueue
-                [⟨.record, .given op⟩] (.sampled op)
+  else match s.removeSample op with
+    | (none, s) => s
+    | (some sample, s) =>
+      if s.failed then s.tell op (.error .journal)
+      else match s.stop with
+        | some cause => s.tell op (.error (.stopped cause))
+        | none => match sample.by_ with
+          | some interrupt => s.sampleInterrupted op interrupt
+          | none => match reply with
+            | none => s.tell op (.error .failed)
+            | some m => match St.new.next (.message m true) with
+              | .error rule => s.tell op (invalid rule)
+              | .ok _ =>
+                ({ s with samples := s.samples ++ [⟨op, false, none, true⟩] } : State).enqueue
+                  [⟨.record, .given op⟩] (.sampled op)
 
 def replied (s : State) (op : Nat) : Option Msg → State
   | none => s.endOp op (.error .failed)
@@ -624,9 +670,15 @@ def dropWaiting (s : State) (op : Nat) : Bool × State :=
             true } else p).filter
           fun p => !p.dropped || isDispatch p.request })
 
+/-- The last wait for input takes the rest with it. -/
+def wakeIfNoneWaits (s : State) : State :=
+  if s.roused = [] ∧ ¬ s.waitsForInput then s.wake else s
+
 def dropOp (s : State) (op : Nat) : State :=
   let (found, s) := s.dropWaiting op
-  if found then s.tell op (.error .dropped)
+  if found then (s.tell op (.error .dropped)).wakeIfNoneWaits
+  else if op ∈ s.roused then
+    ({ s with roused := St.without s.roused op } : State).wakeIfNoneWaits
   else match s.op with
     | .context running _ | .call running _ =>
       if running = op then s.endOp op (.error .dropped) else s
@@ -639,7 +691,7 @@ def dropOp (s : State) (op : Nat) : State :=
           (.error .dropped)
       else s
     | .none => if s.landed = some op then s.abandon op else s
-    | .reporting => s
+    | .reporting _ => s
 
 /-! ## `start.rs` -/
 
@@ -772,8 +824,8 @@ def beginNext (s : State) (next : Pending) : State :=
 def beginPending (s : State) : State := s.pending.foldl beginNext { s with pending := [] }
 
 def advance (s : State) : State :=
-  let s := s.finishResume.dispatch.beginPending
-  let s := if ¬ s.isEngaged ∧ s.waitsForInput then s.rest else s
+  let s := s.finishResume.dispatch.forgetUntold.reportToWaits.beginPending
+  let s := if ¬ s.isEngaged ∧ s.waitsForInput ∧ ¬ s.keepsInterrupt then s.rest else s
   if s.phase = .finishing ∧ s.childrenClosed ∧ s.op = .none then s.finish else s
 
 def settle (s : State) : State :=
@@ -794,7 +846,10 @@ def durable (s : State) : State :=
     | .sampled op => s.endSample op (.ok .completed)
     | .recorded op => s.tell op (.ok .completed)
     | .call call op => (s.tellSome op (.ok .completed)).wroteForCall call
-    | .reported interrupt => (s.tell interrupt (.ok .reported)).endReport .interrupted
+    | .reported interrupt =>
+      ({ s.tell interrupt (.ok .reported) with
+        untold := if s.telling = [] then s.untold else St.without s.untold interrupt } :
+          State).endReport .interrupted
     | .finished => s.over true
 
 def writeFailed (s : State) (refused : Bool) : State :=
@@ -810,14 +865,15 @@ def writeFailed (s : State) (refused : Bool) : State :=
 def returned (s : State) : State :=
   if s.phase ≠ .running then s
   else
-    let s := ({ s with phase := .finishing, landed := none } : State).closeInbox
+    let s := ({ s with phase := .finishing, landed := none, inboxClosed := true } :
+      State).endWaits .closed
     let s := ({ s with pending := [], samples := [], telling := [] } : State).sayAll
       ((s.pending.filter (!·.dropped)).map (fun p => .reply p.op (.error .dropped)) ++
         s.samples.map (fun x => .reply x.op (.error .dropped)) ++
         s.telling.map fun op => .reply op (.error .dropped))
     let s := match s.op with
       | .context op _ | .call op _ | .dispatch op _ | .writing op => s.dropOp op
-      | .none | .reporting => s
+      | .none | .reporting _ => s
     let s := s.forgetInterrupts
     s.say (.closeChildren (s.stop.getD .parentFinished))
 
@@ -844,7 +900,7 @@ def take (s : State) : Input → State
   | .recovered call => s.recovered call
   | .begin op request =>
     if s.phase = .running then
-      { s with resting := false, pending := s.pending ++ [⟨op, request, false⟩] }
+      { s.wake with pending := s.pending ++ [⟨op, request, false⟩] }
     else s.tell op (.error .closed)
   | .drop op => s.dropOp op
   | .contextEnded op how => s.contextEnded op how
@@ -860,7 +916,8 @@ def take (s : State) : Input → State
     match checkNote note with
     | .error rule => s.tell op (invalid rule)
     | .ok _ =>
-      if s.resting ∨ s.phase = .new ∨ ¬ s.canBeInterrupted then s.tell op (.ok .ignored)
+      if s.resting ∨ s.phase = .new ∨ ¬ s.canBeInterrupted ∨ s.untold ≠ [] then
+        s.tell op (.ok .ignored)
       else s.interruptWork ⟨op, note⟩
   | .interruptDelivery op delivery note => s.interruptDelivery op delivery note
   | .stop cause => s.stopped cause

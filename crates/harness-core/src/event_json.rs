@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use serde::Serialize as _;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde::de::Error as _;
 
@@ -76,7 +76,7 @@ fn encode(event: &Event, max_depth: usize) -> Option<serde_json::Result<String>>
 }
 
 /// Runs `f` on a thread with [`DEEP_STACK`].
-fn on_deep_stack<T: Send>(f: impl FnOnce() -> T + Send) -> std::io::Result<T> {
+pub(crate) fn on_deep_stack<T: Send>(f: impl FnOnce() -> T + Send) -> std::io::Result<T> {
     std::thread::scope(|scope| {
         let thread = std::thread::Builder::new().stack_size(DEEP_STACK).spawn_scoped(scope, f)?;
         Ok(thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
@@ -128,6 +128,18 @@ fn nesting(json: &[u8]) -> usize {
         }
     }
     deepest
+}
+
+/// Whether `value` serializes to JSON that nests at most `levels` deep. Recurses no deeper than
+/// that. Fails if it does not serialize.
+pub(crate) fn serializes_within(
+    value: &(impl Serialize + ?Sized),
+    levels: usize,
+) -> serde_json::Result<bool> {
+    let mut limit = DepthLimit { left: levels, exceeded: false };
+    let sink = std::io::sink();
+    let written = value.serialize(&mut serde_json::Serializer::with_formatter(sink, &mut limit));
+    if limit.exceeded { Ok(false) } else { written.map(|()| true) }
 }
 
 /// Writes compact JSON, and fails on entering a level too many, before serializing a deeper value

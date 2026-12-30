@@ -8,6 +8,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use harness_core::Error;
 use harness_core::Message;
+use harness_core::ModelRequest;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Session;
@@ -37,8 +38,9 @@ type Check<T> = dyn Fn(&T, &Session) -> std::result::Result<(), String> + Send +
 /// [`check`](Self::check). A reply wrapped in a single Markdown code fence is accepted. A reply
 /// that fails is kept in history and answered with a user message, [`REJECTED_PROMPT`] with the
 /// reason in it, and the agent continues. After `max_attempts` failed replies the agent fails with
-/// [`Error::Failed`]. An interrupt fails it with [`Error::Interrupted`], and so does resuming it
-/// with no new input after one.
+/// [`Error::Failed`]. The attempts are counted per run: a resumed agent, or the next serve of a
+/// [`Service`](crate::Service), has all of them again. An interrupt fails it with
+/// [`Error::Interrupted`], and so does resuming it with no new input after one.
 ///
 /// Built with [`new`](Self::new), it tells the model `T`'s JSON Schema in a system message,
 /// [`SCHEMA_INSTRUCTIONS`] with the schema in it, added to every request; the history does not keep
@@ -114,24 +116,16 @@ impl<T: DeserializeOwned + 'static> Policy for StructuredOutput<T> {
     }
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
-        let mut reply = match start(session) {
+        match start(session) {
             Start::NoInput => return Err(needs_prompt(session, "StructuredOutput")),
-            Start::Answered(answer) => Some(answer),
-            Start::Failed(stop) => return Err(Error::UnexpectedStop(stop)),
             Start::Interrupted => return Err(Error::Interrupted),
-            Start::Pending { .. } => None,
-        };
+            Start::Answered(_) | Start::Failed(_) | Start::Pending { .. } => {}
+        }
         let mut attempts = 0;
         loop {
-            let reply = match reply.take() {
-                Some(reply) => reply,
-                None => {
-                    run_until_end_turn(session, &self.turns, |request| {
-                        request.messages.extend(self.schema.clone())
-                    })
-                    .await?
-                }
-            };
+            let add_schema =
+                |request: &mut ModelRequest| request.messages.extend(self.schema.clone());
+            let reply = run_until_end_turn(session, &self.turns, add_schema).await?;
             attempts += 1;
             let problem = match self.accept(&reply, session) {
                 Ok(()) => return Ok(reply),

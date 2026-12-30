@@ -79,7 +79,7 @@ theorem lands_eq : (∀ op r l, (Then.done op r l).lands = l) ∧
     (∀ op, (Then.reported op).lands = false) ∧ Then.finished.lands = false := by simp [Then.lands]
 
 theorem opDue_eq : (∀ op max, opDue (.dispatch op max) = 1) ∧ opDue .none = 0 ∧
-    opDue .reporting = 0 ∧ (∀ op, opDue (.writing op) = 0) ∧
+    (∀ op, opDue (.reporting op) = 0) ∧ (∀ op, opDue (.writing op) = 0) ∧
     (∀ op cut, opDue (.context op cut) = 0) ∧ ∀ op cut, opDue (.call op cut) = 0 := by
   simp [opDue]
 
@@ -116,7 +116,7 @@ theorem Cut.act (k : Cut s) (a : Act i n m s h s' h') : Cut s' := by
   · acts a <;> simp_all
   · acts a <;> simp_all
   · acts a
-    case startOne hh _ _ =>
+    case startOne hh _ _ _ =>
       obtain ⟨c, hc⟩ := Option.isSome_iff_exists.mp h1; simp [halted, hc] at hh
     all_goals grind [mem_lessWrite]
 
@@ -183,10 +183,9 @@ theorem Act.winds (a : Act i n m s h s' h') (k : Cut s) (q : Sound s)
   all_goals try omega
   all_goals try (simp [endDue_eq, opDue_eq, *]; done)
   all_goals try (simp [endDue_eq, opDue_eq, *]; omega)
-  case abortOp =>
-    cases s.op with
-    | context op cut | call op cut => cases cut <;> simp [isAsk_eq, opDue]
-    | _ => simp [opDue]
+  case' abortOp | interrupt | markHit =>
+    generalize s.op = o
+    rcases o with _ | ⟨_, _ | _⟩ | ⟨_, _ | _⟩ | _ | _ | _ <;> simp [isAsk_eq, opDue]
   case abortCalls =>
     cases s.op <;> simp only [asks_nil, asks_abortCalls, List.countP_map, Function.comp_def,
       Nat.add_zero] <;> exact Nat.le_refl _

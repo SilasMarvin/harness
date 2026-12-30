@@ -26,7 +26,8 @@ attribute [simp] View.reply.eq_1 View.reply.eq_2 View.error.eq_1 View.error.eq_2
   View.source.eq_5 View.source.eq_6 View.source.eq_7 View.source.eq_8 View.next.eq_1 View.next.eq_2
   View.next.eq_3 View.next.eq_4 View.next.eq_5 View.next.eq_6 View.next.eq_7 View.next.eq_8
   View.request.eq_1 View.request.eq_2 View.request.eq_3 View.request.eq_4 View.request.eq_5
-  View.request.eq_6 View.op.eq_1 View.op.eq_2 View.op.eq_3 View.op.eq_4 View.op.eq_5 View.op.eq_6
+  View.request.eq_6 View.request.eq_7 View.op.eq_1 View.op.eq_2 View.op.eq_3 View.op.eq_4
+  View.op.eq_5 View.op.eq_6
   View.callEnd.eq_1 View.callEnd.eq_2 View.contextEnd.eq_1 View.contextEnd.eq_2 View.contextEnd.eq_3
   View.receive.eq_1 View.receive.eq_2 View.receive.eq_3 View.written.eq_1 View.written.eq_2
   View.written.eq_3 View.phase.eq_1 View.phase.eq_2 View.phase.eq_3 View.phase.eq_4 View.phase.eq_5
@@ -69,6 +70,7 @@ variable (past g out)
 @[simp] theorem state_op : (View.state past g out).op = View.op g.op := rfl
 @[simp] theorem state_dropped : (View.state past g out).dropped = g.dropped := rfl
 @[simp] theorem state_landed : (View.state past g out).landed = g.landed.map (·.val) := rfl
+@[simp] theorem state_stepping : (View.state past g out).stepping = g.stepping := rfl
 @[simp] theorem state_pending : (View.state past g out).pending = g.pending.val.map View.pending :=
     rfl
 @[simp] theorem state_samples : (View.state past g out).samples = g.samples.val.map View.sample :=
@@ -79,9 +81,13 @@ variable (past g out)
 @[simp] theorem state_inboxClosed : (View.state past g out).inboxClosed = g.inbox_closed := rfl
 @[simp] theorem state_waits : (View.state past g out).waits = g.waits.val.map View.wait := rfl
 @[simp] theorem state_resting : (View.state past g out).resting = g.resting := rfl
+@[simp] theorem state_roused : (View.state past g out).roused = History.View.ids g.roused.val :=
+    rfl
 @[simp] theorem state_served : (View.state past g out).served = g.served.val := rfl
 @[simp] theorem state_interrupt : (View.state past g out).interrupt =
     g.interrupt.map View.interrupt := rfl
+@[simp] theorem state_untold : (View.state past g out).untold = History.View.ids g.untold.val :=
+    rfl
 @[simp] theorem state_marks : (View.state past g out).marks = g.marks.val.map View.mark := rfl
 @[simp] theorem state_telling : (View.state past g out).telling = History.View.ids g.telling.val :=
     rfl
@@ -112,6 +118,10 @@ theorem tell (op : U64) (r : core.result.Result io.Outcome io.Error)
     ∃ w, kernel.tell out op r = ok w ∧ w.val = out.val ++ [.Reply op r] ∧
       ∀ g, View.state past g w = (View.state past g out).tell op.val (View.reply r) :=
   push_effect (.Reply op r) hl
+
+theorem Gives.of_bind {α : Type} {x : Result α} {a : α}
+    {k : α → Result (kernel.State × alloc.vec.Vec io.Effect)} {s : State} (h1 : x = ok a)
+    (h2 : Gives past (k a) s) : Gives past (do let a ← x; k a) s := by rwa [h1, bind_ok]
 
 theorem one {T : Type} (x : T) : ∃ v, kernel.one x = ok v ∧ v.val = [x] := by
   obtain ⟨v, h1, h2⟩ := push (alloc.vec.Vec.new T) x (by simp; scalar_tac)
@@ -292,7 +302,8 @@ theorem any_slice {T : Type} (p : T → Bool)
 /-- `n` more fit into every list, in the terms of the translated state. -/
 structure Small (g : kernel.State) (out : alloc.vec.Vec io.Effect) (n : Nat) : Prop where
   lists : out.val.length + 2 * g.queue.val.length + 3 * g.pending.val.length +
-    g.samples.val.length + g.waits.val.length + g.marks.val.length + g.telling.val.length +
+    g.samples.val.length + 3 * g.waits.val.length + g.roused.val.length + g.marks.val.length +
+    g.untold.val.length + g.telling.val.length +
     5 * g.calls.val.length + (g.calls.val.map (·.writes.val)).sum +
     (g.interrupt.map View.interrupt).toList.length + n ≤ Usize.max
   opened : out.val.length + g.history.open.val.length + n ≤ Usize.max
@@ -335,9 +346,10 @@ theorem Small.fields {g' : kernel.State} (f : Small g out n) (h1 : g'.queue = g.
     (h2 : g'.pending = g.pending := by rfl) (h3 : g'.samples = g.samples := by rfl)
     (h4 : g'.waits = g.waits := by rfl) (h5 : g'.marks = g.marks := by rfl)
     (h6 : g'.telling = g.telling := by rfl) (h7 : g'.calls = g.calls := by rfl)
-    (h8 : g'.interrupt = g.interrupt := by rfl) (h9 : g'.history = g.history := by rfl) :
+    (h8 : g'.interrupt = g.interrupt := by rfl) (h10 : g'.roused = g.roused := by rfl)
+    (h11 : g'.untold = g.untold := by rfl) (h9 : g'.history = g.history := by rfl) :
     Small g' out n :=
-  ⟨by rw [h1, h2, h3, h4, h5, h6, h7, h8]; exact f.lists, by rw [h9]; exact f.opened,
+  ⟨by rw [h1, h2, h3, h4, h5, h6, h7, h8, h10, h11]; exact f.lists, by rw [h9]; exact f.opened,
     by rw [h7, h9]; exact f.starting⟩
 
 /-- More effects take up room. -/

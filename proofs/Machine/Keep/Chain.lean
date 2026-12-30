@@ -35,7 +35,36 @@ theorem turn_act (a : Act i n m s h s' h') (k : Sound s) :
 theorem rested_act (a : Act i n m s h s' h') (k : Sound s) :
     s'.resting = true → s'.served = s'.taken := by
   have k1 := k.rested
-  acts a <;> grind
+  acts a
+  case returned => exact fun h => k1 (lastRest_resting h)
+  all_goals grind
+
+theorem idles_act (a : Act i n m s h s' h') (k : Sound s) :
+    s'.resting = true → (s'.op.ticket = none ∨ s'.dropped = true) ∧ s'.samples = [] ∧
+      (∀ p ∈ s'.pending, p.dropped = true) ∧ s'.interrupt = none := by
+  have k1 := k.idles
+  acts a
+  case rest he _ =>
+    intro _
+    have h1 : s.dropped = true ∨ s.dropped = false := by cases s.dropped <;> simp
+    cases ho : s.op <;> simp_all [isEngaged, Op.ticket, forgetInterrupt]
+  case abortSamples => simpa using k1
+  case returned =>
+    intro h
+    have h : s.resting = true := lastRest_resting h
+    refine ⟨?_, trivial, by simp, (k1 h).2.2.2⟩
+    cases s.op <;> simp [Op.ticket]
+  all_goals grind [Op.ticket, Pending.drop]
+
+theorem roused_act (a : Act i n m s h s' h') (k : Sound s) :
+    s'.roused ≠ [] → s'.resting = true := by
+  have k1 := k.roused
+  acts a
+  case returned =>
+    intro h
+    have := lastRest_roused h
+    exact this.2.trans (k1 this.1)
+  all_goals grind
 
 theorem records_act (a : Act i n m s h s' h') (k : Sound s) :
     ∀ w ∈ s'.queue, w.next.isRecord → ∃ source, w.items = [⟨.record, source⟩] := by

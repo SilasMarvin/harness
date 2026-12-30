@@ -124,11 +124,11 @@ theorem Answers.step (k : Answers s none) (g : Good s) (c : i.Counted) :
         rw [ha, List.count_append, List.count_append, ho, hr, ← this, List.count_append]
         omega
     have kt : Answers ((s.arrive i).take i) none := by
-      refine g.take_ind (P := Answers) c (fun _ => ka) ?_ fun g _ p a => p.act g.sound a
+      refine g.take_ind (P := Answers) c hs (fun _ => ka) ?_ fun g _ p a => p.act g.sound a
       intro d w n m t h hi _ a _
       subst hi
       exact ka.act (g.sound.arrive _ _) a
-    exact (g.take c).settle_held (P := Answers) kt fun g p a => p.act g.sound a
+    exact (g.take c hs).settle_held (P := Answers) kt fun g p a => p.act g.sound a
 
 theorem Answers.new (keepParked : Bool) : Answers (.new keepParked) none :=
   ⟨rfl, fun _ => rfl⟩

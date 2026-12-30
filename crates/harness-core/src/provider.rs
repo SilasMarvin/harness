@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::Weak;
 
 use futures::stream::BoxStream;
 use parking_lot::Mutex;
@@ -113,7 +114,7 @@ pub enum Delta {
     },
 }
 
-/// One item of a [`Provider::complete`] stream. A successful stream ends with `Done`.
+/// One item of a [`Provider::complete`] stream. The first `Done` or `Error` ends the call.
 #[derive(Clone, Debug)]
 pub enum ProviderEvent {
     /// Streaming progress.
@@ -308,23 +309,30 @@ impl AgentUsage {
 pub(crate) struct UsageMeter {
     own: Mutex<AgentUsage>,
     with_descendants: Mutex<AgentUsage>,
-    parent: Option<Arc<UsageMeter>>,
+    /// The ancestors' meters, nearest first. One goes with its agent and the last handle to read
+    /// it.
+    ancestors: Vec<Weak<UsageMeter>>,
 }
 
 impl UsageMeter {
-    /// A meter that also counts into `parent`'s descendants.
-    pub(crate) fn new(parent: Option<Arc<UsageMeter>>) -> Self {
+    /// A meter that also counts into `parent`'s descendants, and those of `parent`'s ancestors.
+    pub(crate) fn new(parent: Option<&Arc<UsageMeter>>) -> Self {
         let zero = || Mutex::new(AgentUsage::default());
-        Self { own: zero(), with_descendants: zero(), parent }
+        let ancestors = parent.map_or_else(Vec::new, |parent| {
+            // Only those that something can still read, so that a long line of agents which each
+            // spawn the next does not add up.
+            let above = parent.ancestors.iter().filter(|meter| meter.strong_count() > 0);
+            std::iter::once(Arc::downgrade(parent)).chain(above.cloned()).collect()
+        });
+        Self { own: zero(), with_descendants: zero(), ancestors }
     }
 
     /// Count one model call that used `usage`.
     pub(crate) fn add(&self, usage: Usage) {
         self.own.lock().add(usage);
-        let mut meter = Some(self);
-        while let Some(at) = meter {
-            at.with_descendants.lock().add(usage);
-            meter = at.parent.as_deref();
+        self.with_descendants.lock().add(usage);
+        for ancestor in self.ancestors.iter().filter_map(Weak::upgrade) {
+            ancestor.with_descendants.lock().add(usage);
         }
     }
 
@@ -445,13 +453,13 @@ pub struct ModelRequest {
 /// # What a reply must hold
 ///
 /// The content of [`ProviderEvent::Done`] becomes an assistant message of the agent's history. The
-/// agent runs its tool uses and sends the message back in later requests, so a provider must
+/// agent runs its tool uses and sends the message back in later requests. Core fails the call,
+/// journaling nothing, if two tool uses of the content share an id, if it holds a
+/// [`ToolResult`](crate::ToolResult), or if it nests more than 127 levels deep. The provider must
 /// guarantee what only it can check, and fail the call with a [`ProviderEvent::Error`] otherwise:
 ///
-/// - The content is the assistant's: it has no [`ToolResult`](crate::ToolResult), nor anything the
-///   provider would refuse in an assistant message of a later request.
-/// - Each [`ToolUse`](crate::ToolUse) has a name and an id that is not empty and that no other tool
-///   use of the reply has.
+/// - The content has nothing the provider would refuse in an assistant message of a later request.
+/// - Each [`ToolUse`](crate::ToolUse) has a name and an id that is not empty.
 /// - No tool use was cut off. When the model was stopped before it finished, as by the output token
 ///   limit, its last call may lack arguments even if what arrived is valid JSON, so such a reply
 ///   holds no tool use that may be incomplete.
@@ -463,8 +471,9 @@ pub trait Provider: Send + Sync {
     /// The model every request is sent to.
     fn model(&self) -> &str;
 
-    /// Stream the model's reply to `request`. The stream ends with [`ProviderEvent::Done`] or
-    /// yields a [`ProviderEvent::Error`]. Dropping it abandons the call.
+    /// Stream the model's reply to `request`, until a [`ProviderEvent::Done`] or a
+    /// [`ProviderEvent::Error`]. Core reads nothing after the first of either: it drops the stream,
+    /// so one that stays open holds nothing up. Dropping it before then abandons the call.
     fn complete(&self, request: ModelRequest) -> BoxStream<'static, ProviderEvent>;
 }
 

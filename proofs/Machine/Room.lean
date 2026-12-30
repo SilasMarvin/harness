@@ -22,7 +22,7 @@ def Room (past : List Event) (s : State) (h : Option Held) (n : Nat) : Prop :=
 
 /-- The same of a state that the kernel may act on. -/
 structure Fit (past : List Event) (s : State) (h : Option Held) (n : Nat) : Prop where
-  good : Good s
+  good : Fair s
   room : Room past s h n
 
 variable {i : Input} {n m k : Nat} {past : List Event} {s s' : State} {h h' : Option Held}
@@ -45,7 +45,8 @@ theorem Fit.le (f : Fit past s h n) (hm : m ≤ n) : Fit past s h m :=
 theorem Room.lists {g : kernel.State} {out : alloc.vec.Vec io.Effect}
     (r : Room past (View.state past g out) h n) :
     out.val.length + 2 * g.queue.val.length + 3 * g.pending.val.length + g.samples.val.length +
-      g.waits.val.length + g.marks.val.length + g.telling.val.length + 5 * g.calls.val.length +
+      3 * g.waits.val.length + g.roused.val.length + g.marks.val.length + g.untold.val.length +
+      g.telling.val.length + 5 * g.calls.val.length +
       (g.calls.val.map (·.writes.val)).sum + (g.interrupt.map View.interrupt).toList.length + n ≤
         Usize.max := by
   unfold Room load at r

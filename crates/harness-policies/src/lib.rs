@@ -24,6 +24,9 @@
 //! | [`Service`] | answers the request it was serving with an error reply, then waits for a delivery | waits for a delivery |
 //! | [`Collaborative`] | waits for a delivery | waits for a delivery |
 //!
+//! [`Service`] and [`Collaborative`] record a [`Served`] each time they end the work deliveries
+//! brought, naming those deliveries and how it ended.
+//!
 //! Custom policies can reuse [`run_until_end_turn`], [`TurnLoop`], and [`start`].
 //!
 //! [`Error::Interrupted`]: harness_core::Error::Interrupted
@@ -31,6 +34,7 @@
 mod chat;
 mod collaborative;
 mod delivery;
+mod serve;
 mod service;
 mod structured;
 mod turns;
@@ -38,8 +42,10 @@ mod turns;
 pub use chat::Chat;
 pub use collaborative::Collaborative;
 pub(crate) use delivery::DeliveryContent;
+pub use serve::ServeEnd;
+pub use serve::Served;
+pub use serve::Serving;
 pub use service::Service;
-pub use service::Serving;
 pub use structured::REJECTED_PROMPT;
 pub use structured::SCHEMA_INSTRUCTIONS;
 pub use structured::StructuredOutput;

@@ -41,6 +41,7 @@ def request : io.Request → Request
   | .Checkpoint ms => .checkpoint (messages ms)
   | .Context => .context
   | .Call => .call
+  | .Step => .step
   | .Sample => .sample
   | .Dispatch max => .dispatch max.val
 
@@ -142,7 +143,7 @@ def op : kernel.Op → Op
   | .Call op cut => .call op.val cut
   | .Dispatch op max => .dispatch op.val max.val
   | .Writing op => .writing op.val
-  | .Reporting => .reporting
+  | .Reporting op => .reporting op.val
 
 def interrupt (x : kernel.Interrupt) : Interrupt := ⟨x.op.val, x.note.map message⟩
 
@@ -167,7 +168,7 @@ def mark (m : kernel.Mark) : Mark := ⟨m.delivery.val, interrupt m.interrupt⟩
 
 def wait (w : kernel.Wait) : Wait := ⟨w.op.val, receive w.how⟩
 
-def sample (x : kernel.Sample) : Sample := ⟨x.op.val, x.cut, x.ended⟩
+def sample (x : kernel.Sample) : Sample := ⟨x.op.val, x.cut, x.by.map (·.val), x.ended⟩
 
 def pending (p : kernel.Pending) : Pending := ⟨p.op.val, request p.request, p.dropped⟩
 
@@ -189,6 +190,7 @@ def state (past : List Event) (s : kernel.State) (out : alloc.vec.Vec io.Effect)
   op := op s.op
   dropped := s.dropped
   landed := s.landed.map (·.val)
+  stepping := s.stepping
   pending := s.pending.val.map pending
   samples := s.samples.val.map sample
   calls := s.calls.val.map call
@@ -197,8 +199,10 @@ def state (past : List Event) (s : kernel.State) (out : alloc.vec.Vec io.Effect)
   inboxClosed := s.inbox_closed
   waits := s.waits.val.map wait
   resting := s.resting
+  roused := ids s.roused.val
   served := s.served.val
   interrupt := s.interrupt.map interrupt
+  untold := ids s.untold.val
   marks := s.marks.val.map mark
   telling := ids s.telling.val
   childrenClosed := s.children_closed

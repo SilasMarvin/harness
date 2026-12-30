@@ -56,7 +56,7 @@ def InPhase (s : State) : Phase → Prop
   | .running => s.resume = none ∧ ∀ t ∈ s.thens, t.isStart = false ∧ t ≠ .finished
   | .finishing => s.resume = none ∧ (∀ t ∈ s.thens, t.isStart = false ∧ t ≠ .finished) ∧
       s.pending = [] ∧ s.samples = [] ∧ s.telling = [] ∧ s.waits = [] ∧ s.landed = none ∧
-      s.inboxClosed = true ∧ (s.op = .none ∨ s.op = .reporting ∨ s.dropped = true)
+      s.inboxClosed = true ∧ (s.op = .none ∨ (∃ x, s.op = .reporting x) ∨ s.dropped = true)
   | .closing => s.Idle ∧ s.resume = none ∧
       (Closes s.thens ∨ s.failed = true ∧ ∀ t ∈ s.thens, t.isRecord)
   | .over => s.Idle ∧ s.resume = none ∧ s.thens = [] ∧ s.interrupt = none ∧ s.marks = [] ∧
@@ -64,7 +64,7 @@ def InPhase (s : State) : Phase → Prop
 
 /-- The operation in progress has its last write queued or in flight. -/
 def ending : Op → Bool
-  | .writing _ | .reporting => true
+  | .writing _ | .reporting _ => true
   | _ => false
 
 structure Sound (s : State) : Prop where
@@ -72,16 +72,19 @@ structure Sound (s : State) : Prop where
   /-- A dropped operation goes on for its calls or its write. -/
   dropped : s.dropped = true → (∃ op max, s.op = .dispatch op max) ∨ ∃ op, s.op = .writing op
   /-- Samples run beside nothing but a report. -/
-  samples : s.samples ≠ [] → s.op = .none ∨ s.op = .reporting
+  samples : s.samples ≠ [] → s.op = .none ∨ ∃ x, s.op = .reporting x
+  /-- An interrupt cuts the samples it finds. -/
+  uncut : s.canBeInterrupted = true → ∀ x ∈ s.samples, x.ended = false → x.by_ = none →
+    x.cut = false ∧ s.interrupt = none ∧ s.op = .none
   landed : s.landed.isSome → s.op = .none ∧ s.samples = []
   calls : s.calls ≠ [] → ∃ op max, s.op = .dispatch op max
-  telling : s.telling ≠ [] → s.op = .reporting
+  telling : s.telling ≠ [] → ∃ x, s.op = .reporting x
   /-- Only a dropped dispatch still waits to begin. -/
   kept : ∀ p ∈ s.pending, p.dropped = true → isDispatch p.request
   /-- An operation has one last write. -/
   ends : s.thens.countP (·.isEnd) = if ending s.op then 1 else 0
   done : ∀ op r l, .done op r l ∈ s.thens → s.op = .writing op
-  reported : ∀ op, .reported op ∈ s.thens → s.op = .reporting
+  reported : ∀ op, .reported op ∈ s.thens → s.op = .reporting op
   /-- A call runs once. -/
   callsDistinct : (s.calls.map (·.id)).Nodup
   /-- The writes of a call are counted. -/
@@ -94,6 +97,10 @@ structure Sound (s : State) : Prop where
   turn : ∀ op cut, s.op = .call op cut → s.history.turns ≠ maxTurns
   /-- Nothing of the work that ended was missed. -/
   rested : s.resting = true → s.served = s.taken
+  /-- Nothing runs that the policy waits for, and it was told of no interrupt. -/
+  idles : s.resting = true → (s.op.ticket = none ∨ s.dropped = true) ∧ s.samples = [] ∧
+    (∀ p ∈ s.pending, p.dropped = true) ∧ s.interrupt = none
+  roused : s.roused ≠ [] → s.resting = true
   /-- A record changes nothing. -/
   records : ∀ w ∈ s.queue, w.next.isRecord → ∃ source, w.items = [⟨.record, source⟩]
   recording : ∀ w, s.writing = some w → w.next.isRecord → w.after = s.history

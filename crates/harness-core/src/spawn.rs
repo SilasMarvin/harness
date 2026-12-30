@@ -2,51 +2,60 @@
 //!
 //! `Harness::spawn(agent)` and `Cx::spawn(agent, lifetime)` both return a [`SpawnBuilder`], which
 //! collects the seed (a prompt or messages) and an optional inbox, then spawns at `execute()`
-//! time. The two differ in the lineage and cancel scope they give the new agent.
+//! time. The two differ in the lineage and scope they give the new agent.
 //! `Harness::resume(id, agent)` returns a [`ResumeBuilder`], which continues an agent from its
 //! journal.
 
-use std::panic::AssertUnwindSafe;
+use std::mem::discriminant;
 use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicU64;
 
-use futures::FutureExt;
 use futures::TryStreamExt;
 use serde::Deserialize;
 use serde::Serialize;
-use tokio_util::task::task_tracker::TaskTrackerToken;
 
+use crate::after::After;
 use crate::agent::Agent;
 use crate::agent::AgentHandle;
-use crate::cancel::CancelScope;
-use crate::content::Block;
 use crate::content::Message;
-use crate::content::Role;
-use crate::content::ToolResult;
-use crate::content::ToolUse;
-use crate::content::text_content;
+use crate::cx::Cx;
+use crate::depth::checked_messages;
+use crate::depth::checked_params;
+use crate::driver::Driver;
+use crate::driver::Facts;
+use crate::driver::Launch;
+use crate::driver::ROOT;
+use crate::driver::Resumed;
+use crate::driver::Start;
+use crate::driver::Under;
+use crate::driver::start_pump;
+use crate::error::CancelCause;
 use crate::error::Error;
 use crate::error::Result;
-use crate::error::ToolError;
 use crate::event::AgentFinished;
+use crate::event::AgentSpawned;
+use crate::foreign::Guarded;
 use crate::harness::Harness;
 use crate::harness::RuntimeShared;
-use crate::harness::panic_message;
 use crate::id::AgentId;
 use crate::journal::Record;
 use crate::journal::Replay;
+use crate::journal::append;
 use crate::journal::is_open;
+use crate::journal::journal_error;
 use crate::journal::replay;
 use crate::lineage::Lineage;
 use crate::mailbox::InboxReservation;
 use crate::middleware::SpawnReq;
 use crate::middleware::compose;
 use crate::provider::UsageMeter;
-use crate::session::LastReply;
-use crate::session::UNKNOWN_OUTCOME;
+use crate::router::Route;
+use crate::session::Session;
 use crate::subscription::Event;
+use crate::terminal::ContextUpdateTerminal;
 use crate::tool::ToolSet;
-use crate::tool::UnansweredCall;
-use crate::writer::Writer;
+use crate::watched::Signal;
 
 /// What a sub-agent spawned with [`Cx::spawn`](crate::Cx::spawn) runs under, and so what ends it.
 /// Cancelling the spawning agent cancels a sub-agent of any lifetime but `Detached`.
@@ -71,85 +80,117 @@ enum Spawner<'a> {
     /// A root agent of this runtime.
     Harness(&'a Harness),
     /// A sub-agent of the agent this `Cx` belongs to.
-    Cx(&'a crate::cx::Cx, Lifetime),
+    Cx(&'a Cx, Lifetime),
 }
 
-/// Spawn `agent` as a sub-agent of the agent `cx` belongs to, under `lifetime`.
-async fn spawn_from_cx(
-    cx: &crate::cx::Cx,
+/// Where a new agent sits in the agent tree.
+struct Parent {
+    lineage: Lineage,
     lifetime: Lifetime,
-    agent: Agent,
-    seed: Vec<Arc<Message>>,
-    inbox: Option<InboxReservation>,
-) -> Result<AgentHandle> {
-    let scope = match lifetime {
-        Lifetime::Detached => None,
-        Lifetime::Agent => Some(&cx.inner.children),
-        Lifetime::Call if cx.is_agents_own() => {
-            return Err(Error::InvalidSpawn(
-                "Lifetime::Call through an agent's own Cx, which belongs to no call".into(),
-            ));
-        }
-        Lifetime::Call => Some(cx.spawn_scope()),
-    };
-    let (scope, scopes) = match scope {
-        None => (cx.inner.rt.root.clone(), Vec::new()),
-        Some(scope) => {
-            let cancel = scope.cancel_scope();
-            let Some(tokens) = scope.admit() else {
-                // Closed on purpose, as when its call ended, unless only the shutdown closed it.
-                return Err(match cancel.cause() {
-                    Some(_) => Error::Cancelled,
-                    None => Error::ShutDown,
-                });
-            };
-            (cancel.clone(), tokens)
-        }
-    };
-    let tool_use = cx.tool_use_id().map(str::to_string);
-    let usage = Some(cx.inner.usage.clone());
-    let parent = Parent { lineage: cx.child_lineage(), lifetime, scope, scopes, tool_use, usage };
-    run_spawn(&cx.inner.rt, agent, seed, None, parent, inbox).await
+    /// The scope that ends it. `None` under the runtime.
+    under: Option<Under>,
+    /// The parent's tool use that spawned it.
+    tool_use: Option<String>,
+    /// The parent's usage, which it counts toward.
+    usage: Option<Arc<UsageMeter>>,
+}
+
+impl Parent {
+    /// The runtime, for an agent with `lineage`.
+    fn runtime(lineage: Lineage) -> Self {
+        let lifetime = Lifetime::Detached;
+        Self { lineage, lifetime, under: None, tool_use: None, usage: None }
+    }
+
+    /// The agent `cx` belongs to, for a sub-agent under `lifetime`.
+    fn agent(cx: &Cx, lifetime: Lifetime) -> Result<Self> {
+        let scope = match lifetime {
+            Lifetime::Detached => None,
+            Lifetime::Agent => Some(ROOT),
+            Lifetime::Call if cx.is_agents_own() => {
+                return Err(Error::InvalidSpawn(
+                    "Lifetime::Call through an agent's own Cx, which belongs to no call".into(),
+                ));
+            }
+            Lifetime::Call => Some(cx.scope()),
+        };
+        let under = match scope {
+            Some(scope) => Some(cx.driver().under(scope).map_err(CancelCause::from)?),
+            None => None,
+        };
+        Ok(Self {
+            lineage: cx.child_lineage(),
+            lifetime,
+            under,
+            tool_use: cx.tool_use_id().map(str::to_string),
+            usage: Some(cx.facts().usage.clone()),
+        })
+    }
 }
 
 /// The error an abandoned agent's `AgentFinished` holds.
 const ABANDONED: &str = "abandoned: finished without running after its process stopped";
 
 /// See [`Harness::abandon`].
-pub(crate) async fn abandon(runtime: &RuntimeShared, id: AgentId) -> Result<()> {
-    let _running = runtime.tasks.token();
-    if runtime.tasks.is_closed() {
-        return Err(Error::ShutDown);
-    }
+pub(crate) async fn abandon(runtime: &Arc<RuntimeShared>, id: AgentId) -> Result<()> {
     // Held until the `AgentFinished` is journaled, so nothing in this runtime resumes the agent
     // meanwhile.
-    let events = Some(Arc::downgrade(&runtime.events));
-    let _claim = InboxReservation::adopt(runtime.router.clone(), id, events)?;
+    let claim = claim(runtime, id).await?;
     let records = load_records(runtime, id).await?;
-    if records.is_empty() {
-        return Err(Error::NotJournaled(id));
-    }
     if !is_open(records) {
         return Err(Error::AlreadyFinished(id));
     }
-    let finished = AgentFinished {
+    let finished = Arc::new(Event::from(AgentFinished {
         agent: id,
         message: None,
         error: Some(ABANDONED.into()),
         cancel_cause: None,
+    }));
+    let (rt, running) = (runtime.clone(), runtime.enter()?);
+    // On a task, so that subscribers get the event if the journal does, whoever drops this.
+    let write = async move {
+        // The runtime closes its journal and subscriptions only once `running` is dropped.
+        let held = (claim, running);
+        append(rt.journal(), vec![finished.clone()]).await?;
+        held.0.driver().finish_unstarted(finished);
+        Ok(())
     };
-    Writer::new().record(runtime, vec![Arc::new(finished.into())]).await
+    let written = crate::executor::spawn(&**runtime.executor(), write).await;
+    written.map_err(|_| Error::Journal("the journal write's task did not finish".into()))?
 }
 
-/// The latest context checkpoint and its suffix, or the complete agent stream.
+/// Claim `id`, to continue or finish its agent. A start of it that was given up is not in the way
+/// but while it is cleared away, which this waits for. Fails with [`Error::DuplicateAgent`] when
+/// anything else is registered there.
+async fn claim(runtime: &Arc<RuntimeShared>, id: AgentId) -> Result<InboxReservation> {
+    loop {
+        match runtime.reserve_inbox_at(id) {
+            Err(Error::DuplicateAgent(_)) => {}
+            claimed => return claimed,
+        }
+        let driver = match runtime.router.route(id) {
+            Ok(Route::Agent(driver)) if driver.is_given_up() => driver,
+            Ok(_) => return Err(Error::DuplicateAgent(id)),
+            // It has ended since.
+            Err(_) => continue,
+        };
+        driver.over.wait().await;
+    }
+}
+
+/// The latest context checkpoint of `id` and what follows it, or all its records. Fails with
+/// [`Error::NotJournaled`] when there are none, and with [`Error::ShutDown`] once a shutdown
+/// begins.
 async fn load_records(runtime: &RuntimeShared, id: AgentId) -> Result<Vec<Record>> {
-    runtime.journal().load_resume(id).try_collect().await.map_err(journal_error)
-}
-
-fn journal_error(e: Error) -> Error {
-    match e {
-        Error::Journal(_) => e,
-        other => Error::Journal(other.to_string()),
+    let records = tokio::select! {
+        biased;
+        () = runtime.stopping.wait() => return Err(Error::ShutDown),
+        records = runtime.journal().load_resume(id).try_collect::<Vec<_>>() => records,
+    };
+    match records {
+        Ok(records) if records.is_empty() => Err(Error::NotJournaled(id)),
+        Ok(records) => Ok(records),
+        Err(error) => Err(journal_error(error)),
     }
 }
 
@@ -165,137 +206,28 @@ fn first_lineage(records: &[Record]) -> Lineage {
         .unwrap_or_else(Lineage::root)
 }
 
-/// The history, latest reply, turn count and repair to resume from.
-fn resume_context(records: &[Record], agent: AgentId) -> Result<Resume> {
-    let Replay { history, last_reply, turn, interrupted } = replay(records, Some(agent))?;
-    let unanswered = unanswered(agent, &history)?;
-    let after = records.last().map(|r| r.seq);
-    Ok(Resume { history, unanswered, last_reply, turn, interrupted, after })
-}
-
-/// `history` with its leading system message replaced by `instructions`, or with `instructions`
-/// inserted at its head when it does not start with one. `None` when it already starts with
-/// `instructions`.
-pub(crate) fn with_instructions(
-    history: &[Arc<Message>],
-    instructions: &Arc<Message>,
-) -> Result<Option<Vec<Arc<Message>>>> {
-    let kept = match history.first() {
-        Some(first) if first.role == Role::System => {
-            if serde_json::to_value(first)? == serde_json::to_value(instructions)? {
-                return Ok(None);
-            }
-            &history[1..]
-        }
-        _ => history,
-    };
-    Ok(Some(std::iter::once(instructions.clone()).chain(kept.iter().cloned()).collect()))
-}
-
-/// The tool uses at the end of `history` that no tool result answers, as when the agent stopped
-/// mid-dispatch. Fails when an unanswered tool use is followed by anything but tool messages,
-/// because results appended after that cannot directly follow their tool use.
-fn unanswered(agent: AgentId, history: &[Arc<Message>]) -> Result<Vec<ToolUse>> {
-    let mut pending: Vec<ToolUse> = Vec::new();
-    for (i, message) in history.iter().enumerate() {
-        if !pending.is_empty() && message.role != Role::Tool {
-            return Err(Error::Journal(format!(
-                "agent {agent}: tool uses {pending:?} are unanswered before message {i}; resuming \
-                 cannot place results for them"
-            )));
-        }
-        for block in &message.content {
-            match block {
-                Block::ToolUse(tool_use) => pending.push(tool_use.clone()),
-                Block::ToolResult(result) => pending.retain(|tool_use| tool_use.id != result.id),
-                Block::Text(_)
-                | Block::Image(_)
-                | Block::Json(_)
-                | Block::Thinking(_)
-                | Block::RedactedThinking(_)
-                | Block::Custom(_) => {}
-            }
-        }
-    }
-    Ok(pending)
-}
-
-/// A tool message answering each of `agent`'s `unanswered` tool uses with the result its tool
-/// recovers ([`DynTool::recover`](crate::DynTool::recover)), or an `unknown outcome` error result.
-/// `None` when there are none.
-pub(crate) async fn recovered_results(
-    runtime: &RuntimeShared,
-    agent: AgentId,
-    tools: &ToolSet,
-    unanswered: Vec<ToolUse>,
-) -> Option<Arc<Message>> {
-    if unanswered.is_empty() {
-        return None;
-    }
-    let mut results = Vec::with_capacity(unanswered.len());
-    for tool_use in unanswered {
-        let id = tool_use.id.clone();
-        let recovered = match tools.get(&tool_use.name) {
-            Some(tool) => {
-                let call = UnansweredCall { agent, tool_use, journal: runtime.journal() };
-                AssertUnwindSafe(async move { tool.recover(call).await }).catch_unwind().await
-            }
-            None => Ok(None),
-        };
-        let (content, is_error) = match recovered {
-            Ok(Some(Ok(value))) => (value.into_content(), false),
-            Ok(Some(Err(ToolError::Failed(value)))) => (value.into_content(), true),
-            Ok(Some(Err(ToolError::Cancelled(_))) | None) => (text_content(UNKNOWN_OUTCOME), true),
-            Err(panic) => {
-                let message = format!("tool panicked while recovering: {}", panic_message(&panic));
-                (text_content(message), true)
-            }
-        };
-        results.push(ToolResult { id, content, is_error });
-    }
-    Some(Arc::new(Message::tool_results(results)))
-}
-
-/// A resumed agent's journaled history, the tool uses it left unanswered, its latest reply, its
-/// turn count, whether its latest work ended in an interrupt, and the sequence of the newest record
-/// read.
-struct Resume {
-    history: Vec<Arc<Message>>,
-    unanswered: Vec<ToolUse>,
-    last_reply: Option<LastReply>,
-    turn: u32,
-    interrupted: bool,
+/// What a resume read of its agent.
+pub(crate) struct Resume {
+    replay: Replay,
+    /// The sequence of the newest record read.
     after: Option<u64>,
 }
 
-/// Where a new agent sits in the agent tree: its lineage, what ends it, the scope its own is a
-/// child of, its admission to the spawn scopes that wait for it, the parent's tool use that
-/// spawned it, and the usage of the parent it counts toward.
-struct Parent {
-    lineage: Lineage,
-    lifetime: Lifetime,
-    scope: CancelScope,
-    scopes: Vec<TaskTrackerToken>,
-    tool_use: Option<String>,
-    usage: Option<Arc<UsageMeter>>,
-}
+/// Someone waits for a spawn, until this is dropped.
+#[derive(Default)]
+struct Waited(Arc<Signal>);
 
-impl Parent {
-    /// A place under `harness`'s runtime, with `lineage`.
-    fn root(harness: &Harness, lineage: Lineage) -> Self {
-        Self {
-            lineage,
-            lifetime: Lifetime::Detached,
-            scope: harness.shared.root.clone(),
-            scopes: Vec::new(),
-            tool_use: None,
-            usage: None,
-        }
+impl Drop for Waited {
+    fn drop(&mut self) {
+        let mut after = After::default();
+        self.0.fire(&mut after);
+        after.run();
     }
 }
 
-/// Runs the runtime's spawn middleware, then the child agent's, then the spawn terminal. Fails
-/// with [`Error::ShutDown`] once the runtime is shutting down.
+/// Runs the runtime's spawn middleware, then the child agent's, then [`start`]. Fails with
+/// [`Error::ShutDown`] once the runtime is shutting down. Stops waiting as soon as what would end
+/// the new agent does: an agent that has started by then runs on, to be stopped by the same.
 async fn run_spawn(
     runtime: &Arc<RuntimeShared>,
     agent: Agent,
@@ -304,43 +236,157 @@ async fn run_spawn(
     parent: Parent,
     inbox: Option<InboxReservation>,
 ) -> Result<AgentHandle> {
-    // Holding a tracker token keeps `shutdown` waiting for this spawn; the terminal checks again
-    // for a shutdown that began after this check.
-    let running = runtime.tasks.token();
-    if runtime.tasks.is_closed() {
+    if runtime.is_shutting_down() {
         return Err(Error::ShutDown);
     }
     let chain = compose(&runtime.spawn_mw, &agent.spawn_mw, runtime.spawn_terminal.clone());
-    let (reservation, live_agents) = runtime.reserve_live();
-    let (resumed, unanswered, last_reply, resumed_turn, resumed_after, resumed_interrupted) =
-        match resume {
-            Some(Resume { history, unanswered, last_reply, turn, interrupted, after }) => {
-                (Some(history), unanswered, last_reply, Some(turn), after, interrupted)
-            }
-            None => (None, Vec::new(), None, None, None, false),
-        };
+    let (live, live_agent_count) = runtime.reserve_live();
+    let parents = parent.under.as_ref().map(|under| (under.driver().clone(), under.stopped()));
+    let failed = Arc::<OnceLock<_>>::default();
+    let waited = Waited::default();
     let req = SpawnReq {
         agent,
         seed,
-        resumed,
-        unanswered,
-        last_reply,
-        resumed_turn,
-        resumed_after,
-        resumed_interrupted,
+        resume,
         lineage: parent.lineage,
         lifetime: parent.lifetime,
         tool_use: parent.tool_use,
         parent_usage: parent.usage,
-        live_agent_count: live_agents,
+        live_agent_count,
         inbox,
-        parent_scope: parent.scope,
-        scopes: parent.scopes,
+        under: parent.under,
         runtime: runtime.clone(),
-        reservation,
-        _running: running,
+        live,
+        over: waited.0.clone(),
+        failed: failed.clone(),
     };
-    chain.run(req).await
+    let stop_error = |parent: &Driver| {
+        parent.stop_cause().map_or(Error::Cancelled, |cause| CancelCause::from(cause).into())
+    };
+    let stopped = async {
+        let Some((parent, stopped)) = &parents else {
+            runtime.stopping.wait().await;
+            return Error::ShutDown;
+        };
+        stopped.signal().wait().await;
+        stop_error(parent)
+    };
+    let error = tokio::select! {
+        biased;
+        spawned = chain.run(req) => match spawned {
+            Err(error) if error.ends_agent() => error,
+            spawned => return spawned,
+        },
+        error = stopped => return Err(error),
+    };
+    // What the start failed with, or what ends the new agent, is told as it is.
+    match &parents {
+        _ if failed.get() == Some(&discriminant(&error)) => Err(error),
+        None if runtime.is_shutting_down() => Err(Error::ShutDown),
+        Some((parent, stopped)) if parent.stop_cause().is_some() || stopped.signal().is_fired() => {
+            Err(stop_error(parent))
+        }
+        _ => Err(error.of_chain()),
+    }
+}
+
+/// Starts the agent `req` describes. Returns once its spawn is journaled and its policy runs. Once
+/// nobody waits for the spawn, as when a middleware runs this on a task of its own, it is given up
+/// as a dropped one is.
+pub(crate) async fn start(req: SpawnReq) -> Result<AgentHandle> {
+    let SpawnReq {
+        agent,
+        seed,
+        resume,
+        lineage,
+        lifetime,
+        tool_use,
+        parent_usage,
+        live_agent_count: _,
+        failed: _,
+        over,
+        inbox,
+        under,
+        runtime,
+        live,
+    } = req;
+    let tools = Arc::new(ToolSet::of(agent.tools)?);
+    let params = checked_params(agent.params, "the agent's model params")
+        .map_err(|e| Error::InvalidSpawn(e.to_string()))?;
+    let seed =
+        checked_messages(seed, "the seed").map_err(|e| Error::InvalidSpawn(e.to_string()))?;
+    let reservation = inbox.unwrap_or_else(|| runtime.reserve_inbox());
+    let driver = reservation.driver().clone();
+    let id = driver.id;
+
+    let mut instructions = agent.instructions.map(|text| Arc::new(Message::system(text)));
+    let mut brought = seed.len();
+    let mut after = None;
+    let resumed = resume.map(|resume| {
+        let Replay { ids, entries, history, last_reply } = resume.replay;
+        after = resume.after;
+        // Into an empty history they go as its first message, like a new agent's.
+        let instructions = match history.first() {
+            Some(first) => instructions.take().filter(|instructions| instructions != first),
+            None => None,
+        };
+        Resumed { ids, entries, history, last_reply, instructions }
+    });
+    if resumed.is_none() {
+        brought += usize::from(instructions.is_some());
+    }
+    let seed: Vec<Arc<Message>> = instructions.into_iter().chain(seed).collect();
+
+    let facts = Arc::new(Facts {
+        name: agent.name.clone(),
+        lineage: lineage.clone(),
+        lifetime,
+        usage: Arc::new(UsageMeter::new(parent_usage.as_ref())),
+        tools,
+        tool_chain: compose(&runtime.tool_mw, &agent.tool_mw, runtime.tool_terminal.clone()),
+        calls: AtomicU64::new(0),
+    });
+    let spawned = AgentSpawned {
+        agent: id,
+        lineage,
+        policy: agent.policy.name().into_owned(),
+        name: agent.name,
+        resumed: resumed.is_some(),
+        after,
+        tool_use,
+        lifetime: Some(lifetime),
+    };
+    let context_chain =
+        compose(&runtime.context_mw, &agent.context_mw, Arc::new(ContextUpdateTerminal));
+    let model_chain = compose(&runtime.model_mw, &agent.model_mw, runtime.model_terminal.clone());
+    let cx = Cx::for_agent(&driver, &facts);
+    let session = Session::new(cx, agent.provider, params, context_chain, model_chain);
+    let launch = Launch {
+        facts: facts.clone(),
+        start: Start { policy: agent.policy, session: Guarded::new(session), brought },
+        spawned,
+        keep_parked: agent.keep_parked_calls,
+        seed,
+        resumed,
+        live,
+        running: runtime.enter()?,
+    };
+    if over.is_fired() {
+        return Err(Error::Cancelled);
+    }
+    let started = driver.launch(&runtime, launch, under)?;
+    start_pump(&driver);
+    let started = tokio::select! {
+        biased;
+        started = started => started,
+        () = over.wait() => return Err(Error::Cancelled),
+    };
+    if let Err(error) = started {
+        // So that its id is free again when this returns.
+        driver.over.wait().await;
+        return Err(error);
+    }
+    Ok(AgentHandle::new(driver, facts))
 }
 
 /// Builder for a pending spawn. Constructed by
@@ -364,7 +410,7 @@ impl<'a> SpawnBuilder<'a> {
         Self::new(Spawner::Harness(harness), agent)
     }
 
-    pub(crate) fn sub_agent(cx: &'a crate::cx::Cx, agent: Agent, lifetime: Lifetime) -> Self {
+    pub(crate) fn sub_agent(cx: &'a Cx, agent: Agent, lifetime: Lifetime) -> Self {
         Self::new(Spawner::Cx(cx, lifetime), agent)
     }
 
@@ -396,15 +442,21 @@ impl<'a> SpawnBuilder<'a> {
     /// [`Error::ShutDown`] once [`Harness::shutdown`] has been called, with
     /// [`Error::AlreadyJournaled`] when the journal already holds records of the reservation's id,
     /// and as [`Cx::spawn`](crate::Cx::spawn) says for a sub-agent.
+    ///
+    /// Dropping the future before the agent's `AgentSpawned` is being journaled gives the spawn up
+    /// and journals nothing. Dropped later, the agent starts and runs as it would have.
     pub async fn execute(self) -> Result<AgentHandle> {
         let Self { spawner, agent, seed, inbox } = self;
         let inbox = inbox.map(InboxReservation::share);
         match spawner {
             Spawner::Harness(harness) => {
-                let parent = Parent::root(harness, Lineage::root());
+                let parent = Parent::runtime(Lineage::root());
                 run_spawn(&harness.shared, agent, seed, None, parent, inbox).await
             }
-            Spawner::Cx(cx, lifetime) => spawn_from_cx(cx, lifetime, agent, seed, inbox).await,
+            Spawner::Cx(cx, lifetime) => {
+                let parent = Parent::agent(cx, lifetime)?;
+                run_spawn(cx.runtime(), agent, seed, None, parent, inbox).await
+            }
         }
     }
 }
@@ -449,25 +501,32 @@ impl<'a> ResumeBuilder<'a> {
     /// Resume the agent. Returns the [`AgentHandle`] for it.
     ///
     /// Fails with [`Error::DuplicateAgent`] while the id is registered (the agent is still
-    /// running or its inbox is reserved), with [`Error::NotJournaled`] when the journal holds
-    /// nothing for it, and with [`Error::ShutDown`] once [`Harness::shutdown`] has been called.
-    /// Also fails with [`Error::StaleResume`], journaling nothing, when another runtime sharing
-    /// the journal wrote to the agent or removed it after this resume read it; resuming again
-    /// reads its current records.
+    /// running or its inbox is reserved), but waits for a start of it that was dropped before it
+    /// journaled anything to be cleared away. Fails with [`Error::NotJournaled`] when the journal
+    /// holds nothing for it, and with [`Error::ShutDown`] once [`Harness::shutdown`] has been
+    /// called. Also fails with [`Error::StaleResume`], journaling nothing, when another runtime
+    /// sharing the journal wrote to the agent or removed it after this resume read it; resuming
+    /// again reads its current records.
+    ///
+    /// All a resume appends is one write. If that fails with an [`Error::Journal`], the journal may
+    /// hold it nevertheless, and nothing more is written: another runtime may have resumed the
+    /// agent by then. The agent stays open, and resuming it again is allowed; if the write was
+    /// kept, the seed is then in the history twice.
+    ///
+    /// Dropping the future before that write is being made gives the resume up and journals
+    /// nothing; [`Tool::recover`](crate::Tool::recover) is stopped. Dropped later, the agent starts
+    /// and runs as it would have.
     pub async fn execute(self) -> Result<AgentHandle> {
         let Self { harness, id, agent, seed } = self;
         let shared = &harness.shared;
         // Claim the id before reading its journal, so nothing in this runtime appends to it
         // between the read and the claim. The journal refuses the resume's `AgentSpawned` if
         // another runtime has appended since.
-        let events = Some(Arc::downgrade(&shared.events));
-        let reservation = InboxReservation::adopt(shared.router.clone(), id, events)?;
+        let reservation = claim(shared, id).await?;
         let records = load_records(shared, id).await?;
-        if records.is_empty() {
-            return Err(Error::NotJournaled(id));
-        }
-        let parent = Parent::root(harness, first_lineage(&records));
-        let resume = resume_context(&records, id)?;
+        let parent = Parent::runtime(first_lineage(&records));
+        let after = records.last().map(|record| record.seq);
+        let resume = Resume { replay: replay(&records, Some(id))?, after };
         run_spawn(shared, agent, seed, Some(resume), parent, Some(reservation)).await
     }
 }

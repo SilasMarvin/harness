@@ -114,6 +114,7 @@ reaches it.
 | `Machine/Act.lean`, `Machine/Walk/` | The small actions a step is made of, and the proof that each step is a sequence of them |
 | `Machine/Sound.lean`, `Machine/Keep/` | The invariant of the model, and the proof that each action keeps it |
 | `Machine/Quiet.lean`, `Machine/Journal.lean` | What an action does to the journal |
+| `Machine/Order.lean`, `Machine/Apart.lean` | The order in which the calls of a dispatch start, and why no two of what the state holds have a ticket in common |
 | `Machine/Shape.lean`, `Machine/Legal.lean`, `Machine/Queued.lean` | What the writes that wait hold, and why they are legal one after the other |
 | `Machine/Good.lean`, `Machine/Run.lean` | The invariants together, and induction over the actions of a step |
 | `Machine/Drained.lean`, `Machine/Writes.lean` | When the kernel writes |

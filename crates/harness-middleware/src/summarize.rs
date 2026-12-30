@@ -262,9 +262,11 @@ impl Policy for SummaryPolicy {
             tools: Vec::new(),
             params: self.params.clone(),
         };
-        let outcome = tokio::time::timeout(self.timeout, session.sample(request))
-            .await
-            .map_err(|_| Error::TimedOut)??;
+        let outcome = tokio::select! {
+            biased;
+            outcome = session.sample(request) => outcome?,
+            () = session.cx().sleep(self.timeout) => return Err(Error::TimedOut),
+        };
         if !matches!(outcome.stop, StopReason::EndTurn | StopReason::StopSequence) {
             return Err(Error::UnexpectedStop(outcome.stop));
         }

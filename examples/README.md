@@ -40,6 +40,11 @@ Run one with `cargo run -p <name>`.
    named peers that discuss the task under `Collaborative`, sending to each other through reserved
    inboxes, until each calls `finish_review`. It takes the prompt:
    `cargo run -p collaborative-review -- "review the error types in crates/harness-core"`.
+7. [`acp-agent`](acp-agent): a coding agent that an editor drives over the
+   [Agent Client Protocol](https://agentclientprotocol.com), each session a `Service` agent. The
+   user allows or rejects its tool calls and can cancel a turn, and a session loaded again replays
+   its conversation and goes on with what was under way. The editor starts it with the path of its
+   SQLite journal: `acp-agent sessions.db`.
 
 Three more live beside the crates they exercise:
 

@@ -11,7 +11,8 @@ use harness_core::Journal;
 use harness_core::Record;
 
 /// A [`Journal`] that keeps records in memory, for as long as it lives, and shares the events with
-/// whoever appended them. It takes and refuses what a durable journal does.
+/// whoever appended them. It takes and refuses what a durable journal does. Give it to one
+/// [`Harness`](harness_core::Harness) at a time: two that share it can both resume an agent.
 #[derive(Default)]
 pub struct MemoryJournal {
     records: Mutex<Vec<Record>>,

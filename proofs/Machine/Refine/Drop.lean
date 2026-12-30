@@ -1,3 +1,4 @@
+import Machine.Refine.Inbox
 import Machine.Refine.Ops
 
 /-!
@@ -98,7 +99,7 @@ theorem drop_waiting (op : U64) : ∃ b g', kernel.ops.State.drop_waiting g op =
   have s1 := fun n (f : Small g out n) => f.samples h2
   generalize { g with samples := v } = g1 at *
   cases o with
-  | some b => exact ⟨true, g1, by simp [h1], by simp, s1⟩
+  | some x => exact ⟨true, g1, by simp [h1], by simp, s1⟩
   | none =>
     by_cases ht : op ∈ g1.telling.val
     · obtain ⟨w, h4, h5⟩ := History.Refine.without g1.telling.deref op
@@ -126,6 +127,27 @@ theorem abandon (op : U64) : kernel.ops.State.abandon g op =
     View.state past { g with op := .Dispatch op 0#usize, dropped := true, landed := none } out =
       (View.state past g out).abandon op.val := ⟨rfl, rfl⟩
 
+/-- The last wait for input takes the rest with it. -/
+theorem wake_if_none_waits (g : kernel.State) (out) :
+    ∃ g', kernel.inbox.State.wake_if_none_waits g = ok g' ∧
+      View.state past g' out = (View.state past g out).wakeIfNoneWaits ∧
+      ∀ n, Small g out n → Small g' out n := by
+  unfold kernel.inbox.State.wake_if_none_waits State.wakeIfNoneWaits
+  rw [waits_for_input (past := past) g out]
+  by_cases h1 : g.roused.val = [] ∧ ¬ (View.state past g out).waitsForInput = true
+  · refine ⟨{ g with resting := false, roused := alloc.vec.Vec.new U64 }, ?_, ?_, ?_⟩
+    · simp [h1.1, h1.2, kernel.inbox.State.wake]
+    · rw [ite_eq_left (by simpa [History.View.ids] using h1)]
+      simp [View.state, State.wake]
+    · intro n f
+      exact ⟨by have := f.lists; simp; omega, f.opened, f.starting⟩
+  · refine ⟨g, ?_, ?_, fun n f => f⟩
+    · by_cases h2 : g.roused.val = []
+      · simp [h2, show (View.state past g out).waitsForInput = true from
+          Classical.byContradiction fun h => h1 ⟨h2, h⟩]
+      · simp [h2]
+    · rw [ite_eq_right (by simpa [History.View.ids] using h1)]
+
 theorem drop_op (op : U64) (f : Small g out 1) :
     Gives past (kernel.ops.State.drop_op g op out) ((View.state past g out).dropOp op.val) := by
   obtain ⟨b, g1, h1, h2, h3⟩ := drop_waiting (past := past) (g := g) (out := out) op
@@ -133,62 +155,75 @@ theorem drop_op (op : U64) (f : Small g out 1) :
   unfold kernel.ops.State.drop_op State.dropOp
   rw [h2]
   simp only [h1, bind_ok]
-  have told := told (past := past) op (.Err .Dropped) f1
   have ended := end_op (past := past) op (.Err .Dropped) f1
   cases b with
-  | true => simpa using told
+  | true =>
+    obtain ⟨w, h4, -, h5⟩ := tell (past := past) (out := out) op (.Err .Dropped)
+      (by have := f1.lists; omega)
+    obtain ⟨g3, h6, h7, -⟩ := wake_if_none_waits (past := past) g1 w
+    exact ⟨g3, w, by simp [h4, h6], by simp only [ite_true]; rw [h7, h5]; rfl⟩
   | false =>
+    by_cases hr : op ∈ g1.roused.val
+    · obtain ⟨v, h4, h5⟩ := History.Refine.without g1.roused.deref op
+      obtain ⟨g3, h6, h7, -⟩ := wake_if_none_waits (past := past) { g1 with roused := v } out
+      refine ⟨g3, out, by simp [History.Refine.has, hr, h4, h6], ?_⟩
+      rw [h7]
+      simp [History.Refine.mem_ids.mpr hr, View.state, h5, ← History.Refine.ids_without]
+    have hr' : ¬ op.val ∈ (View.state past g1 out).roused := fun h =>
+      hr (History.Refine.mem_ids.mp h)
+    have hh : ids.has g1.roused.deref op = ok false := by simp [History.Refine.has, hr]
+    simp only [Bool.false_eq_true, ite_false, hr', hh, bind_ok]
     have eq : ∀ running : U64, running.val = op.val ↔ running = op :=
       fun running => ⟨UScalar.eq_of_val_eq, congrArg UScalar.val⟩
     cases ho : g1.op with
     | None =>
       by_cases hl : g1.landed = some op
-      · exact ⟨_, out, by simp [ho, hl, abandon (past := past) (out := out)]; rfl,
-          by simp [ho, hl, State.abandon, View.state]⟩
+      · exact ⟨_, out, by simp [hh, ho, hl, abandon (past := past) (out := out)]; rfl,
+          by simp [hh, ho, hl, State.abandon, View.state]⟩
       · have : ¬ g1.landed.map (·.val) = some op.val := by
           cases hv : g1.landed with
           | none => simp
           | some l => simpa [hv, eq] using hl
-        refine ⟨g1, out, ?_, by simp [ho, this]⟩
+        refine ⟨g1, out, ?_, by simp [hh, ho, this]⟩
         cases hv : g1.landed with
         | none =>
           have : { g1 with op := .None, landed := none } = g1 := by cases g1; simp_all
-          simp [ho, hv, this]
+          simp [hh, ho, hv, this]
         | some l =>
           have h4 : { g1 with op := .None, landed := some l } = g1 := by cases g1; simp_all
           have : ¬ l = op := by simpa [hv] using hl
-          simp [ho, hv, h4, this]
+          simp [hh, ho, hv, h4, this]
     | Context running cut =>
       by_cases hr : running = op
-      · simpa [ho, hr] using ended
-      · exact ⟨g1, out, by simp [ho, hr], by simp [ho, eq, hr]⟩
+      · simpa [hh, ho, hr] using ended
+      · exact ⟨g1, out, by simp [hh, ho, hr], by simp [hh, ho, eq, hr]⟩
     | Call running cut =>
       by_cases hr : running = op
-      · simpa [ho, hr] using ended
-      · exact ⟨g1, out, by simp [ho, hr], by simp [ho, eq, hr]⟩
+      · simpa [hh, ho, hr] using ended
+      · exact ⟨g1, out, by simp [hh, ho, hr], by simp [hh, ho, eq, hr]⟩
     | Dispatch running max =>
       by_cases hr : running = op
       · cases hd : g1.dropped with
-        | true => exact ⟨g1, out, by simp [ho, hr, hd], by simp [ho, hr, hd]⟩
+        | true => exact ⟨g1, out, by simp [hh, ho, hr, hd], by simp [hh, ho, hr, hd]⟩
         | false =>
           obtain ⟨w, h4, h5, h6⟩ := tell (past := past) (out := out) op (.Err .Dropped)
             (by have := f1.lists; omega)
           have := abort_calls (past := past) (g := { g1 with dropped := true }) (out := w)
             .Cancelled (by have := f1.lists; simp [h5]; omega)
           rw [h6] at this
-          simp [ho, hr, hd, h4] at this ⊢
+          simp [hh, ho, hr, hd, h4] at this ⊢
           exact this
-      · exact ⟨g1, out, by simp [ho, hr], by simp [ho, eq, hr]⟩
+      · exact ⟨g1, out, by simp [hh, ho, hr], by simp [hh, ho, eq, hr]⟩
     | Writing running =>
       by_cases hr : running = op
       · cases hd : g1.dropped with
-        | true => exact ⟨g1, out, by simp [ho, hr, hd], by simp [ho, hr, hd]⟩
+        | true => exact ⟨g1, out, by simp [hh, ho, hr, hd], by simp [hh, ho, hr, hd]⟩
         | false =>
           obtain ⟨w, h4, h5, h6⟩ := tell (past := past) (out := out) op (.Err .Dropped)
             (by have := f1.lists; omega)
-          exact ⟨{ g1 with dropped := true }, w, by simp [ho, hr, hd, h4],
-            by rw [h6]; simp [ho, hr, hd, View.state]⟩
-      · exact ⟨g1, out, by simp [ho, hr], by simp [ho, eq, hr]⟩
-    | Reporting => exact ⟨g1, out, by simp [ho], by simp [ho]⟩
+          exact ⟨{ g1 with dropped := true }, w, by simp [hh, ho, hr, hd, h4],
+            by rw [h6]; simp [hh, ho, hr, hd, View.state]⟩
+      · exact ⟨g1, out, by simp [hh, ho, hr], by simp [hh, ho, eq, hr]⟩
+    | Reporting x => exact ⟨g1, out, by simp [hh, ho], by simp [ho]⟩
 
 end Machine.Refine

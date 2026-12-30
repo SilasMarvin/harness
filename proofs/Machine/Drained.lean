@@ -62,7 +62,7 @@ theorem Drained.act (d : Drained s) (q : Queued s) (k : Sound s) (a : Act i n m 
       exact ⟨rfl, s.stop, by simp [Write.entries, hf, agent]⟩
   case spawn => intro hf; exact absurd (hf.symm.trans (early (.inl ‹_›))) (by simp)
   case resumeWrite => intro hf; exact absurd (hf.symm.trans (early (.inr (by simp [*])))) (by simp)
-  case startOne hh _ _ => intro hf; simp [halted, show s.failed = true from hf] at hh
+  case startOne hh _ _ _ => intro hf; simp [halted, show s.failed = true from hf] at hh
   all_goals first
     | exact d
     | exact (legal ‹_› ‹_› ‹_›).elim
@@ -81,7 +81,7 @@ theorem drained_loseRest (k : Sound s) (hf : s.failed = true) (hw : s.writing = 
   unfold loseRest
   rw [he]
   simp only [abort, abortCalls_eq, abortSamples, abortOp, sayAll, forgetInterrupts,
-    forgetInterrupt, endWaits, finish, enqueue, h2, h1]
+    forgetInterrupt, endWaits_eq, finish, enqueue, h2, h1]
   split <;> intro _ <;> refine ⟨by simp [Write.entries, agent], ?_⟩ <;>
   · simp only
     split
@@ -129,11 +129,11 @@ theorem Drained.failed (k : Sound s) {w : Writing} (hw : s.writing = some w) {re
       · simpa using h3
 
 /-- What holds through an input that is no failure, and is restored after one that is. -/
-theorem Drained.take (d : Drained s) (g : Good s) (c : i.Counted) :
+theorem Drained.take (d : Drained s) (g : Good s) (c : i.Counted) (fresh : ¬ s.Stale i) :
     Drained ((s.arrive i).take i) := by
   cases hi : i.fails with
   | false =>
-    exact g.take_ind (P := fun t _ => Drained t) c (fun _ => d)
+    exact g.take_ind (P := fun t _ => Drained t) c fresh (fun _ => d)
       (fun {d' w n m t h} hi' hw a hu => by
         subst hi'
         refine Drained.act (s := s.arrive (.written d')) d (g.queued.arrive _ _)

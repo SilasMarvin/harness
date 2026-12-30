@@ -49,7 +49,7 @@ pub enum Input {
         /// How.
         end: ContextEnd,
     },
-    /// The model chain of a [`Request::Call`] or [`Request::Sample`] ended.
+    /// The model chain of a [`Request::Call`], [`Request::Step`] or [`Request::Sample`] ended.
     ModelEnded {
         /// The operation.
         op: Ticket,
@@ -141,6 +141,9 @@ pub enum Request {
     Context,
     /// Call the model and append its reply.
     Call,
+    /// The same, for a policy that dispatches the calls of the reply as soon as it learns of it.
+    /// Until that dispatch begins, or this is dropped, the policy is still at work.
+    Step,
     /// Call the model and append nothing.
     Sample,
     /// Run the open calls, at most `max` at a time (at least one), and append their results.
@@ -311,7 +314,8 @@ pub enum Outcome {
     /// The interrupt stopped work, and is journaled.
     Reported,
     /// The interrupt found no work to stop, or work already interrupted or stopped, or work that
-    /// ended before any operation could report it.
+    /// ended before any operation could report it. Or a write failed while it was pending or being
+    /// reported: if that was its report, the journal may hold it nevertheless.
     Ignored,
 }
 

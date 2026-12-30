@@ -324,11 +324,11 @@ theorem Known.act_calls (k : s.Known K h) (a : Act i n m s h s' h') : ∀ c ∈ 
     | (intro c hc; simp at hc; done)
     | skip
   all_goals have hk := k.calls
-  case startOne ho _ =>
+  case startOne ho _ _ =>
     intro c hc
     rcases List.mem_append.mp hc with hc | hc
     · exact hk c hc
-    · simp only [List.mem_singleton] at hc; subst hc; exact k.opened _ ho
+    · simp only [List.mem_singleton] at hc; subst hc; exact k.opened _ (by simp [ho])
   all_goals grind [lessWrite]
 
 theorem Known.act_rest (k : s.Known K h) (a : Act i n m s h s' h') (hi : ∀ id ∈ i.uses, K id) :
@@ -425,16 +425,15 @@ theorem Known.arrive (k : s.Known K none) (hi : ∀ id ∈ i.uses, K id) :
 
 theorem Known.step (k : s.Known K none) (g : Good s) (c : i.Counted) (hi : ∀ id ∈ i.uses, K id) :
     (s.step i).Known K none := by
-  rcases step_eq s i with ⟨-, h⟩ | ⟨-, h⟩ <;> rw [h]
+  rcases step_eq s i with ⟨-, h⟩ | ⟨hs, h⟩ <;> rw [h]
   · exact ⟨k.opened, k.after, k.queue, k.pending, k.held, k.resume, k.interrupt, k.marks, k.calls⟩
   · have ka := k.arrive hi
     have kt : ((s.arrive i).take i).Known K none := by
-      rcases walk_take (i := i) (g.sound.arrive _ _ : Sound (s.arrive i)) (by simp [State.arrive,
-          Fresh]) with
+      rcases g.walk hs with
         ⟨-, a⟩ | ⟨u, h, n, m, a, -, -, -, b⟩
       · exact ka.acts a hi
       · exact (ka.act a hi).acts b hi
-    exact kt.acts (walk_settle (g.take c)) (by simp [Input.uses])
+    exact kt.acts (walk_settle (g.take c hs)) (by simp [Input.uses])
 
 end State
 end Machine

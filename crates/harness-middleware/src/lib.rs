@@ -48,7 +48,6 @@
 //! ```
 
 mod budget;
-mod depth;
 mod lower_blocks;
 mod retry;
 mod schema;

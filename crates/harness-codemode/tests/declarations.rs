@@ -273,7 +273,7 @@ declare const tools: {
     flag: boolean;
     maybe?: string;
     items: Array<{ name: string; }>;
-    scores: Record<string, number>;
+    scores: Record<string, number | bigint>;
     pair: [string, number];
     mode: "Fast" | "Slow";
     shape:
@@ -281,7 +281,7 @@ declare const tools: {
       | { kind: "Circle"; radius: number; }
       // A square.
       | { kind: "Square"; side: number; };
-    either: number | string;
+    either: number | bigint | string;
     action: "Stop" | {
       Move: {
         // @integer

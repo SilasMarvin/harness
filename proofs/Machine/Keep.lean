@@ -25,6 +25,7 @@ theorem Sound.act (k : Sound s) (a : Act i n m s h s' h') : Sound s' where
     · exact phase_over a k hp
   dropped := dropped_act a k
   samples := samples_act a k
+  uncut := uncut_act a k
   landed := landed_act a k
   calls := calls_act a k
   telling := telling_act a k
@@ -39,6 +40,8 @@ theorem Sound.act (k : Sound s) (a : Act i n m s h s' h') : Sound s' where
   chain := chain_act a k
   turn := turn_act a k
   rested := rested_act a k
+  idles := idles_act a k
+  roused := roused_act a k
   records := records_act a k
   recording := recording_act a k
 

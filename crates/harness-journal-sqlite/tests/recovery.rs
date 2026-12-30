@@ -10,6 +10,7 @@ use futures::StreamExt;
 use futures::TryStreamExt;
 use harness_core::Agent;
 use harness_core::AgentId;
+use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Journal;
@@ -22,6 +23,7 @@ use harness_core::event::AgentSpawned;
 use harness_core::event::ContextCheckpoint;
 use harness_core::event::Custom;
 use harness_core::event::MessageAppended;
+use harness_core::text_content;
 use harness_journal_sqlite::SqliteJournal;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
@@ -318,4 +320,34 @@ async fn a_resumed_service_serves_the_same_with_and_without_superseded_records()
             harness.shutdown().await;
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_a_busy_database_failed_can_be_resumed() {
+    let guard = Duration::from_secs(20);
+    let service = |steps: Vec<Step>| {
+        Agent::new(Arc::new(ScriptedProvider::new(steps)), Arc::new(Service::new(chat())))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let journal = SqliteJournal::open(&path, Duration::from_millis(20), Duration::from_millis(50));
+    let harness = Harness::builder(Arc::new(journal.await.unwrap())).build();
+    let agent = service(vec![Step::text("one"), Step::text("two")]);
+    let handle = harness.spawn(agent).execute().await.unwrap();
+    let me = harness.endpoint();
+    me.request(handle.id(), text_content("first"), guard).await.unwrap();
+
+    // Another program holds the write lock for longer than the busy timeout.
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    me.request(handle.id(), text_content("second"), guard).await.unwrap_err();
+    let failed = tokio::time::timeout(guard, handle.join()).await.unwrap();
+    assert!(matches!(failed, Err(Error::Journal(_))), "{failed:?}");
+    other.execute_batch("ROLLBACK").unwrap();
+
+    let again = service(vec![Step::text("three")]);
+    let resumed = harness.resume(handle.id(), again).execute().await;
+    let resumed = resumed.map(|handle| handle.id());
+    harness.shutdown().await;
+    assert_eq!(resumed.unwrap(), handle.id());
 }

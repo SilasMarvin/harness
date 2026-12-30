@@ -30,14 +30,14 @@ theorem take (i : io.Input) (k : Sound (View.state past g out))
     (kg : (View.state past g out).writing = none ∨ (∀ d, View.input i ≠ .written d) →
       Good (View.state past g out))
     (ka : ∀ d, View.input i = .written d → ∀ u, Act (View.input i) 0 0 (View.state past g out)
-      none u none → u.writing = none → Good u) :
+      none u none → u.writing = none → Fair u) :
     Gives past (kernel.State.take g i out) ((View.state past g out).take (View.input i)) := by
   have m := (Room.small r hd).le (Nat.le_add_right 23 _)
   have m1 := m.le (by omega : 1 ≤ 23)
   have hl := m.lists
   have fit : (∀ d, View.input i ≠ .written d) →
       Fit past (View.state past g out) (View.input i).held 23 := fun h =>
-    Fit.le ⟨kg (.inr h), r⟩ (Nat.le_add_right 23 _)
+    Fit.le ⟨(kg (.inr h)).toFair, r⟩ (Nat.le_add_right 23 _)
   unfold kernel.State.take State.take
   cases i with
   | Spawn op seed =>
@@ -58,8 +58,9 @@ theorem take (i : io.Input) (k : Sound (View.state past g out))
   | Begin op request =>
     by_cases hp : View.phase g.phase = .running
     · obtain ⟨v, h1, h2⟩ := push g.pending ⟨op, request, false⟩ (by omega)
-      exact ⟨{ g with pending := v, resting := false }, out, by simp [hp, h1],
-        by simp [View.input, hp, View.state, h2, View.pending]⟩
+      exact ⟨{ g with pending := v, resting := false, roused := alloc.vec.Vec.new U64 }, out,
+        by simp [hp, h1, kernel.inbox.State.wake],
+        by simp [View.input, hp, View.state, h2, View.pending, State.wake]⟩
     · simpa [hp, View.input] using told (past := past) op (.Err .Closed) m1
   | Drop op => exact drop_op (past := past) op m1
   | ContextEnded op how => exact context_ended (past := past) op how (m.le (by omega))
@@ -91,9 +92,13 @@ theorem take (i : io.Input) (k : Sound (View.state past g out))
         simpa [View.input, h1, h2, hr, hp, can_be_interrupted (past := past) g out, hb] using
           ignored
       | true =>
+        by_cases hu : g.untold.val = []
+        swap
+        · simpa [View.input, h1, h2, hr, hp, can_be_interrupted (past := past) g out, hb, hu,
+            History.View.ids] using ignored
         have := interrupt_work (past := past) ⟨op, note⟩ (m.le (by omega : 2 ≤ 23))
-        simpa [View.input, h1, h2, hr, hp, can_be_interrupted (past := past) g out, hb,
-          View.interrupt] using this
+        simpa [View.input, h1, h2, hr, hp, can_be_interrupted (past := past) g out, hb, hu,
+          View.interrupt, History.View.ids] using this
   | InterruptDelivery op delivery note =>
     exact interrupt_delivery (past := past) op delivery note (m.le (by omega))
   | Stop cause => exact stopped cause ((fit (by simp [View.input])).le (by omega)) hf
@@ -209,19 +214,26 @@ theorem step (i : io.Input) {log : List Event} (k : Good (between log g))
         (View.input i).held (23 + 8 * (between log g).gives (View.input i)) := by
       unfold Room; simp only [List.length_append, List.length_singleton]; omega
     have ks : Sound ((between log g).arrive (View.input i)) := k.sound.arrive _ _
+    have new : ¬ (between log g).Stale (View.input i) := by
+      rintro ⟨op, h3, h4⟩
+      unfold State.admit at h2
+      rw [h3] at h2
+      simp only at h2
+      rw [ite_eq_left (by simpa [between] using h4)] at h2
+      simp at h2
     have fresh : ((between log g).arrive (View.input i)).Fresh (View.input i) := by
       simp [State.arrive, Fresh]
     obtain ⟨g2, o2, h3, h4⟩ := take (past := log ++ [.input (View.input i)]) (g := g1)
       (out := alloc.vec.Vec.new io.Effect) i (by rw [ha]; exact ks) (by rw [ha]; exact fresh)
       (by rw [ha]; exact k.distinct) (by rw [ha]; exact room) hs
-      (by rw [ha]; exact fun hw => k.arrive c hw)
+      (by rw [ha]; exact fun hw => k.arrive c new hw)
       (by
         rw [ha]; intro d hi u a hu
         rw [hi] at a
         exact k.answer a hu)
-    have kt := k.take c
+    have kt := k.take c new
     rw [ha] at h4
-    have t := walk_take ks fresh
+    have t := k.walk new
     have seeded : Seeded Usize.max ((between log g).arrive (View.input i)) := hr
     have hseed : ∀ op journal seed, View.input i = .resume op journal seed →
         seed.length + 2 ≤ Usize.max := by
@@ -231,17 +243,18 @@ theorem step (i : io.Input) {log : List Event} (k : Good (between log g))
         Seeded Usize.max (((between log g).arrive (View.input i)).take (View.input i)) := by
       unfold Room at room ⊢
       rcases t with ⟨hw, a⟩ | ⟨u, h, n, m, a, hm, hu, hn, b⟩
-      · have := load_acts 1 (.inr rfl) (k.arrive c hw) a
+      · have := load_acts 1 (.inr rfl) (k.arrive c new hw).toFair a
         have hg : ((between log g).arrive (View.input i)).gives (View.input i) =
           (between log g).gives (View.input i) := rfl
         exact ⟨by omega, seeded.acts a hseed⟩
       · have h1 := load_act 1 (.inr rfl) ks k.distinct a
-        have h2 := load_acts 1 (.inr rfl) (k.first c a hu) b
+        have h2 := load_acts 1 (.inr rfl) (k.first c new a hu) b
         have hg : ((between log g).arrive (View.input i)).gives (View.input i) =
           (between log g).gives (View.input i) := rfl
         exact ⟨by omega, (seeded.acts a.one hseed).acts b hseed⟩
     obtain ⟨g3, o3, h5, h6⟩ := settle (past := log ++ [.input (View.input i)]) (g := g2) (out := o2)
-      (by rw [h4]; exact ⟨kt, after.1⟩) (by rw [h4]; exact after.2)
+      (by rw [h4]; exact ⟨kt.toFair, after.1⟩) (by rw [h4]; exact kt.calm)
+      (by rw [h4]; exact after.2)
     refine ⟨o3, g3, by simp [h1, h3, h5], ?_⟩
     rw [List.append_cons, ← between_eq, h6, h4, ha]
   · obtain ⟨w, h3, h4, h5⟩ := push_effect (past := log ++ [.input (View.input i)])

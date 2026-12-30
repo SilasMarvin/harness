@@ -5,14 +5,15 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
-use tokio_util::task::TaskTracker;
 
+use crate::after::After;
 use crate::agent::Agent;
-use crate::cancel::CancelScope;
 use crate::error::Error;
 use crate::error::Result;
 use crate::executor::Executor;
 use crate::executor::TokioExecutor;
+use crate::foreign::Shared;
+use crate::foreign::discard;
 use crate::id::AgentId;
 use crate::journal::Journal;
 use crate::journal::Record;
@@ -20,6 +21,7 @@ use crate::lineage::Lineage;
 use crate::mailbox::Endpoint;
 use crate::mailbox::InboxReservation;
 use crate::middleware::ContextUpdate;
+use crate::middleware::Layer;
 use crate::middleware::Middleware;
 use crate::middleware::ModelCall;
 use crate::middleware::Spawn;
@@ -33,38 +35,64 @@ use crate::subscription::Events;
 use crate::terminal::ModelCallTerminal;
 use crate::terminal::SpawnTerminal;
 use crate::terminal::ToolCallTerminal;
+use crate::watched::Signal;
+use crate::watched::Watched;
 
 pub(crate) struct RuntimeShared {
-    pub(crate) spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
-    pub(crate) model_mw: Vec<Arc<dyn Middleware<ModelCall>>>,
-    pub(crate) context_mw: Vec<Arc<dyn Middleware<ContextUpdate>>>,
-    pub(crate) tool_mw: Vec<Arc<dyn Middleware<ToolCall>>>,
+    pub(crate) spawn_mw: Vec<Layer<Spawn>>,
+    pub(crate) model_mw: Vec<Layer<ModelCall>>,
+    pub(crate) context_mw: Vec<Layer<ContextUpdate>>,
+    pub(crate) tool_mw: Vec<Layer<ToolCall>>,
     pub(crate) spawn_terminal: Arc<dyn Terminal<Spawn>>,
     pub(crate) model_terminal: Arc<dyn Terminal<ModelCall>>,
     pub(crate) tool_terminal: Arc<dyn Terminal<ToolCall>>,
     pub(crate) events: Arc<EventBus>,
     pub(crate) live_agents: Arc<AtomicUsize>,
-    /// Every agent's scope descends from it. Shutdown cancels its token without marking it.
-    pub(crate) root: CancelScope,
+    /// Fired by a shutdown, so that no spawn chain under the runtime runs on.
+    pub(crate) stopping: Signal,
     /// Replaced once shutdown has stopped every agent, so the runtime no longer holds the
     /// journal.
     journal: parking_lot::RwLock<Arc<dyn Journal>>,
     pub(crate) router: Arc<Router>,
-    /// Running agents and shielded journal writes, drained before the event bus closes.
-    pub(crate) tasks: TaskTracker,
-    pub(crate) shutting_down: AtomicBool,
+    /// What a shutdown waits for.
+    running: Watched<Count>,
+    /// Set before anything is told of the shutdown. Every agent reads it before its kernel takes
+    /// an input, so nothing a shutdown causes can reach an agent as another cause.
+    shutting_down: AtomicBool,
 }
 
 impl RuntimeShared {
-    pub(crate) fn reserve_inbox(&self) -> InboxReservation {
-        InboxReservation::reserve(self.router.clone(), Some(Arc::downgrade(&self.events)))
+    pub(crate) fn reserve_inbox(self: &Arc<Self>) -> InboxReservation {
+        InboxReservation::new(self, AgentId::new()).expect("a fresh id is never registered")
     }
 
-    pub(crate) fn reserve_inbox_at(&self, id: AgentId) -> Result<InboxReservation> {
+    pub(crate) fn reserve_inbox_at(self: &Arc<Self>, id: AgentId) -> Result<InboxReservation> {
         if self.is_shutting_down() {
             return Err(Error::ShutDown);
         }
-        InboxReservation::adopt(self.router.clone(), id, Some(Arc::downgrade(&self.events)))
+        InboxReservation::new(self, id)
+    }
+
+    /// Keep a shutdown waiting until what is returned is dropped. Fails with [`Error::ShutDown`]
+    /// once one has begun.
+    ///
+    /// For an agent that is about to start, or a write about to be asked for. A caller's future
+    /// is not to hold it across an await: nobody may poll that again.
+    pub(crate) fn enter(self: &Arc<Self>) -> Result<Running> {
+        self.running.with(|count| {
+            if count.closed {
+                return Err(Error::ShutDown);
+            }
+            count.running += 1;
+            Ok(())
+        })?;
+        Ok(Running(self.clone()))
+    }
+
+    /// The same for a task of an agent, which may start another after a shutdown has begun.
+    pub(crate) fn track(self: &Arc<Self>) -> Running {
+        self.running.with(|count| count.running += 1);
+        Running(self.clone())
     }
 
     /// What the runtime's tasks run on.
@@ -79,15 +107,19 @@ impl RuntimeShared {
     /// Drop the runtime's reference to its journal, once no agent can write to it. Anything
     /// that still tries fails with [`Error::ShutDown`].
     fn release_journal(&self) {
-        *self.journal.write() = Arc::new(Released);
+        let journal = std::mem::replace(&mut *self.journal.write(), Arc::new(Released));
+        discard(journal);
     }
 
     /// Close what outlives the runtime's agents, once they have stopped: every endpoint's inbox,
-    /// the journal, and every subscription.
+    /// the journal, and every subscription. Then end every shutdown.
     fn stopped(&self) {
         self.router.close_endpoints();
         self.release_journal();
         self.events.close();
+        let mut after = After::default();
+        self.running.change(&mut after, |count| count.over = true);
+        after.run();
     }
 
     pub(crate) fn is_shutting_down(&self) -> bool {
@@ -99,6 +131,33 @@ impl RuntimeShared {
     pub(crate) fn reserve_live(&self) -> (LiveReservation, usize) {
         let live = self.live_agents.fetch_add(1, Ordering::SeqCst) + 1;
         (LiveReservation { live_agents: self.live_agents.clone() }, live)
+    }
+}
+
+/// How much of what a shutdown waits for there is.
+#[derive(Default)]
+struct Count {
+    running: usize,
+    /// A shutdown has begun.
+    closed: bool,
+    /// It has ended.
+    over: bool,
+}
+
+/// Something a shutdown waits for: an agent that has started, a task of one, or a journal write.
+/// Dropping the last once a shutdown has begun closes what outlives the agents, so it is never
+/// dropped with a lock held.
+pub(crate) struct Running(Arc<RuntimeShared>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let last = self.0.running.with(|count| {
+            count.running -= 1;
+            count.closed && count.running == 0
+        });
+        if last {
+            self.0.stopped();
+        }
     }
 }
 
@@ -157,7 +216,7 @@ impl Drop for LiveReservation {
 /// [`shutdown`](Self::shutdown) does, so an agent's [`join`](crate::AgentHandle::join) returns
 /// [`Error::ShutDown`], but without waiting for them: their `AgentFinished` events may be lost.
 /// Once they have stopped, the runtime closes every endpoint's inbox, releases the journal, and
-/// ends every subscription.
+/// ends every subscription, wherever the harness was dropped.
 /// Call `shutdown` first, and keep the harness alive until its agents have finished.
 pub struct Harness {
     pub(crate) shared: Arc<RuntimeShared>,
@@ -168,8 +227,8 @@ impl Harness {
     /// [`NoopJournal`](crate::NoopJournal) to journal nothing, so that nothing can be resumed.
     pub fn builder(journal: Arc<dyn Journal>) -> HarnessBuilder {
         HarnessBuilder {
-            journal,
-            executor: Arc::new(TokioExecutor),
+            journal: Shared::new(journal),
+            executor: Shared::new(Arc::new(TokioExecutor)),
             spawn_mw: Vec::new(),
             model_mw: Vec::new(),
             context_mw: Vec::new(),
@@ -198,18 +257,21 @@ impl Harness {
     /// for its records. Subscribers see the `AgentFinished`.
     ///
     /// Fails with [`Error::DuplicateAgent`] while `id` is registered in this runtime (the agent
-    /// is running or its inbox is reserved), with [`Error::NotJournaled`] when the journal
+    /// is running or its inbox is reserved), but waits for a start of it that was dropped before it
+    /// journaled anything to be cleared away. Fails with [`Error::NotJournaled`] when the journal
     /// holds nothing for `id`, with [`Error::AlreadyFinished`] when the agent is not open, and with
     /// [`Error::ShutDown`] once [`shutdown`](Self::shutdown) has been called. With a journal
     /// several runtimes share, it fails with [`Error::Journal`] when the journal refuses to finish
     /// an agent another runtime holds, or has finished since this read the agent's records, as the
-    /// SQLite journal does.
+    /// SQLite journal does. Dropping the future once the write was asked for does not stop it, and
+    /// `id` stays registered until it ends.
     pub async fn abandon(&self, id: AgentId) -> Result<()> {
         crate::spawn::abandon(&self.shared, id).await
     }
 
-    /// The agents running in this runtime, sorted by id. An agent is listed from when its
-    /// `AgentSpawned` is journaled until its `AgentFinished` is. The list is a snapshot: an agent
+    /// The agents running in this runtime, sorted by id. An agent is listed, and can be
+    /// reached by its id, by the time its spawn or resume returns, until its `AgentFinished` is
+    /// journaled. A subscriber may see its `AgentSpawned` before. The list is a snapshot: an agent
     /// may finish, or start or stop waiting for input, as soon as it is returned. A
     /// [`Cx::for_test`](crate::Cx::for_test) agent is listed too.
     pub fn live_agents(&self) -> Vec<LiveAgent> {
@@ -238,7 +300,7 @@ impl Harness {
     pub fn endpoint(&self) -> Endpoint {
         let endpoint = Endpoint::new(self.shared.router.clone());
         if self.shared.is_shutting_down() {
-            endpoint.shared().close();
+            endpoint.close();
         }
         endpoint
     }
@@ -261,8 +323,12 @@ impl Harness {
     /// shutdown. Spawning afterwards fails with [`Error::ShutDown`]. Idempotent and cancel-safe:
     /// concurrent or retried calls all wait for the agents to finish.
     ///
-    /// Waits without a timeout for admitted journal writes and every agent's policy to return. A
-    /// policy must stop on cancellation; a journal append that never returns blocks shutdown.
+    /// Waits without a timeout for every agent that has started and every journal write already
+    /// asked for. A policy must stop on cancellation; a journal append that never returns blocks
+    /// shutdown, and so does a policy, tool or middleware of one of these agents that awaits it: it
+    /// waits for itself, and neither returns. A spawn, resume or [`abandon`](Self::abandon) that
+    /// has not come that far is not waited for, polled or not: it journals nothing and fails
+    /// with [`Error::ShutDown`].
     ///
     /// Shutdown is not a cancel: an agent it stops reports
     /// [`CancelCause::ShutDown`](crate::CancelCause::ShutDown) from
@@ -270,74 +336,71 @@ impl Harness {
     /// it would have finished with [`Error::Cancelled`].
     pub async fn shutdown(&self) {
         self.stop_agents();
-        self.shared.tasks.wait().await;
-        self.shared.stopped();
+        self.shared.running.until(|count| count.over.then_some(())).await;
     }
 
     fn stop_agents(&self) {
+        // So that nothing is closed before every agent has been told.
+        let _running = self.shared.track();
         self.shared.shutting_down.store(true, Ordering::SeqCst);
-        self.shared.root.token.cancel();
-        self.shared.tasks.close();
+        self.shared.running.with(|count| count.closed = true);
+        self.shared.router.shut_down();
+        let mut after = After::default();
+        self.shared.stopping.fire(&mut after);
+        after.run();
     }
 }
 
 impl Drop for Harness {
     fn drop(&mut self) {
         self.stop_agents();
-        if self.shared.executor().can_spawn() {
-            let shared = self.shared.clone();
-            self.shared.executor().spawn(Box::pin(async move {
-                shared.tasks.wait().await;
-                shared.stopped();
-            }));
-        }
     }
 }
 
 /// Configures a [`Harness`].
 pub struct HarnessBuilder {
-    journal: Arc<dyn Journal>,
-    executor: Arc<dyn Executor>,
-    spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
-    model_mw: Vec<Arc<dyn Middleware<ModelCall>>>,
-    context_mw: Vec<Arc<dyn Middleware<ContextUpdate>>>,
-    tool_mw: Vec<Arc<dyn Middleware<ToolCall>>>,
+    journal: Shared<dyn Journal>,
+    executor: Shared<dyn Executor>,
+    spawn_mw: Vec<Layer<Spawn>>,
+    model_mw: Vec<Layer<ModelCall>>,
+    context_mw: Vec<Layer<ContextUpdate>>,
+    tool_mw: Vec<Layer<ToolCall>>,
 }
 
 impl HarnessBuilder {
     /// Wrap every agent's spawn chain in `m`. Earlier layers run outside later ones.
     pub fn layer_spawn(mut self, m: Arc<dyn Middleware<Spawn>>) -> Self {
-        self.spawn_mw.push(m);
+        self.spawn_mw.push(Layer::new(m));
         self
     }
 
     /// Wrap every agent's model-call chain in `m`. Earlier layers run outside later ones.
     pub fn layer_model(mut self, m: Arc<dyn Middleware<ModelCall>>) -> Self {
-        self.model_mw.push(m);
+        self.model_mw.push(Layer::new(m));
         self
     }
 
     /// Wrap every agent's context chain in `m`, run by `Session::build_request`. Earlier layers
     /// run outside later ones.
     pub fn layer_context(mut self, m: Arc<dyn Middleware<ContextUpdate>>) -> Self {
-        self.context_mw.push(m);
+        self.context_mw.push(Layer::new(m));
         self
     }
 
     /// Wrap every agent's tool-call chain in `m`. Earlier layers run outside later ones.
     pub fn layer_tool(mut self, m: Arc<dyn Middleware<ToolCall>>) -> Self {
-        self.tool_mw.push(m);
+        self.tool_mw.push(Layer::new(m));
         self
     }
 
     /// Run the runtime's tasks and timers on `executor` rather than on Tokio.
     pub fn executor(mut self, executor: Arc<dyn Executor>) -> Self {
-        self.executor = executor;
+        self.executor = Shared::new(executor);
         self
     }
 
-    /// Start the runtime. Must be called within a Tokio runtime, unless it has another
-    /// [`executor`](Self::executor).
+    /// Start the runtime. Unless it has another [`executor`](Self::executor), its futures must be
+    /// polled in a Tokio runtime; see [`TokioExecutor`].
     pub fn build(self) -> Harness {
         let model_mw = self.model_mw;
         let spawn_mw = self.spawn_mw;
@@ -355,23 +418,13 @@ impl HarnessBuilder {
             tool_terminal: Arc::new(ToolCallTerminal),
             events,
             live_agents,
-            root: CancelScope::new(),
-            journal: parking_lot::RwLock::new(self.journal),
+            stopping: Signal::default(),
+            journal: parking_lot::RwLock::new(self.journal.into_inner()),
             router: Arc::new(Router::new(self.executor)),
-            tasks: TaskTracker::new(),
+            running: Watched::default(),
             shutting_down: AtomicBool::new(false),
         });
 
         Harness { shared }
-    }
-}
-
-pub(crate) fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
-    if let Some(s) = panic.downcast_ref::<&'static str>() {
-        (*s).to_string()
-    } else if let Some(s) = panic.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "a panic with no message".to_string()
     }
 }

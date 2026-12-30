@@ -62,7 +62,8 @@ def opOwed (dropped : Bool) (op : Op) : List Nat := if dropped then [] else op.t
 
 @[simp] theorem opOwed_true (op : Op) : opOwed true op = [] := rfl
 @[simp] theorem opOwed_none (d : Bool) : opOwed d .none = [] := by cases d <;> rfl
-@[simp] theorem opOwed_reporting (d : Bool) : opOwed d .reporting = [] := by cases d <;> rfl
+@[simp] theorem opOwed_reporting (d : Bool) (x : Nat) : opOwed d (.reporting x) = [] := by
+  cases d <;> rfl
 @[simp] theorem opOwed_context (op : Nat) (c : Bool) : opOwed false (.context op c) = [op] := rfl
 @[simp] theorem opOwed_call (op : Nat) (c : Bool) : opOwed false (.call op c) = [op] := rfl
 @[simp] theorem opOwed_dispatch (op m : Nat) : opOwed false (.dispatch op m) = [op] := rfl
@@ -132,6 +133,12 @@ theorem planned_op {op : Nat} {journal : List Entry} {seed : List Msg} {x : St �
   repeat' split at h
   all_goals grind
 
+/-- A cut sample is asked for by the same ticket. -/
+@[simp] theorem cut_ops (l : List Sample) (by_ : Option Nat) :
+    (l.map fun x => (if x.cut = false ∧ x.ended = false then
+      { op := x.op, cut := true, by_ := by_, ended := x.ended } else x).op) = l.map Sample.op :=
+  List.map_congr_left fun x _ => by split <;> rfl
+
 set_option hygiene false in
 /-- Count the tickets of both sides. -/
 local macro "tally" : tactic => `(tactic| (simp [*, Function.comp_def, List.count_cons,
@@ -140,7 +147,7 @@ local macro "tally" : tactic => `(tactic| (simp [*, Function.comp_def, List.coun
 
 theorem owed_unwritten (next : Then) (t : Nat) (h0 : next.isStart = false)
     (h1 : ∀ op r l, next = .done op r l → s.op = .writing op)
-    (h2 : ∀ op, next = .reported op → s.op = .reporting)
+    (h2 : ∀ op, next = .reported op → s.op = .reporting op)
     (one : (next.owed ++ s.owed none).count t ≤ 1) :
     ((s.unwritten next).owed none ++ replies (s.unwritten next).log).count t =
       (next.owed ++ s.owed none ++ replies s.log).count t := by
@@ -254,7 +261,7 @@ theorem owed_act (a : Act i n m s h s' h') (k : Sound s) (all : ∀ t, (s.owed h
     cases hd : s.dropped <;> simp_all
   have h5 : ∀ {t op r l}, s.writing = some ⟨t, .done op r l⟩ → s.op = .writing op :=
     fun h => k.done _ _ _ (by simp only [thens, h]; exact List.mem_cons_self ..)
-  have h6 : ∀ {t op}, s.writing = some ⟨t, .reported op⟩ → s.op = .reporting :=
+  have h6 : ∀ {t op}, s.writing = some ⟨t, .reported op⟩ → s.op = .reporting op :=
     fun h => k.reported _ (by simp only [thens, h]; exact List.mem_cons_self ..)
   cases a
   case lost h7 _ l => exact owed_loses l h7 k t one
@@ -269,7 +276,7 @@ theorem owed_act (a : Act i n m s h s' h') (k : Sound s) (all : ∀ t, (s.owed h
   case done => have ho := h5 ‹_›; rcases Bool.eq_false_or_eq_true s.dropped with hd | hd <;> tally
   case landed => have ho := h5 ‹_›; tally
   case returned => cases ho : s.op <;> cases hd : s.dropped <;> tally
-  case abortOp =>
+  case' abortOp | interrupt | markHit =>
     cases ho : s.op <;> (try cases ‹Bool›) <;> cases hd : s.dropped <;> tally
   case abortCalls => cases ho : s.op <;> tally
   case takeSample x messages _ _ _ =>

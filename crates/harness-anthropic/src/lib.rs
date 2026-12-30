@@ -75,14 +75,21 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// reply with citations fails the call as unsupported.
 ///
 /// System messages are sent in the request's `system` field wherever they are in the history.
-/// Empty text blocks are left out, since the API rejects them, and so are assistant messages with
-/// nothing else in them.
+/// Text blocks that are empty or only white space are left out, since the API rejects them, and so
+/// are messages with nothing else in them. A request that ends in an assistant message, or holds
+/// none, because a user message was left out is unsupported: the API would go on with that
+/// assistant message as if it were the start of its reply.
+///
+/// A failed tool result with no text says `The tool failed without a message.`, since the API
+/// rejects one with no content. One that holds an image is unsupported, since the API takes only
+/// text in it: drop or replace the image with `harness_middleware::LowerBlocks`.
 ///
 /// A reply has [`ToolUse`](Block::ToolUse) blocks only if the model finished it: one that stopped
 /// for any reason but `EndTurn`, `ToolUse` or `Pause`, such as the output token limit, has none,
-/// since its last call may lack arguments. Finished tool input that is not a JSON object is kept as
-/// a string of the text the model wrote, and sent back as `{"raw_arguments": "<text>"}`. A response
-/// that ends before the API's `message_stop` event fails the call with a retryable error.
+/// since its last call may lack arguments. Finished tool input that is not a JSON object, or holds
+/// an integer that 64 bits do not, is kept as a string of the text the model wrote, and sent back
+/// as `{"raw_arguments": "<text>"}`. A response that ends before the API's `message_stop` event
+/// fails the call with a retryable error.
 #[derive(Clone, Debug)]
 pub struct Anthropic {
     client: Client,
@@ -339,13 +346,15 @@ impl AnthropicBuilder {
 /// Hoists `Role::System` messages into the top-level `system` string (joined with blank lines) and
 /// converts every other message into a wire `Message`. Tool results travel in user messages, since
 /// the API has no tool role. Consecutive same-role messages are sent as they are; the API merges
-/// them into one turn. Empty text is omitted, since the API rejects it, and so are assistant
-/// messages left without blocks.
+/// them into one turn. Blank text is omitted, since the API rejects it, and so are messages left
+/// without blocks.
 fn split_messages(
     messages: &[Arc<Message>],
 ) -> Result<(Option<String>, Vec<wire::Message>), ProviderError> {
     let mut system_chunks: Vec<String> = Vec::new();
     let mut wire_messages: Vec<wire::Message> = Vec::with_capacity(messages.len());
+    // Whether a user message was left out after the last one kept.
+    let mut user_left_out = false;
     for m in messages {
         let role = match m.role {
             Role::System => {
@@ -353,7 +362,7 @@ fn split_messages(
                     let Some(t) = b.as_text() else {
                         return Err(unsupported(b, "system message"));
                     };
-                    if !t.text.is_empty() {
+                    if !is_blank(&t.text) {
                         system_chunks.push(t.text.clone());
                     }
                 }
@@ -370,11 +379,19 @@ fn split_messages(
             }
             content.push(block_to_wire(b, &place)?);
         }
-        content.retain(|b| !is_empty_text(b));
-        if content.is_empty() && m.role == Role::Assistant {
+        content.retain(|b| !is_blank_text(b));
+        if content.is_empty() {
+            user_left_out |= role == wire::Role::User;
             continue;
         }
+        user_left_out = false;
         wire_messages.push(wire::Message { role, content });
+    }
+    if user_left_out && wire_messages.last().is_none_or(|m| m.role == wire::Role::Assistant) {
+        return Err(ProviderError::unsupported(
+            "Anthropic cannot represent a user message with no text but white space at the end of \
+             a request",
+        ));
     }
     let system = if system_chunks.is_empty() { None } else { Some(system_chunks.join("\n\n")) };
     Ok((system, wire_messages))
@@ -401,9 +418,16 @@ fn role_name(role: Role) -> &'static str {
     }
 }
 
-fn is_empty_text(b: &ContentBlock) -> bool {
-    matches!(b, ContentBlock::Text { text } if text.is_empty())
+fn is_blank(text: &str) -> bool {
+    text.trim().is_empty()
 }
+
+fn is_blank_text(b: &ContentBlock) -> bool {
+    matches!(b, ContentBlock::Text { text } if is_blank(text))
+}
+
+/// What a failed tool result with no content of its own says.
+const FAILED: &str = "The tool failed without a message.";
 
 fn block_to_wire(b: &Block, place: &str) -> Result<ContentBlock, ProviderError> {
     match b {
@@ -414,7 +438,18 @@ fn block_to_wire(b: &Block, place: &str) -> Result<ContentBlock, ProviderError> 
                 .iter()
                 .map(|b| media_to_wire(b, "tool result"))
                 .collect::<Result<Vec<_>, _>>()?;
-            content.retain(|b| !is_empty_text(b));
+            content.retain(|b| !is_blank_text(b));
+            if tr.is_error {
+                if content.iter().any(|b| matches!(b, ContentBlock::Image { .. })) {
+                    return Err(ProviderError::unsupported(
+                        "Anthropic cannot represent an `image` block in a failed tool result; \
+                         rewrite it with `harness_middleware::LowerBlocks`",
+                    ));
+                }
+                if content.is_empty() {
+                    content.push(ContentBlock::Text { text: FAILED.into() });
+                }
+            }
             Ok(ContentBlock::ToolResult {
                 tool_use_id: tr.id.clone(),
                 is_error: tr.is_error,

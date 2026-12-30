@@ -1,16 +1,36 @@
+use std::future::Future;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use harness_kernel::CallId;
+use harness_kernel::Input;
+use harness_kernel::Receive;
+use harness_kernel::Ticket;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::Agent;
-use crate::cancel::CancelScope;
+use crate::ask::Requester;
+use crate::ask::reply;
+use crate::ask::request;
 use crate::content::Content;
 use crate::content::text_content;
+use crate::depth::MAX_DEPTH;
+use crate::depth::checked_content;
+use crate::depth::dismantle;
+use crate::depth::fits;
+use crate::depth::to_value;
+use crate::driver::Asked;
+use crate::driver::Body;
+use crate::driver::Driver;
+use crate::driver::Facts;
+use crate::driver::ROOT;
+use crate::driver::ScopeId;
+use crate::driver::answer;
+use crate::driver::checked_value;
+use crate::driver::start_pump;
 use crate::error::CancelCause;
 use crate::error::Error;
 use crate::error::Result;
@@ -20,39 +40,34 @@ use crate::event::CustomEvent;
 use crate::event::ToolCallCompleted;
 use crate::event::ToolCallOrigin;
 use crate::event::ToolCallStarted;
+use crate::harness::Harness;
 use crate::harness::LiveAgent;
 use crate::harness::RuntimeShared;
 use crate::id::AgentId;
-use crate::interrupt::Interrupts;
 use crate::lineage::Lineage;
 use crate::mailbox::Delivery;
-use crate::mailbox::Endpoint;
+use crate::mailbox::DeliveryId;
 use crate::mailbox::InboxReservation;
-use crate::mailbox::InboxShared;
-use crate::mailbox::Requester;
-use crate::middleware::Next;
-use crate::middleware::ToolCall;
 use crate::middleware::ToolCallReq;
 use crate::middleware::compose;
 use crate::provider::UsageMeter;
 use crate::router::AGENT_TASK;
-use crate::router::Control;
-use crate::router::Owner;
-use crate::scope::CallScope;
-use crate::scope::SpawnScope;
+use crate::router::Route;
 use crate::spawn::Lifetime;
+use crate::spawn::SpawnBuilder;
 use crate::subscription::Event;
-use crate::subscription::EventBus;
 use crate::terminal::run_tool_chain;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
-use crate::writer::Writer;
+use crate::watched::Stop;
 
 /// An agent's view of the runtime, shared by its policy, middleware, and tools: its identity,
-/// cancellation, messaging, events, and sub-agent spawning. Cheap to clone.
+/// cancellation, messaging, events, timers, and sub-agent spawning. Cheap to clone.
 #[derive(Clone)]
 pub struct Cx {
-    pub(crate) inner: Arc<CxInner>,
+    inner: Arc<CxInner>,
+    /// It is the agent's own, as its policy holds, rather than one handed to a call.
+    own: bool,
     /// The model call this `Cx` was handed to middleware for.
     call: Option<Arc<CallState>>,
     /// The tool use this `Cx` was handed to a tool call for.
@@ -60,17 +75,34 @@ pub struct Cx {
     /// The id of the tool call this `Cx` was handed to: the tool use for a call answering the
     /// model, the [`ToolCallReq::id`] for an invoked one. `None` outside a tool call.
     call_id: Option<Arc<str>>,
-    /// The scope of the call this `Cx` was handed to, if it has one; otherwise sub-agents join
-    /// the agent's own.
-    spawn_scope: Option<SpawnScope>,
+    /// The dispatched call this `Cx` was handed to, if it answers the model itself.
+    answers: Option<(Ticket, CallId)>,
+    /// The scope of the call this `Cx` was handed to, or the agent's own.
+    scope: ScopeId,
+    /// Fires when that scope stops.
+    stop: Arc<Stop>,
     /// How deeply the tool call this `Cx` was handed to is nested (see [`Cx::tool_depth`]); 0
     /// outside one.
     tool_depth: u32,
-    /// The token that stops the call this `Cx` was handed to, if that call can be interrupted.
-    stop: Option<CancellationToken>,
 }
 
-/// One model call: its id within the agent, the attempts the model terminal has made at it, and
+struct CxInner {
+    driver: Arc<Driver>,
+    facts: Arc<Facts>,
+    /// Dropped with the last `Cx` of a [`for_test`](Cx::for_test) agent.
+    _test: Option<TestAgent>,
+}
+
+/// Ends a [`for_test`](Cx::for_test) agent when it is dropped.
+struct TestAgent(Arc<Driver>);
+
+impl Drop for TestAgent {
+    fn drop(&mut self) {
+        self.0.end_test();
+    }
+}
+
+/// One model call: its number within the agent, the attempts the model terminal has made at it, and
 /// the text its latest attempt has streamed.
 pub(crate) struct CallState {
     id: u64,
@@ -80,11 +112,24 @@ pub(crate) struct CallState {
 }
 
 impl CallState {
+    /// The call's number, as its events report it.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Add `text`, streamed by `attempt`, unless a later attempt has started.
     pub(crate) fn streamed(&self, attempt: u32, text: &str) {
         let mut streamed = self.streamed.lock();
         if streamed.0 == attempt {
             streamed.1.push_str(text);
+        }
+    }
+
+    /// Forget what `attempt` streamed: it failed, so its text is part of no reply.
+    pub(crate) fn forget(&self, attempt: u32) {
+        let mut streamed = self.streamed.lock();
+        if streamed.0 == attempt {
+            streamed.1.clear();
         }
     }
 
@@ -94,155 +139,83 @@ impl CallState {
     }
 }
 
-pub(crate) struct CxInner {
-    pub(crate) info: Arc<AgentInfo>,
-    /// What this run's model calls have used, shared with the agent's handle.
-    pub(crate) usage: Arc<UsageMeter>,
-    pub(crate) scope: CancelScope,
-    /// The sub-agents it spawns, cancelled and waited for when it finishes.
-    pub(crate) children: SpawnScope,
-    /// Fixed the first time it is read after the agent is cancelled.
-    pub(crate) cause: OnceLock<CancelCause>,
-    pub(crate) events: Arc<EventBus>,
-    pub(crate) rt: Arc<RuntimeShared>,
-    pub(crate) turn: AtomicU32,
-    pub(crate) interrupts: Arc<Interrupts>,
-    /// The id of the agent's latest model call.
-    calls: AtomicU64,
-    pub(crate) inbox: Arc<InboxShared>,
-    pub(crate) writer: Writer,
-    /// The agent's tool chain, which its tool calls and [`invoke_tool`](Cx::invoke_tool) run.
-    pub(crate) tool_chain: Next<ToolCall>,
-    /// The registration of a [`for_test`](Cx::for_test) `Cx`, released with its last clone.
-    _endpoint: Option<Endpoint>,
-}
-
-/// Who an agent is: its id, its [`name`](crate::Agent::name), its ancestors, and what ends it.
-pub(crate) struct AgentInfo {
-    pub(crate) id: AgentId,
-    pub(crate) name: Option<String>,
-    pub(crate) lineage: Lineage,
-    pub(crate) lifetime: Lifetime,
-}
-
-impl AgentInfo {
-    pub(crate) fn new(
-        id: AgentId,
-        name: Option<String>,
-        lineage: Lineage,
-        lifetime: Lifetime,
-    ) -> Self {
-        Self { id, name, lineage, lifetime }
-    }
-
-    /// The agent as listed, `waiting_for_input` saying whether it waits for input.
-    pub(crate) fn live(&self, waiting_for_input: bool) -> LiveAgent {
-        LiveAgent {
-            id: self.id,
-            name: self.name.clone(),
-            lineage: self.lineage.clone(),
-            lifetime: self.lifetime,
-            waiting_for_input,
-        }
-    }
-}
-
 impl Cx {
-    /// A `Cx` for a new agent whose turn counter starts at `turn`.
-    pub(crate) fn for_agent(
-        info: Arc<AgentInfo>,
-        usage: Arc<UsageMeter>,
-        turn: u32,
-        scope: CancelScope,
-        runtime: Arc<RuntimeShared>,
-        inbox: Arc<InboxShared>,
-        tool_chain: Next<ToolCall>,
-    ) -> Self {
+    /// The `Cx` of the agent that `driver` runs, for its policy.
+    pub(crate) fn for_agent(driver: &Arc<Driver>, facts: &Arc<Facts>) -> Self {
+        let inner = CxInner { driver: driver.clone(), facts: facts.clone(), _test: None };
         Self {
-            inner: Arc::new(CxInner {
-                info,
-                usage,
-                children: SpawnScope::new(scope.child()),
-                interrupts: Arc::new(Interrupts::new(scope.token(), inbox.clone())),
-                scope,
-                cause: OnceLock::new(),
-                events: runtime.events.clone(),
-                turn: AtomicU32::new(turn),
-                calls: AtomicU64::new(0),
-                rt: runtime,
-                inbox,
-                writer: Writer::new(),
-                tool_chain,
-                _endpoint: None,
-            }),
+            inner: Arc::new(inner),
+            own: true,
             call: None,
             tool_use: None,
             call_id: None,
-            spawn_scope: None,
+            answers: None,
+            scope: ROOT,
+            stop: driver.stopped.clone(),
             tool_depth: 0,
-            stop: None,
         }
     }
 
-    /// What other code can do to this agent through the router.
-    pub(crate) fn control(&self) -> Control {
-        Control {
-            scope: self.inner.scope.clone(),
-            interrupts: self.inner.interrupts.clone(),
-            info: self.inner.info.clone(),
+    /// A `Cx` for the tool call that answers tool use `id`, in `scope`, which `stop` stops.
+    pub(crate) fn for_tool_use(
+        driver: &Arc<Driver>,
+        facts: &Arc<Facts>,
+        id: &str,
+        answers: (Ticket, CallId),
+        scope: ScopeId,
+        stop: Arc<Stop>,
+    ) -> Self {
+        let id: Arc<str> = id.into();
+        Self {
+            own: false,
+            tool_use: Some(id.clone()),
+            call_id: Some(id),
+            answers: Some(answers),
+            scope,
+            stop,
+            ..Self::for_agent(driver, facts)
         }
     }
 
-    /// This `Cx`, for a call that `stop` stops.
-    pub(crate) fn stopped_by(self, stop: CancellationToken) -> Cx {
-        Cx { stop: Some(stop), ..self }
+    /// This `Cx`, the agent's own, for a middleware chain in `scope`, which `stop` stops.
+    pub(crate) fn for_chain(&self, scope: ScopeId, stop: Arc<Stop>) -> Self {
+        Self { own: false, scope, stop, ..self.clone() }
+    }
+
+    /// This `Cx`, for a new model call.
+    pub(crate) fn for_call(self) -> (Self, Arc<CallState>) {
+        let id = self.inner.facts.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let streamed = parking_lot::Mutex::new((0, String::new()));
+        let call = Arc::new(CallState { id, attempts: AtomicU32::new(0), streamed });
+        (Self { call: Some(call.clone()), ..self }, call)
+    }
+
+    pub(crate) fn driver(&self) -> &Arc<Driver> {
+        &self.inner.driver
+    }
+
+    pub(crate) fn facts(&self) -> &Arc<Facts> {
+        &self.inner.facts
+    }
+
+    pub(crate) fn runtime(&self) -> &Arc<RuntimeShared> {
+        &self.inner.driver.rt
     }
 
     /// Whether this is the agent's own `Cx`, as its policy holds, rather than one handed to a
     /// call.
     pub(crate) fn is_agents_own(&self) -> bool {
-        self.call.is_none() && self.tool_use.is_none() && self.spawn_scope.is_none()
+        self.own
     }
 
-    /// A `Cx` for a new model call, with the call's id.
-    pub(crate) fn for_call(&self) -> (Cx, u64) {
-        let id = self.inner.calls.fetch_add(1, Ordering::SeqCst) + 1;
-        let streamed = parking_lot::Mutex::new((0, String::new()));
-        let call = Arc::new(CallState { id, attempts: AtomicU32::new(0), streamed });
-        let cx = Cx {
-            call: Some(call),
-            tool_use: None,
-            call_id: None,
-            spawn_scope: None,
-            ..self.clone()
-        };
-        (Cx { tool_depth: 0, ..cx }, id)
+    /// The scope of the call this `Cx` was handed to, or the agent's own.
+    pub(crate) fn scope(&self) -> ScopeId {
+        self.scope
     }
 
-    /// A `Cx` for the tool call answering tool use `id`.
-    pub(crate) fn for_tool_use(&self, id: &str) -> Cx {
-        let id: Arc<str> = id.into();
-        let cx = Cx {
-            call: None,
-            tool_use: Some(id.clone()),
-            call_id: Some(id),
-            spawn_scope: None,
-            ..self.clone()
-        };
-        Cx { tool_depth: 0, ..cx }
-    }
-
-    /// This `Cx` with a scope of its own for the sub-agents spawned through it, inside the
-    /// current one. The returned guard closes it.
-    pub(crate) fn scoped(mut self) -> (Cx, CallScope) {
-        let scope = self.spawn_scope().child();
-        self.spawn_scope = Some(scope.clone());
-        (self, CallScope::new(scope))
-    }
-
-    /// The scope sub-agents spawned through this `Cx` join unless detached.
-    pub(crate) fn spawn_scope(&self) -> &SpawnScope {
-        self.spawn_scope.as_ref().unwrap_or(&self.inner.children)
+    /// What tells the call this `Cx` was handed to, or the agent, to stop.
+    pub(crate) fn stop(&self) -> &Arc<Stop> {
+        &self.stop
     }
 
     /// The id of the model call this `Cx` belongs to, as reported by its events, and its next
@@ -277,22 +250,22 @@ impl Cx {
 
     /// This agent's id.
     pub fn agent_id(&self) -> AgentId {
-        self.inner.info.id
+        self.inner.driver.id
     }
 
     /// This agent's [`name`](crate::Agent::name), if it has one.
     pub fn agent_name(&self) -> Option<&str> {
-        self.inner.info.name.as_deref()
+        self.inner.facts.name.as_deref()
     }
 
     /// This agent's ancestors, nearest first.
     pub fn lineage(&self) -> &Lineage {
-        &self.inner.info.lineage
+        &self.inner.facts.lineage
     }
 
     /// The lineage of a child of this agent, which sub-agents spawned with [`Cx::spawn`] get.
     pub(crate) fn child_lineage(&self) -> Lineage {
-        self.inner.info.lineage.child(self.inner.info.id)
+        self.inner.facts.lineage.child(self.agent_id())
     }
 
     /// Turns this agent has completed, counting model replies: the assistant messages it has
@@ -300,7 +273,7 @@ impl Cx {
     /// has since removed from its history. A model call in progress attempts turn `turn() + 1`; one
     /// that fails counts nothing.
     pub fn turn(&self) -> u32 {
-        self.inner.turn.load(Ordering::SeqCst)
+        self.inner.driver.turn()
     }
 
     /// A token that tells code holding this `Cx` to stop. It is cancelled with the agent and its
@@ -309,66 +282,86 @@ impl Cx {
     /// ([`interrupt`](Self::interrupt)). Each call returns a new child token: cancelling it stops
     /// only work derived from it, never the agent or the call. Cancel an agent with
     /// [`cancel`](Self::cancel).
+    ///
+    /// Tokio's tasks and the combinators of `futures` wait on it safely. The tokens given out for
+    /// one call, or for the agent, share a lock that is held while they wake those who wait. So
+    /// what a hand-written waker does when a token wakes it is limited:
+    ///
+    /// - If it polls its task on the spot, that may use the token it waited on, and call into core,
+    ///   for a new token too. It deadlocks if it drops another token of the same call given out
+    ///   before, or uses one in any other way.
+    /// - It must not panic: the other tokens of the call may then never be cancelled, and dropping
+    ///   one of those may panic.
     pub fn cancel_token(&self) -> CancellationToken {
-        match &self.stop {
-            Some(stop) => stop.child_token(),
-            None => self.inner.scope.token.child_token(),
-        }
+        self.stop.token()
     }
 
     /// Cancel agent `to`, which may be this agent, and its descendants, as
     /// [`AgentHandle::cancel`](crate::AgentHandle::cancel) does. Fails with
     /// [`Error::Unreachable`] when no agent is running at `to`.
     pub fn cancel(&self, to: AgentId) -> Result<()> {
-        self.inner.rt.router.cancel(to)
+        self.runtime().router.cancel(to)
     }
 
     /// Interrupt the work agent `to`, which may be this agent, has in progress, without ending
     /// the agent, as [`AgentHandle::interrupt`](crate::AgentHandle::interrupt) does with `note`.
-    /// Fails with [`Error::Unreachable`] when no agent is running at `to`.
+    /// Fails as it does, and with [`Error::Unreachable`] when no agent is running at `to`.
     pub fn interrupt(&self, to: AgentId, note: Option<Content>) -> Result<()> {
-        self.inner.rt.router.interrupt(to, note)
+        self.runtime().router.interrupt(to, None, note)
+    }
+
+    /// Interrupt the work of agent `to`, which may be this agent, that serves `delivery`, as
+    /// [`AgentHandle::interrupt_delivery`](crate::AgentHandle::interrupt_delivery) does with
+    /// `note`. Fails as it does, and with [`Error::Unreachable`] when no agent is running at `to`.
+    pub fn interrupt_delivery(
+        &self,
+        to: AgentId,
+        delivery: DeliveryId,
+        note: Option<Content>,
+    ) -> Result<()> {
+        self.runtime().router.interrupt(to, Some(delivery), note)
     }
 
     /// Why this agent was cancelled; `None` while it is not. The cause is
     /// [`CancelCause::Cancelled`] if this agent or an ancestor was cancelled on purpose, or the
     /// call it was spawned under ended, [`CancelCause::ParentFinished`] if the agent it belongs
     /// to finished, and [`CancelCause::ShutDown`] if only the runtime's shutdown cancelled it.
-    /// Whichever reached the agent first is the cause. The cause is fixed the first time it is read
-    /// after the cancel.
+    /// Whichever reached the agent first is the cause.
     pub fn cancel_cause(&self) -> Option<CancelCause> {
-        if !self.inner.scope.is_cancelled() {
-            return None;
-        }
-        Some(*self.inner.cause.get_or_init(|| match self.inner.scope.cause() {
-            Some(cause) => cause,
-            None if self.inner.rt.is_shutting_down() => CancelCause::ShutDown,
-            None => CancelCause::Cancelled,
-        }))
+        self.inner.driver.stop_cause().map(Into::into)
+    }
+
+    /// A timer: a future that completes once `duration` has passed since this call.
+    /// [`Duration::MAX`] is a wait that never ends. It runs on the harness's
+    /// [`Executor`](crate::Executor), so prefer it to a timer of Tokio's, which a test that brings
+    /// a clock of its own cannot drive. It does not end with the agent or the call.
+    pub fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static + use<> {
+        self.runtime().executor().sleep(duration)
     }
 
     /// The agents running in this agent's runtime. See
     /// [`Harness::live_agents`](crate::Harness::live_agents).
     pub fn live_agents(&self) -> Vec<LiveAgent> {
-        self.inner.rt.router.live_agents()
+        self.runtime().router.live_agents()
     }
 
     /// Reserve an inbox for an agent this agent will spawn. See [`InboxReservation`].
     pub fn reserve_inbox(&self) -> InboxReservation {
-        self.inner.rt.reserve_inbox()
+        self.runtime().reserve_inbox()
     }
 
     /// Reserve an inbox under `id` for an agent this agent will spawn. See
     /// [`Harness::reserve_inbox_at`](crate::Harness::reserve_inbox_at).
     pub fn reserve_inbox_at(&self, id: AgentId) -> Result<InboxReservation> {
-        self.inner.rt.reserve_inbox_at(id)
+        self.runtime().reserve_inbox_at(id)
     }
 
-    /// Send `content` to agent or endpoint `to`, attributed to this agent. Fails with
-    /// [`Error::Unreachable`] when nothing at `to` accepts deliveries.
-    pub fn send(&self, to: AgentId, content: Content) -> Result<()> {
-        let delivery = Delivery::new(self.agent_id(), content, None, false);
-        self.inner.rt.router.deliver(to, delivery)
+    /// Send `content` to agent or endpoint `to`, attributed to this agent, and return its id among
+    /// the deliveries `to` accepted. Fails with [`Error::Unreachable`] when nothing at `to` accepts
+    /// deliveries, and with [`Error::Failed`] for content that nests more than 127 levels deep.
+    pub fn send(&self, to: AgentId, content: Content) -> Result<DeliveryId> {
+        let content = checked_content(content, "the content")?;
+        self.runtime().router.deliver(to, Delivery::new(self.agent_id(), content))
     }
 
     /// Close the inbox of agent or endpoint `to`, which may be this agent, so it takes no more
@@ -378,44 +371,42 @@ impl Cx {
     /// inbox that is already closed succeeds. Fails with [`Error::Unreachable`] when nothing is
     /// registered at `to`.
     pub fn close_inbox(&self, to: AgentId) -> Result<()> {
-        self.inner.rt.router.close(to)
+        self.runtime().router.close(to)
     }
 
     /// Send `content` to `to` and wait up to `timeout` for the recipient to answer with
     /// [`Cx::reply`]. Pass [`Duration::MAX`] to wait as long as the recipient runs. The request
     /// is queued when the returned future is first polled. The reply is handed straight to this
     /// call and never enters this agent's inbox. Closing this agent's inbox does not affect a
-    /// request in flight.
+    /// request in flight. Dropping the future withdraws the request, whose answer is then refused.
     ///
-    /// Fails with [`Error::NoReply`] if the recipient stops without replying,
-    /// [`Error::ErrorReply`] if it answers with [`reply_error`](Self::reply_error),
+    /// Fails with [`Error::NoReply`] if the recipient stops without replying or drops the request
+    /// unanswered, [`Error::ErrorReply`] if it answers with [`reply_error`](Self::reply_error),
     /// [`Error::TimedOut`] once `timeout` expires, [`Error::Cancelled`] if this agent is
     /// cancelled, and [`Error::Closed`] if this agent finishes first. A reply that arrives after
     /// the request failed is refused, and its sender's `reply` fails with
     /// [`Error::RequestWithdrawn`]. Fails at once with [`Error::RequestToSelf`] when `to` is this
-    /// agent, and with [`Error::RequestCycle`] when it would close a cycle of waiting agents, as
-    /// that error defines waiting.
+    /// agent, with [`Error::RequestCycle`] when it would close a cycle of waiting agents, as that
+    /// error defines waiting, and with [`Error::Failed`] for content that nests more than 127
+    /// levels deep.
     pub async fn request(
         &self,
         to: AgentId,
         content: Content,
         timeout: Duration,
     ) -> Result<Delivery> {
-        if to == self.agent_id() {
-            return Err(Error::RequestToSelf);
-        }
-        let cancel = &self.inner.scope.token;
         let id = self.agent_id();
         let blocks = AGENT_TASK.try_with(|agent| *agent == id).unwrap_or(false);
-        let me = Requester::Agent { id, cancel, blocks };
-        crate::mailbox::request(me, &self.inner.inbox, &self.inner.rt.router, to, content, timeout)
-            .await
+        let me = Requester::Agent { driver: &self.inner.driver, blocks };
+        request(me, &self.runtime().router, to, content, timeout).await
     }
 
     /// Answer `to` with `content`. Fails with [`Error::NotARequest`] if its sender did not ask for
-    /// a reply and [`Error::RequestWithdrawn`] if the sender has stopped waiting.
+    /// a reply, [`Error::RequestWithdrawn`] if the sender has stopped waiting, and
+    /// [`Error::Failed`], leaving the request to be answered, for content that nests more than 127
+    /// levels deep.
     pub fn reply(&self, to: &Delivery, content: Content) -> Result<()> {
-        crate::mailbox::reply(&self.inner.rt.router, self.agent_id(), to, Ok(content))
+        reply(self.agent_id(), to, Ok(content))
     }
 
     /// Answer `to` with `error`: the requester's `request` fails with [`Error::ErrorReply`]
@@ -423,52 +414,35 @@ impl Cx {
     ///
     /// Replying with the error of work that [`Error::Cancelled`] or [`Error::ShutDown`] stopped
     /// gives the requester an `ErrorReply` holding it; without the reply it fails with
-    /// [`Error::NoReply`] once this agent finishes.
+    /// [`Error::NoReply`] once `to` is dropped or this agent finishes.
     pub fn reply_error(&self, to: &Delivery, error: Error) -> Result<()> {
-        crate::mailbox::reply(&self.inner.rt.router, self.agent_id(), to, Err(error))
+        reply(self.agent_id(), to, Err(error))
     }
 
     /// Wait until this agent's inbox holds a delivery, consuming nothing. Fails with
     /// [`Error::Closed`] once the inbox is closed and drained, and with [`Error::Cancelled`] if
     /// this agent is cancelled first. Through the agent's own `Cx`, as its policy holds, it is a
     /// wait for input and fails with [`Error::Interrupted`] as
-    /// [`Session::recv`](crate::Session::recv) does.
+    /// [`Session::recv`](crate::Session::recv) does. The session's history shows the note of that
+    /// interrupt once an async method of the session returns, so the first
+    /// [`checkpoint_context`](crate::Session::checkpoint_context) after it may be refused with
+    /// [`Error::StaleCheckpoint`]. Cancel-safe.
+    ///
+    /// A policy that selects over a [`Session::step`](crate::Session::step) and this must poll the
+    /// step first, as with `biased` in `tokio::select!`: polled before the step begins, this ends
+    /// the work on the deliveries received so far.
     pub async fn wait_for_delivery(&self) -> Result<()> {
-        let ready = self.inner.inbox.wait_for_delivery();
-        if self.is_agents_own() {
-            return self.wait_for_input(ready).await;
-        }
-        tokio::select! {
-            biased;
-            _ = self.inner.scope.token.cancelled() => Err(Error::Cancelled),
-            ready = ready => ready,
-        }
-    }
-
-    /// Run `wait`, a wait of this agent's policy for input, as
-    /// [`Session::recv`](crate::Session::recv) describes.
-    pub(crate) async fn wait_for_input<T>(
-        &self,
-        wait: impl std::future::Future<Output = Result<T>>,
-    ) -> Result<T> {
-        let interrupts = &self.inner.interrupts;
-        let (work, _waiting) = interrupts.wait()?;
-        tokio::select! {
-            biased;
-            _ = self.inner.scope.token.cancelled() => Err(Error::Cancelled),
-            _ = work.token.cancelled() => {
-                interrupts.end(&work);
-                Err(Error::Interrupted)
-            }
-            ready = wait => ready,
-        }
+        let how = if self.own { Receive::Ready } else { Receive::Peek };
+        let driver = &self.inner.driver;
+        driver.ask(Asked::Receive, Vec::new(), |op, _| Input::Receive { op, how }).await.map(drop)
     }
 
     /// Send `event` to subscribers as telemetry: a [`Custom`] event of this agent, never
-    /// journaled. Fails with [`Error::Serde`] if `event` cannot be represented as JSON.
+    /// journaled. Fails with [`Error::Serde`] if `event` cannot be represented as JSON, or its JSON
+    /// nests more than 127 levels deep, and with [`Error::Closed`] once the agent has finished.
     pub fn emit<E: CustomEvent>(&self, event: &E) -> Result<()> {
-        self.telemetry(self.custom(event, false)?);
-        Ok(())
+        let event = self.custom(event, false)?;
+        if self.driver().publish(event) { Ok(()) } else { Err(Error::Closed) }
     }
 
     /// Journal `event` as a durable [`Custom`] event of this agent, then send it to subscribers.
@@ -479,21 +453,64 @@ impl Cx {
     /// write is an [`Error::Journal`]. A write that has started completes even if this future is
     /// dropped, as when a cancel stops the calling tool.
     ///
-    /// Fails with [`Error::Serde`] if `event` cannot be represented as JSON, and with
-    /// [`Error::Closed`] once the agent's `AgentFinished` is recorded.
+    /// Fails with [`Error::Serde`] if `event` cannot be represented as JSON, or its JSON nests more
+    /// than 127 levels deep, and with [`Error::Closed`] once the agent has finished: its policy has
+    /// returned, and so have the calls and sub-agents it started.
     pub async fn record<E: CustomEvent>(&self, event: &E) -> Result<()> {
-        let event = self.custom(event, true)?;
-        self.inner.writer.record(&self.inner.rt, vec![Arc::new(event.into())]).await
+        let body = Body::Event(self.custom(event, true)?);
+        let driver = &self.inner.driver;
+        let recorded = driver.ask(Asked::Record, vec![body], |op, _| Input::Record { op });
+        // An agent made by `for_test` has a pump only while it records.
+        start_pump(driver);
+        recorded.await.map(drop)
+    }
+
+    /// Run `wait`, a wait for something outside the agent, such as a person's approval, with the
+    /// tool call this `Cx` was handed to parked: a shutdown of the harness, and any other end of
+    /// the agent's run but a cancel or an interrupt, then leaves the call unanswered, and a resumed
+    /// agent runs it again from the start when it dispatches its open calls, rather than answering
+    /// it with `unknown outcome`. The agent must have been given
+    /// [`keep_parked_calls`](crate::Agent::keep_parked_calls).
+    ///
+    /// `wait` is first polled once a [`ToolCallParked`](crate::event::ToolCallParked) is journaled,
+    /// and this returns its output once a [`ToolCallUnparked`](crate::event::ToolCallUnparked) is.
+    /// So a call that is still parked has done nothing the wait guards. Everything it did before
+    /// the wait it does again: park before any other effect, and make `wait` one that can be
+    /// started again. A call that awaits several things parks around each in turn, or around all of
+    /// them at once.
+    ///
+    /// Fails with [`Error::Failed`] if the agent does not keep parked calls, if the call is parked
+    /// already, or if this `Cx` was not handed to a call that answers the model, as one made with
+    /// [`invoke_tool`](Self::invoke_tool) does not; with [`Error::Cancelled`] if the call was
+    /// stopped; and with [`Error::Journal`] for a failed write. Dropping this future ends the wait
+    /// and unparks the call.
+    pub async fn parked<T>(&self, wait: impl Future<Output = T>) -> Result<T> {
+        let Some((dispatch, call)) = self.answers else {
+            return Err(Error::Failed("only a tool call that answers the model can park".into()));
+        };
+        let driver = &self.inner.driver;
+        let unpark = |op: Ticket| Input::Unpark { op, dispatch, call };
+        let mut parked = Unpark { driver, unpark: Some(unpark) };
+        let park = driver.ask(Asked::Park, Vec::new(), |op, _| Input::Park { op, dispatch, call });
+        if let Err(error) = park.await {
+            // Another wait may have the call parked, which this is not to end.
+            parked.unpark = None;
+            return Err(error);
+        }
+        let output = wait.await;
+        let unpark = parked.unpark.take().expect("only this takes it");
+        driver.ask(Asked::Park, Vec::new(), |op, _| unpark(op)).await?;
+        Ok(output)
     }
 
     fn custom<E: CustomEvent>(&self, event: &E, durable: bool) -> Result<Custom> {
-        let data = serde_json::to_value(event)?;
+        let data = to_value(event)?;
         Ok(Custom { agent: self.agent_id(), kind: E::KIND.to_string(), data, durable })
     }
 
-    /// Send an event the runtime built for this agent.
+    /// Send an event the runtime built for this agent, unless the agent has finished.
     pub(crate) fn telemetry(&self, event: impl Into<Event>) {
-        self.inner.events.emit(Arc::new(event.into()));
+        self.driver().publish(event);
     }
 
     /// Call the tool `name` from `tools` with `input` through this agent's tool chain, as a tool
@@ -513,29 +530,35 @@ impl Cx {
     /// As for any tool call, a panic fails the call and sub-agents the tool spawns end with the
     /// call. Fails with [`CancelCause::Cancelled`](crate::CancelCause::Cancelled) as soon as the
     /// agent is cancelled or the call this `Cx` belongs to ends, and that call waits for the
-    /// returned future to finish or be dropped, even when it runs on a task of its own.
+    /// returned future to finish or be dropped, even when it runs on a task of its own. A tool that
+    /// fails with [`ToolError::Cancelled`] while neither has happened, as with the shutdown of
+    /// another harness, fails the call with [`ToolError::Failed`].
     pub async fn invoke_tool(
         &self,
         tools: Arc<ToolSet>,
         name: &str,
         input: serde_json::Value,
     ) -> Result<ToolValue, ToolError> {
-        let cancel = self.spawn_scope().cancel_scope().token();
-        if cancel.is_cancelled() {
-            return Err(Error::Cancelled.into());
+        if !fits(&input, MAX_DEPTH) {
+            dismantle(input);
+            return Err(ToolError::message(format!(
+                "invalid arguments: they nest more than {MAX_DEPTH} levels deep"
+            )));
         }
-        let _caller_open = self.spawn_scope().hold();
-        let tool_depth = if self.tool_use.is_some() { self.tool_depth + 1 } else { 0 };
-        let stop = self.cancel_token();
+        let driver = &self.inner.driver;
+        let Ok(_held) = driver.hold(self.scope) else { return Err(Error::Cancelled.into()) };
+        let (scope, stop) = driver.open_scope(self.scope);
         let id = format!("invoke-{}", uuid::Uuid::new_v4());
         let cx = Cx {
+            own: false,
             call: None,
             call_id: Some(id.as_str().into()),
-            tool_depth,
-            stop: Some(stop.clone()),
+            answers: None,
+            scope: scope.id(),
+            stop: stop.clone(),
+            tool_depth: if self.tool_use.is_some() { self.tool_depth + 1 } else { 0 },
             ..self.clone()
         };
-        let (cx, scope) = cx.scoped();
         let origin =
             ToolCallOrigin::Invoked { parent_call: self.call_id.as_deref().map(Into::into) };
         self.telemetry(ToolCallStarted {
@@ -546,7 +569,7 @@ impl Cx {
             origin: origin.clone(),
         });
         let mut completed = InvokeCompletion {
-            events: self.inner.events.clone(),
+            driver: driver.clone(),
             event: Some(ToolCallCompleted {
                 agent: self.agent_id(),
                 tool_use: id.clone(),
@@ -557,13 +580,16 @@ impl Cx {
             }),
         };
         let req = ToolCallReq { id, name: name.to_string(), input, tools, cx };
-        let result = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(Error::Cancelled.into()),
-            result = run_tool_chain(self.inner.tool_chain.clone(), req) => result,
-        };
-        stop.cancel();
+        let result = run_tool_chain(&stop, self.inner.facts.tool_chain.clone(), req).await;
+        let stopped = stop.signal().is_fired() || driver.stop_cause().is_some();
         scope.close().await;
+        let result = match checked_value(result) {
+            // It is what the tool heard of another agent or harness.
+            Err(ToolError::Cancelled(cause)) if !stopped => {
+                Err(ToolError::message(Error::from(cause)))
+            }
+            result => result,
+        };
         completed.finish(&result);
         result
     }
@@ -572,73 +598,87 @@ impl Cx {
     /// lineage is this agent's [`lineage`](Self::lineage) with this agent prepended.
     ///
     /// Fails at [`execute`](crate::SpawnBuilder::execute) with [`Error::InvalidSpawn`] for
-    /// [`Lifetime::Call`](crate::Lifetime::Call) through the agent's own `Cx`, and, for a call or
-    /// agent that has ended, with [`Error::Cancelled`], or [`Error::ShutDown`] if the runtime's
-    /// shutdown ended it.
+    /// [`Lifetime::Call`](crate::Lifetime::Call) through the agent's own `Cx`. Once what is to end
+    /// the sub-agent has ended itself, the call or the agent, it fails with [`Error::Cancelled`],
+    /// or [`Error::ShutDown`] if the runtime's shutdown ended it. A
+    /// [`Lifetime::Detached`](crate::Lifetime::Detached) sub-agent runs under the runtime, so it
+    /// can be spawned through the `Cx` of a call or agent that has ended.
     ///
     /// Configure the returned builder with
     /// [`prompt`](crate::SpawnBuilder::prompt) or [`seed`](crate::SpawnBuilder::seed), then
     /// [`execute`](crate::SpawnBuilder::execute) it.
-    pub fn spawn(
-        &self,
-        agent: Agent,
-        lifetime: crate::spawn::Lifetime,
-    ) -> crate::spawn::SpawnBuilder<'_> {
-        crate::spawn::SpawnBuilder::sub_agent(self, agent, lifetime)
+    pub fn spawn(&self, agent: Agent, lifetime: Lifetime) -> SpawnBuilder<'_> {
+        SpawnBuilder::sub_agent(self, agent, lifetime)
     }
 
     /// Build a `Cx` for testing a `Tool` outside an agent. The returned `Cx` belongs to a "test
-    /// agent" that never runs: an [`Endpoint`] with a cancel token of its own that shutdown also
-    /// cancels, but no session or policy. Requests made through it
-    /// receive their replies. Its id is unregistered when the last clone drops.
+    /// agent" that has an inbox and can be cancelled, but no session or policy, and never finishes.
+    /// Requests made through it receive their replies. Its id is unregistered when the last clone
+    /// drops, once every event it was asked to [`record`](Self::record) by then is journaled.
     ///
     /// The test agent is a root agent. Sub-agents spawned from this `Cx` have it as their parent.
     /// The `Cx` stands for a tool call that lasts as long as the test agent, so a sub-agent
     /// spawned with [`Lifetime::Call`](crate::Lifetime::Call) or
-    /// [`Lifetime::Agent`](crate::Lifetime::Agent) ends when the test agent is cancelled. The
-    /// test agent does not appear in the event log unless a tool emits or records events on its
-    /// behalf.
+    /// [`Lifetime::Agent`](crate::Lifetime::Agent) is cancelled when the test agent is, or when the
+    /// last clone drops. That does not wait for the sub-agent to finish:
+    /// [`join`](crate::AgentHandle::join) it, or shut the harness down. The test agent does not
+    /// appear in the event log unless a tool emits or records events on its behalf.
     /// To exchange deliveries with agents from outside any agent, use
     /// [`Harness::endpoint`](crate::Harness::endpoint).
-    pub fn for_test(harness: &crate::harness::Harness) -> Self {
-        let shared = harness.shared.clone();
-        let endpoint = Endpoint::new(shared.router.clone());
-        let (id, inbox) = (endpoint.id(), endpoint.shared().clone());
-        let scope = shared.root.child();
-        let tool_chain = compose(&shared.tool_mw, &[], shared.tool_terminal.clone());
-        let info = Arc::new(AgentInfo::new(id, None, Lineage::root(), Lifetime::Detached));
-        let usage = Arc::new(UsageMeter::new(None));
-        let mut cx = Self::for_agent(info, usage, 0, scope, shared.clone(), inbox, tool_chain);
-        cx.spawn_scope = Some(cx.inner.children.clone());
-        shared.router.set_owner(id, Owner::Agent(cx.control()));
-        Arc::get_mut(&mut cx.inner).expect("a new Cx is unshared")._endpoint = Some(endpoint);
-        cx
+    pub fn for_test(harness: &Harness) -> Self {
+        let rt = &harness.shared;
+        let driver = Driver::new(rt.clone(), AgentId::new());
+        let route = Route::Agent(driver.clone());
+        rt.router.register(driver.id, route).expect("a fresh id is never registered");
+        let facts = Arc::new(Facts {
+            name: None,
+            lineage: Lineage::root(),
+            lifetime: Lifetime::Detached,
+            usage: Arc::new(UsageMeter::new(None)),
+            tools: Arc::new(ToolSet::new(Vec::new()).expect("no tools clash")),
+            tool_chain: compose(&rt.tool_mw, &[], rt.tool_terminal.clone()),
+            calls: AtomicU64::new(0),
+        });
+        driver.run_as_test(facts.clone());
+        let test = TestAgent(driver.clone());
+        let inner = CxInner { driver: driver.clone(), facts: facts.clone(), _test: Some(test) };
+        Self { inner: Arc::new(inner), own: false, ..Self::for_agent(&driver, &facts) }
+    }
+}
+
+/// Unparks a tool call whose wait is dropped.
+struct Unpark<'a, F: FnOnce(Ticket) -> Input> {
+    driver: &'a Arc<Driver>,
+    unpark: Option<F>,
+}
+
+impl<F: FnOnce(Ticket) -> Input> Drop for Unpark<'_, F> {
+    fn drop(&mut self) {
+        if let Some(unpark) = self.unpark.take() {
+            self.driver.ask_now(Asked::Park, Vec::new(), |op, _| unpark(op));
+        }
     }
 }
 
 /// Sends an invoked call's [`ToolCallCompleted`] once: from its result, or as `cancelled` if the
 /// call is dropped first.
 struct InvokeCompletion {
-    events: Arc<EventBus>,
+    driver: Arc<Driver>,
     event: Option<ToolCallCompleted>,
 }
 
 impl InvokeCompletion {
     fn finish(&mut self, result: &Result<ToolValue, ToolError>) {
         let Some(mut event) = self.event.take() else { return };
-        (event.content, event.is_error) = match result {
-            Ok(value) => (value.clone().into_content(), false),
-            Err(ToolError::Failed(value)) => (value.clone().into_content(), true),
-            Err(error @ ToolError::Cancelled(_)) => (text_content(error.to_string()), true),
-        };
-        self.events.emit(Arc::new(event.into()));
+        (event.content, event.is_error) = answer(result.clone());
+        self.driver.publish(event);
     }
 }
 
 impl Drop for InvokeCompletion {
     fn drop(&mut self) {
         if let Some(event) = self.event.take() {
-            self.events.emit(Arc::new(event.into()));
+            self.driver.publish(event);
         }
     }
 }
@@ -646,8 +686,8 @@ impl Drop for InvokeCompletion {
 impl std::fmt::Debug for Cx {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Cx")
-            .field("agent_id", &self.inner.info.id)
-            .field("lineage", &self.inner.info.lineage)
+            .field("agent_id", &self.agent_id())
+            .field("lineage", self.lineage())
             .field("turn", &self.turn())
             .finish()
     }

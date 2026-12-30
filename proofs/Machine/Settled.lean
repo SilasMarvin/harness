@@ -127,7 +127,7 @@ theorem beginPending_settles (d : s.Dispatching) :
     intro ps
     induction ps with
     | nil => exact fun _ d b => ⟨d, b⟩
-    | cons p ps ih => 
+    | cons p ps ih =>
       exact fun t d b => ih _ (beginNext_settles d b p).1 (beginNext_settles d b p).2
   exact this _ _ d (by simp [Blocked])
 
@@ -135,6 +135,26 @@ theorem beginPending_settles (d : s.Dispatching) :
 theorem _root_.Machine.Act.settling (a : Act .deliver n m s h s' h') :
     (s.resume = none → s'.resume = none) := by
   acts a <;> simp_all
+
+/-- A report to the waits leaves no dispatch. -/
+theorem reportToWait_op {t : State} (h : ∀ op max, t.op ≠ .dispatch op max) (w : Wait) :
+    ∀ op max, (t.reportToWait w).op ≠ .dispatch op max := by
+  unfold reportToWait
+  split
+  · exact report_not ‹_› _ _
+  · exact h
+
+theorem reportToWaits_dispatching (d : s.Dispatching) : s.reportToWaits.Dispatching := by
+  have : ∀ (ws : List Wait) (t : State), (∀ op max, t.op ≠ .dispatch op max) →
+      ∀ op max, (ws.foldl reportToWait t).op ≠ .dispatch op max := by
+    intro ws
+    induction ws with
+    | nil => exact fun _ h => h
+    | cons w ws ih => exact fun t h => ih _ (reportToWait_op h w)
+  unfold reportToWaits
+  split
+  · exact .of_not (this _ _ (by simp [‹_ ∧ _›.2]))
+  · exact d
 
 /-! ### Nothing here ends the agent -/
 
@@ -160,13 +180,29 @@ theorem dispatch_phase : s.dispatch.phase = s.phase := by
     have : (if s.halted = true then s else s.startCalls op max).phase = s.phase := by
       split
       · rfl
-      · obtain ⟨calls, log, h⟩ := startEach_eq op max (s.calls.map (·.id)) s.history.opened
+      · obtain ⟨calls, log, h⟩ := startEach_eq op max (s.history.opened.drop s.calls.length)
           (s.calls.countP (!·.ended)) s
         rw [startCalls, h]
     generalize (if s.halted = true then s else s.startCalls op max) = t at this
     split
     · rw [endDispatch_phase, this]
     · exact this
+  · rfl
+
+theorem reportToWaits_phase : s.reportToWaits.phase = s.phase := by
+  have : ∀ (ws : List Wait) (t : State), (ws.foldl reportToWait t).phase = t.phase := by
+    intro ws
+    induction ws with
+    | nil => exact fun _ => rfl
+    | cons w ws ih =>
+      refine fun t => (ih _).trans ?_
+      unfold reportToWait
+      split
+      · exact report_phase _ _
+      · rfl
+  unfold reportToWaits
+  split
+  · exact this _ _
   · rfl
 
 theorem begin_phase (op : Nat) (request : Request) : (s.begin op request).phase = s.phase := by
@@ -209,14 +245,21 @@ theorem beginPending_phase : s.beginPending.phase = s.phase := by
 /-! ### After a step -/
 
 /-- What `advance` leaves once a resume is dealt with, but for the end of the agent. -/
-def begun (s : State) : State := s.finishResume.dispatch.beginPending
+def begun (s : State) : State :=
+  s.finishResume.dispatch.forgetUntold.reportToWaits.beginPending
 
-theorem begun_idle (hr : s.finishResume = s) (k : s.Idle) : s.begun = s := by
+theorem begun_idle (hr : s.finishResume = s) (k : s.Idle) : s.begun = s.forgetUntold := by
   unfold begun
   rw [hr]
   have : s.dispatch = s := by unfold dispatch; rw [k.op]
   rw [this]
-  unfold beginPending
+  have : s.forgetUntold.reportToWaits = s.forgetUntold := by
+    have := k.waits
+    unfold reportToWaits forgetUntold
+    cases s
+    simp_all
+  rw [this]
+  unfold beginPending forgetUntold
   have := k.pending
   cases s
   simp_all
@@ -227,10 +270,16 @@ theorem advance_settles (g : Good s) (hc : s.phase = .closing → .finished ∈ 
       s.advance.Blocked ∧
       (s.advance.phase = .finishing → s.advance.childrenClosed = true → s.advance.op ≠ .none) ∧
       (s.advance.phase = .closing → .finished ∈ s.advance.thens) := by
-  have gr := g.acts (walk_finishResume (i := .deliver) (s := s))
-  have b := walk_dispatch (i := .deliver) gr.sound gr.distinct
-  have c := walk_begins (i := .deliver) s.finishResume.dispatch.pending [] (gr.acts b) (by simp)
-  obtain ⟨h1, h2⟩ := beginPending_settles (s := s.finishResume.dispatch) dispatch_ends
+  have gr := g.acts (i := .childrenClosed) rfl walk_finishResume
+  have b := walk_dispatch (i := .deliver) gr.toFair
+  have gd := (gr.acts (i := .childrenClosed) rfl (walk_dispatch gr.toFair)).acts
+    (i := .childrenClosed) rfl Act.forgetUntold.one
+  have b := (b.then Act.forgetUntold.one).then (walk_reportToWaits gd)
+  have c := walk_begins (i := .deliver)
+    s.finishResume.dispatch.forgetUntold.reportToWaits.pending [] (gr.toFair.acts b) (by simp)
+  obtain ⟨h1, h2⟩ := beginPending_settles
+    (s := s.finishResume.dispatch.forgetUntold.reportToWaits)
+    (reportToWaits_dispatching (s := s.finishResume.dispatch.forgetUntold) dispatch_ends)
   have a : Acts .deliver 0 0 s.finishResume none s.begun none := b.then c
   have hs : ∀ {t u : State} {n m h h'}, Acts .deliver n m t h u h' → t.resume = none →
       u.resume = none := by
@@ -255,25 +304,26 @@ theorem advance_settles (g : Good s) (hc : s.phase = .closing → .finished ∈ 
         have hp := (g.sound.recovering (by simp [h])).1
         have := g.sound.phase
         rw [hp] at this
-        rw [begun_idle h5 this.1, h] at hr
-        cases hr; exact h4
+        rw [begun_idle h5 this.1] at hr
+        cases h.symm.trans hr; exact h4
   have h4 : s.begun.phase = .closing → .finished ∈ s.begun.thens := by
     intro hp
     have hf : s.finishResume.phase = s.phase := by unfold finishResume; repeat' split
                                                    all_goals rfl
     have hp : s.phase = .closing := by
-      rw [← hp, begun, beginPending_phase, dispatch_phase, hf]
+      rw [← hp, begun, beginPending_phase, reportToWaits_phase]
+      exact (dispatch_phase.trans hf).symm
     have := g.sound.phase
     rw [hp] at this
     rw [begun_idle (by unfold finishResume; rw [this.2.1]) this.1]
     exact hc hp
-  have he : s.advance = (let t := if ¬ s.begun.isEngaged ∧ s.begun.waitsForInput then s.begun.rest
-      else s.begun
+  have he : s.advance = (let t := if ¬ s.begun.isEngaged ∧ s.begun.waitsForInput ∧
+      ¬ s.begun.keepsInterrupt then s.begun.rest else s.begun
     if t.phase = .finishing ∧ t.childrenClosed ∧ t.op = .none then t.finish else t) := rfl
   rw [he]
   simp only
-  generalize hu : (if ¬ s.begun.isEngaged ∧ s.begun.waitsForInput then s.begun.rest
-    else s.begun) = u
+  generalize hu : (if ¬ s.begun.isEngaged ∧ s.begun.waitsForInput ∧
+    ¬ s.begun.keepsInterrupt then s.begun.rest else s.begun) = u
   have same : u.resume = s.begun.resume ∧ u.op = s.begun.op ∧ u.calls = s.begun.calls ∧
       u.pending = s.begun.pending ∧ u.samples = s.begun.samples ∧ u.phase = s.begun.phase ∧
       u.thens = s.begun.thens := by
@@ -291,7 +341,7 @@ theorem advance_settles (g : Good s) (hc : s.phase = .closing → .finished ∈ 
     · unfold Dispatching; rw [e2, e3]; exact h1
     · unfold Blocked; rw [e2, e4, e5]; exact h2
 
-theorem Drained.acts (d : Drained s) (g : Good s) (a : Acts i n m s h s' h')
+theorem Drained.acts (d : Drained s) (g : Fair s) (a : Acts i n m s h s' h')
     (hi : i.fails = false) : Drained s' := by
   induction a with
   | refl => exact d
@@ -303,8 +353,8 @@ theorem settle_settles (g : Good s) (d : Drained s)
     (hc : s.phase = .closing → .finished ∈ s.thens) : s.settle.Settled := by
   obtain ⟨h1, h2, h3, h4, h5⟩ := advance_settles g hc
   have a := walk_advance (i := .deliver) g
-  have ga := g.acts a
-  have da := d.acts g a rfl
+  have ga := g.toFair.acts a
+  have da := d.acts g.toFair a rfl
   have key : ∃ v, s.advance.writeNext = (true, v) ∧ v.Settled := by
     generalize s.advance = t at *
     unfold writeNext
@@ -366,7 +416,7 @@ theorem Closed.failed (k : Closed s) (refused : Bool) : Closed (s.writeFailed re
     · exact .loseRest
     · exact .loseRest
 
-theorem Closed.take (k : Closed s) (g : Good s) (c : i.Counted) :
+theorem Closed.take (k : Closed s) (g : Good s) (c : i.Counted) (fresh : ¬ s.Stale i) :
     Closed ((s.arrive i).take i) := by
   have ka : Closed (s.arrive i) := k
   cases hi : i.fails with
@@ -381,16 +431,17 @@ theorem Closed.take (k : Closed s) (g : Good s) (c : i.Counted) :
       simp only [State.take, deliver]
       split
       · exact ka
-      · exact ka
-    · exact g.take_ind (P := fun t _ => Closed t) c (fun _ => ka)
+      · simp only [rouse_all]; exact ka
+    · exact g.take_ind (P := fun t _ => Closed t) c fresh (fun _ => ka)
         (fun hi' _ a _ => by subst hi'; exact ka.act hi hd a) fun _ _ p a => p.act hi hd a
 
 /-- What is left to do after a step, only the driver can do. -/
 theorem Settled.step (k : Settled s) (o : Ordered s) (g : Good s) (c : i.Counted) :
     Settled (s.step i) := by
-  rcases step_eq s i with ⟨-, h⟩ | ⟨-, h⟩ <;> rw [h]
+  rcases step_eq s i with ⟨-, h⟩ | ⟨fresh, h⟩ <;> rw [h]
   · exact ⟨k.queue, k.resume, k.dispatch, k.pending, k.finishing, k.closing⟩
-  · exact settle_settles (g.take c) (o.drained.take g c) (Closed.take k.closing g c)
+  · exact settle_settles (g.take c fresh) (o.drained.take g c fresh)
+      (Closed.take k.closing g c fresh)
 
 theorem Settled.new (keepParked : Bool) : Settled (.new keepParked) := by
   constructor <;> simp [State.new, Dispatching]

@@ -61,6 +61,7 @@ pub async fn call(
     let req = ModelCallReq {
         request,
         provider: Arc::new(ScriptedProvider::new(Vec::new())),
+        turn: Some(1),
         cx: Cx::for_test(harness),
     };
     Next::new(Arc::from([mw]), terminal).run(req).await

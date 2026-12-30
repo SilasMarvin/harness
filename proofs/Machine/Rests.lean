@@ -52,9 +52,10 @@ theorem Owing.new (keepParked : Bool) : Owing (.new keepParked) where
 theorem step_last (g : Good s) (c : i.Counted) {e : Event}
     (h : ((s.arrive i).take i).log.getLast? = some e) (he : e.isEffect) (hi : i.ticket = none) :
     ∃ es, (s.step i).log = s.log ++ .input i :: es ∧ (∀ x ∈ es, x.isEffect) ∧ e ∈ es := by
-  obtain ⟨n, m, a⟩ := take_acts g.sound i
+  have fresh := s.fresh_of hi
+  obtain ⟨n, m, a⟩ := take_acts g fresh
   obtain ⟨es1, h1, e1⟩ := a.returns
-  obtain ⟨es2, h2, e2⟩ := (walk_settle (g.take c)).returns
+  obtain ⟨es2, h2, e2⟩ := (walk_settle (g.take c fresh)).returns
   refine ⟨es1 ++ es2, by rw [step_fresh hi, h2, h1]; simp [State.arrive], by grind, ?_⟩
   rcases List.eq_nil_or_concat es1 with rfl | ⟨es, x, rfl⟩
   · rw [h1] at h

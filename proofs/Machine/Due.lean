@@ -41,10 +41,10 @@ theorem step_back {W : State → Prop} {Q : Prop} (g : Good s) (c : i.Counted)
       W t ∨ Q)
     (settling : ∀ {n m : Nat} {t t' : State} {h h' : Option Held}, Act .deliver n m t h t' h' →
       W t' → W t) (hw : W (s.step i)) : W s ∨ Q := by
-  rcases step_eq s i with ⟨-, h⟩ | ⟨-, h⟩ <;> rw [h] at hw
+  rcases step_eq s i with ⟨-, h⟩ | ⟨fresh, h⟩ <;> rw [h] at hw
   · exact .inl (same _ s.ticket hw)
-  · obtain ⟨n, m, a⟩ := take_acts g.sound i
-    have h1 := ((walk_settle (g.take c)).back (Q := False)
+  · obtain ⟨n, m, a⟩ := take_acts g fresh
+    have h1 := ((walk_settle (g.take c fresh)).back (Q := False)
       (fun a h => .inl (settling a h)) hw).resolve_right id
     exact (a.back act h1).imp (same _ _) id
 
@@ -126,7 +126,8 @@ theorem running_step (g : Good s) (c : i.Counted) (h : (s.step i).phase = .runni
   by_cases hi : i = .written .durable
   · subst hi
     rw [step_fresh rfl] at h
-    have h1 := ((walk_settle (g.take c)).back (Q := False) (W := fun t => t.phase = .running)
+    have fresh := s.fresh_of (i := .written .durable) rfl
+    have h1 := ((walk_settle (g.take c fresh)).back (Q := False) (W := fun t => t.phase = .running)
       (fun a h => .inl (settling a h)) h).resolve_right id
     simp only [take, durable] at h1 ⊢
     cases hw : s.writing with
@@ -150,8 +151,9 @@ theorem running_step (g : Good s) (c : i.Counted) (h : (s.step i).phase = .runni
   · by_cases hr : i = .returned
     · subst hr
       rw [step_fresh rfl] at h
-      have h1 := ((walk_settle (g.take c)).back (Q := False) (W := fun t => t.phase = .running)
-        (fun a h => .inl (settling a h)) h).resolve_right id
+      have fresh := s.fresh_of (i := .returned) rfl
+      have h1 := ((walk_settle (g.take c fresh)).back (Q := False)
+        (W := fun t => t.phase = .running) (fun a h => .inl (settling a h)) h).resolve_right id
       refine absurd h1 ?_
       by_cases hp : (s.arrive .returned).phase = .running
       · simp only [take]
@@ -186,14 +188,16 @@ theorem leaving_step (g : Good s) (c : i.Counted) (h : (s.step i).Leaving) :
       rw [returned_eq (s := s.arrive .returned) (g.sound.arrive _ _) hp]
       exact ⟨_, by simp only [say, List.getLast?_concat]; rfl⟩
     · rw [step_fresh rfl] at h
-      have h1 := ((walk_settle (g.take c)).back (Q := False) (W := Leaving)
+      have fresh := s.fresh_of (i := .returned) rfl
+      have h1 := ((walk_settle (g.take c fresh)).back (Q := False) (W := Leaving)
         (fun a h => .inl (settling a h)) h).resolve_right id
       simp only [take, returned, ite_eq_left hp] at h1
       exact .inl ⟨h1, by simp⟩
   · by_cases hc : i = .childrenClosed
     · subst hc
       rw [step_fresh rfl] at h
-      have h1 := ((walk_settle (g.take c)).back (Q := False) (W := Leaving)
+      have fresh := s.fresh_of (i := .childrenClosed) rfl
+      have h1 := ((walk_settle (g.take c fresh)).back (Q := False) (W := Leaving)
         (fun a h => .inl (settling a h)) h).resolve_right id
       simp only [take] at h1
       split at h1
@@ -247,8 +251,10 @@ theorem recovery_step (g : Good s) (c : i.Counted) {call : Nat}
   by_cases hi : i = .recovered call
   · subst hi
     rw [step_fresh rfl]
+    have fresh := s.fresh_of (i := .recovered call) rfl
     intro h
-    have h1 := ((walk_settle (g.take c)).back (Q := False) (W := (Recovers · call)) (fun a h => by
+    have h1 := ((walk_settle (g.take c fresh)).back (Q := False)
+      (W := (Recovers · call)) (fun a h => by
       refine .inl ?_
       revert h
       unfold Recovers
@@ -338,7 +344,7 @@ theorem Quieted.empty (h1 : s.waits = []) (h2 : s.interrupt = none) (h3 : s.mark
 
 theorem Quieted.loseRest : Quieted s.loseRest := by
   unfold State.loseRest
-  simp only
+  simp only [endWaits_eq]
   split
   all_goals exact .empty rfl rfl rfl
 
@@ -370,7 +376,7 @@ theorem Quieted.stopped (k : Quieted s) (cause : Cause) : Quieted (s.stopped cau
   unfold State.stopped
   split
   · exact k
-  · simp only
+  · simp only [endWaits_eq]
     split
     all_goals exact .empty rfl rfl rfl
 
@@ -385,15 +391,17 @@ theorem Quieted.returned (k : Quieted s) (hs : Sound s) : Quieted s.returned := 
 theorem Quieted.step (k : Quieted s) (o : Ordered s) (g : Good s) (c : i.Counted) :
     Quieted (s.step i) := by
   have ka : Quieted (s.arrive i) := k
-  have settled : Quieted ((s.arrive i).take i) → Quieted ((s.arrive i).take i).settle := by
-    intro h
-    refine ((g.take c).settle_ind (P := fun t => Drained t ∧ Quieted t) ⟨o.drained.take g c, h⟩
+  have settled : ¬ s.Stale i → Quieted ((s.arrive i).take i) →
+      Quieted ((s.arrive i).take i).settle := by
+    intro fresh h
+    refine ((g.take c fresh).settle_ind (P := fun t => Drained t ∧ Quieted t)
+      ⟨o.drained.take g c fresh, h⟩
       fun g p a => ⟨p.1.act g.queued g.sound a rfl, p.2.act p.1 g.queued g.sound a rfl
         (by simp) (by simp)⟩).2
-  rcases step_eq s i with ⟨-, h⟩ | ⟨-, h⟩ <;> rw [h]
+  rcases step_eq s i with ⟨-, h⟩ | ⟨fresh, h⟩ <;> rw [h]
   · exact k
-  refine settled ?_
-  have gt := (g.take c).sound
+  refine settled fresh ?_
+  have gt := (g.take c fresh).sound
   by_cases h1 : i.fails = true
   · unfold Input.fails at h1
     split at h1 <;> simp only [Bool.false_eq_true] at h1
@@ -407,7 +415,7 @@ theorem Quieted.step (k : Quieted s) (o : Ordered s) (g : Good s) (c : i.Counted
     exact ka.returned (g.sound.arrive _ _)
   have h1 : i.fails = false := by simpa using h1
   have h2 : ∀ cause, i ≠ .stop cause := by simpa using h2
-  refine (g.take_ind (P := fun t _ => Drained t ∧ Quieted t) c (fun _ => ⟨o.drained, k⟩) ?_
+  refine (g.take_ind (P := fun t _ => Drained t ∧ Quieted t) c fresh (fun _ => ⟨o.drained, k⟩) ?_
     fun g _ p a => ⟨p.1.act g.queued g.sound a h1,
       p.2.act p.1 g.queued g.sound a h1 h2 h3⟩).2
   intro d w n m t h hd _ a _

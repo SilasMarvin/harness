@@ -12,6 +12,7 @@ use super::drain;
 use super::one;
 use super::tell;
 use crate::ids::Ticket;
+use crate::ids::without;
 use crate::io::Effect;
 use crate::io::Error;
 use crate::io::Item;
@@ -51,8 +52,10 @@ impl State {
     pub(super) fn advance(&mut self, out: &mut Vec<Effect>) {
         self.finish_resume();
         self.dispatch(out);
+        self.forget_untold();
+        self.report_to_waits();
         self.begin_pending(out);
-        if !self.is_engaged() && self.waits_for_input() {
+        if !self.is_engaged() && self.waits_for_input() && !self.keeps_interrupt() {
             self.rest(out);
         }
         if self.phase == Phase::Finishing && self.children_closed && matches!(self.op, Op::None) {
@@ -130,6 +133,9 @@ impl State {
             }
             Then::Reported { interrupt } => {
                 tell(out, interrupt, Ok(Outcome::Reported));
+                if !self.telling.is_empty() {
+                    self.untold = without(&self.untold, interrupt);
+                }
                 self.end_report(Error::Interrupted, out);
             }
             Then::Finished => self.over(true, out),
@@ -226,7 +232,8 @@ impl State {
         self.phase = Phase::Finishing;
         // The finish answers its calls.
         self.landed = None;
-        self.close_inbox(out);
+        self.inbox_closed = true;
+        self.end_waits(Error::Closed, out);
         for waiting in drain(&mut self.pending) {
             if !waiting.dropped {
                 tell(out, waiting.op, Err(Error::Dropped));
@@ -243,7 +250,7 @@ impl State {
             | Op::Call { op, .. }
             | Op::Dispatch { op, .. }
             | Op::Writing { op } => self.drop_op(op, out),
-            Op::None | Op::Reporting => {}
+            Op::None | Op::Reporting { .. } => {}
         }
         self.forget_interrupts(out);
         let cause = match self.stop {

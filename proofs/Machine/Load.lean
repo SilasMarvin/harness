@@ -20,7 +20,7 @@ def Event.load (κ : Nat) : Event → Nat
 def logLoad (κ : Nat) (log : List Event) : Nat := (log.map (·.load κ)).sum
 
 def Op.load : Op → Nat
-  | .none | .reporting => 0
+  | .none | .reporting _ => 0
   | .writing _ => 1
   | .context _ cut | .call _ cut => if cut then 1 else 2
   | .dispatch _ _ => 3
@@ -43,8 +43,9 @@ def held (h : Option Held) : Nat := if h.isSome then 3 else 0
 
 def load (κ : Nat) (s : State) (h : Option Held) : Nat :=
   logLoad κ s.log + 2 * s.queue.length + s.writing.toList.length + s.op.load +
-    3 * s.pending.length + (s.samples.map (·.load)).sum + s.waits.length + s.marks.length +
-    s.telling.length + s.interrupt.toList.length + 2 * s.resume.toList.length +
+    3 * s.pending.length + (s.samples.map (·.load)).sum + 3 * s.waits.length +
+    s.roused.length + s.marks.length + s.untold.length + s.telling.length +
+    s.interrupt.toList.length + 2 * s.resume.toList.length +
     (s.calls.map (·.writes)).sum + κ * callsLoad s.history.opened s.calls + held h
 
 end State
@@ -288,6 +289,31 @@ theorem load_lost (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (hn : s.history.opened.No
   omega
 
 /-- An action adds at most its two costs, the second for each open call of the history it gives. -/
+theorem lastRest_length (s : State) : s.lastRest.2.length ≤ s.roused.length := by
+  have := fun op => List.length_filter_le (fun x => decide (x ≠ op)) s.roused
+  unfold lastRest St.without
+  cases s.waitsForInput <;> cases s.op.ticket <;> simp only <;> grind
+
+/-- Stopping the operation in progress turns its weight into an effect, -/
+theorem abortOp_load (κ : Nat) (s : State) (h : Option Held) (cause : Cause) :
+    (s.abortOp cause).load κ h ≤ s.load κ h := by
+  unfold abortOp
+  cases ho : s.op with
+  | context op cut | call op cut => cases cut <;> simp [load, ho, Op.load, Event.load]; try omega
+  | _ => simp [load, ho]
+
+/-- and so does stopping the samples. -/
+theorem abortSamples_load (κ : Nat) (s : State) (h : Option Held) (cause : Cause) :
+    (s.abortSamples cause).load κ h ≤ s.load κ h := by
+  have := abort_load κ 1 s.samples (fun x => !x.cut && !x.ended)
+    (fun y => (if !y.cut && !y.ended then
+      { y with cut := true, by_ := s.interrupt.map (·.op) } else y).load)
+    (·.load) (fun x => .effect (.abort x.op cause)) (fun _ => rfl)
+    (by intro x _; cases h1 : x.cut <;> cases h2 : x.ended <;> simp [Sample.load, h1, h2])
+    (by intro x _; cases h1 : x.cut <;> cases h2 : x.ended <;> simp [Sample.load, h1, h2])
+  simp only [abortSamples, sayAll, load, logLoad_append, List.map_map, Function.comp_def]
+  omega
+
 theorem load_act (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (k : Sound s) (hn : s.history.opened.Nodup) (a :
     Act i n m s h s' h') :
     s'.load κ h' ≤ s.load κ h + n + 8 * κ * m := by
@@ -309,6 +335,14 @@ theorem load_act (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (k : Sound s) (hn : s.hist
     have := load_unwritten (s := { s with queue := rest }) κ hκ hn w.next
     simp only [load, hq] at this ⊢
     simp at this ⊢; omega
+  case abortOp => exact abortOp_load κ s none _
+  case abortSamples => exact abortSamples_load κ s none _
+  case interrupt x note _ _ _ _ _ _ _ _ =>
+    refine Nat.le_trans (abortSamples_load ..) (Nat.le_trans (abortOp_load ..) ?_)
+    simp [load, State.held, ‹s.interrupt = none›]; omega
+  case markHit hm _ _ _ _ =>
+    refine Nat.le_trans (abortSamples_load ..) (Nat.le_trans (abortOp_load ..) ?_)
+    simp [load, State.held, ‹s.interrupt = none›, hm]; omega
   all_goals (try cases ‹Lost _ _ _ _›) <;> (try forms)
   all_goals
     simp only [load, held, List.append_assoc, logLoad_append, logLoad_cons, logLoad_nil,
@@ -317,7 +351,8 @@ theorem load_act (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (k : Sound s) (hn : s.hist
       Option.isSome_none, Option.toList_some, Option.toList_none, List.map_map]
     try rw [logLoad_map _ _ _ (fun _ => rfl)]
     try rw [logLoad_map _ _ _ (fun _ => rfl)]
-  case startOne id _ _ h1 h2 =>
+  case startOne id rest _ _ hs h2 _ =>
+    have h1 : id ∈ s.history.opened := by simp [hs]
     have := unstarted_new s.calls hn (c := ⟨id, false, false, decide (id ∈ s.history.parked), false,
       0⟩) h1 h2
     rcases hκ with rfl | rfl <;> simp [callsLoad, Call.load, Event.load] at this ⊢ <;> omega
@@ -333,10 +368,6 @@ theorem load_act (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (k : Sound s) (hn : s.hist
   case dropTold op _ =>
     have := length_filter_lt ‹op ∈ _›
     simp [St.without] at this ⊢; omega
-  case abortOp =>
-    cases s.op with
-    | context op cut | call op cut => cases cut <;> simp [Op.load, Event.load]; try omega
-    | _ => simp
   case chainEnded =>
     have : 1 ≤ s.op.load := by
       rcases ‹_ ∨ _› with h | h <;> simp only [h, Op.load] <;> split <;> omega
@@ -352,8 +383,16 @@ theorem load_act (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (k : Sound s) (hn : s.hist
     refine Nat.le_trans (Nat.add_le_add_left (h3 _) _) ?_
     omega
   case started after _ _ _ _ _ _ | landedUnheard after _ _ _ _ _ _ _ | recorded after _ _ _ _ |
-      finished after _ _ _ | reported after _ _ _ _ =>
+      finished after _ _ _ =>
     have := k4 after.opened
+    simp [‹s.writing = _›, Op.load, Event.load] at this ⊢; omega
+  case reported after op _ _ _ =>
+    have := k4 after.opened
+    have : (if s.telling = [] then s.untold else St.without s.untold op).length ≤
+        s.untold.length := by
+      split
+      · exact Nat.le_refl _
+      · exact List.length_filter_le _ _
     simp [‹s.writing = _›, Op.load, Event.load] at this ⊢; omega
   case done after op r _ _ _ _ | landed after op r _ _ _ _ _ =>
     have h1 := k4 after.opened
@@ -367,16 +406,44 @@ theorem load_act (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (k : Sound s) (hn : s.hist
     simp only [‹s.writing = _›, Option.toList_some, List.length_cons, List.length_nil,
       Bool.false_eq_true, ite_false]
     split <;> simp only [logLoad_nil, logLoad_cons, Event.load] <;> omega
-  case abortSamples cause =>
-    have := abort_load κ 1 s.samples (fun x => !x.cut && !x.ended)
-      (fun x => Sample.load { x with cut := true }) (·.load)
-      (fun x => .effect (.abort x.op cause)) (fun _ => rfl)
-      (by intro x _; cases h1 : x.cut <;> cases h2 : x.ended <;> simp [Sample.load, h1, h2])
-      (by intro x _; cases h1 : x.cut <;> cases h2 : x.ended <;> simp [Sample.load, h1, h2])
-    rw [logLoad_map _ _ _ (fun _ => rfl)] at this
-    simp only [Function.comp_def, Bool.false_eq_true, ite_false]
+  case deliver =>
+    have : (if s.resting = true then (s.waits.filter fun w => decide (w.how = .ready)).map (·.op)
+        else []).length ≤ s.waits.length := by
+      split
+      · rw [List.length_map]; exact List.length_filter_le _ _
+      · simp
+    simp only [Bool.false_eq_true, ite_false, Event.load]
     omega
-  case abortCalls cause =>
+  case closeInbox | endWaits =>
+    have : ∀ p : Prop, [Decidable p] → (if p then [] else s.roused).length ≤ s.roused.length := by
+      intro p _; split <;> simp
+    have := this (s.waitsForInput = true)
+    simp only [Bool.false_eq_true, ite_false, List.length_nil]
+    first
+      | omega
+      | (change _ + (if s.waitsForInput = true then [] else s.roused).length + _ + _ + _ + _ + _ +
+          _ + _ + _ ≤ _
+         omega)
+  case ready how _ _ _ _ _ _ _ =>
+    have h1 : (if how = .ready then [] else s.roused).length ≤ s.roused.length := by
+      split <;> simp
+    have h2 : ∀ (p : Prop) (x : Nat), [Decidable p] → (if p then [x] else []).length ≤ 1 := by
+      intro p x _; split <;> simp
+    have h2 := h2 (s.resting = true ∧ how = .ready)
+    simp only [Bool.false_eq_true, ite_false, ite_true, Event.load]
+    grind
+  case forgetUntold =>
+    have := List.length_filter_le s.isToBeTold s.untold
+    omega
+  case dropRoused op _ _ =>
+    have := List.length_filter_le (fun x => decide (x ≠ op)) s.roused
+    simp only [St.without]
+    omega
+  case tellLate x _ _ _ _ _ _ =>
+    have := List.length_filter_le (fun y => decide (y ≠ x)) s.untold
+    simp only [St.without, Bool.false_eq_true, ite_false, ite_true, Event.load]
+    omega
+  case abortCalls cause _ =>
     cases s.op with
     | dispatch op max =>
       have h := abort_load κ κ s.calls (fun c => !c.cut && !c.ended)
@@ -445,6 +512,7 @@ theorem load_act (κ : Nat) (hκ : κ = 0 ∨ κ = 1) (k : Sound s) (hn : s.hist
       (fun _ => rfl)
     have h6 := logLoad_map κ s.telling (fun x => Event.effect (.reply x (.error .dropped)))
       (fun _ => rfl)
+    have h7 := lastRest_length s
     simp only [h5, h6]
     cases s.op <;> by_cases hd : s.dropped = true <;> simp [hd, Op.load, Op.ticket, Event.load] <;>
       omega

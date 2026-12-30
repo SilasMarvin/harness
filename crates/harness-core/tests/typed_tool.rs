@@ -133,7 +133,7 @@ async fn arguments_that_do_not_deserialize_fail_before_the_tool_runs() {
 
     let input = json!({"query": "q", "limit": 1, "filter": {"language": "rust"}});
     let value = tool.invoke(input, Cx::for_test(&harness)).await.unwrap();
-    assert_eq!(value.to_json().unwrap(), json!({"titles": ["q"]}));
+    assert_eq!(value.to_json(), json!({"titles": ["q"]}));
     harness.shutdown().await;
 }
 
@@ -181,13 +181,13 @@ async fn outputs_become_values_and_values_content() {
     let ToolValue::Block(block) = &value else { panic!("an image is a block") };
     assert_eq!(block.as_image(), Some(&image));
     assert_eq!(
-        value.to_json().unwrap(),
+        value.to_json(),
         json!({"type": "image", "media_type": "image/png", "data": "iVBORw0KGgo="})
     );
     assert_eq!(Fixed(image.clone()).output_schema(), <Image as ToolOutput>::schema());
 
     let list = ToolValue::Parts(vec![Part::text("a"), Part::Json(json!({"b": 1})), image.into()]);
-    assert_eq!(list.to_json().unwrap()[1], json!({"b": 1}));
+    assert_eq!(list.to_json()[1], json!({"b": 1}));
     let content = list.into_content();
     assert_eq!(content.len(), 3);
     assert!(content[0].as_text().is_some() && matches!(content[1], Block::Json(_)));
@@ -363,14 +363,14 @@ fn runtime_errors_stop_a_call_only_when_it_was_cancelled_or_shut_down() {
 #[test]
 fn a_block_is_shown_as_itself_and_given_to_programs_serialized() {
     let value = ToolValue::Block(Block::text("hi"));
-    assert_eq!(value.to_json().unwrap(), json!({"type": "text", "text": "hi"}));
+    assert_eq!(value.to_json(), json!({"type": "text", "text": "hi"}));
     assert_eq!(value.to_string(), "hi");
     let json = ToolValue::Block(Block::Json(Json { value: json!({"a": 1}) }));
     assert_eq!(json.to_string(), ToolValue::Json(json!({"a": 1})).to_string());
     let png = Image { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() };
     let image = ToolValue::from(png.clone());
     assert_eq!(
-        image.to_json().unwrap(),
+        image.to_json(),
         json!({"type": "image", "media_type": "image/png", "data": "iVBORw0KGgo="})
     );
     assert_eq!(image.to_string(), "");
@@ -384,11 +384,11 @@ async fn a_tool_can_return_parts_or_decide_its_shape_as_it_runs() {
     let parts =
         ToolValue::Parts(vec![Part::text("caption"), Part::block(Text { text: "raw".into() })]);
     let value = value_of(parts).await.unwrap();
-    assert_eq!(value.to_json().unwrap(), json!(["caption", {"type": "text", "text": "raw"}]));
+    assert_eq!(value.to_json(), json!(["caption", {"type": "text", "text": "raw"}]));
     assert_eq!(value.into_content().len(), 2);
 
     let decided = value_of(ToolValue::text("either")).await.unwrap();
-    assert_eq!(decided.to_json().unwrap(), json!("either"));
+    assert_eq!(decided.to_json(), json!("either"));
     assert_eq!(<ToolValue as ToolOutput>::schema(), json!({}));
 }
 
@@ -491,7 +491,7 @@ async fn an_empty_input_is_an_object_without_fields() {
     );
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let value = Clock.invoke(json!({}), Cx::for_test(&harness)).await.unwrap();
-    assert_eq!(value.to_json().unwrap(), json!(0));
+    assert_eq!(value.to_json(), json!(0));
     let error = Clock.invoke(json!({"zone": "utc"}), Cx::for_test(&harness)).await;
     assert!(error.unwrap_err().to_string().starts_with("invalid arguments: unknown field"));
     harness.shutdown().await;
