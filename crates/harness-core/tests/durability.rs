@@ -658,7 +658,7 @@ impl harness_core::middleware::Middleware<harness_core::middleware::Spawn> for G
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_resume_fails_when_another_runtime_wrote_after_its_read() {
+async fn a_resume_that_read_before_another_runtime_wrote_journals_nothing() {
     let journal = Arc::new(MemoryJournal::new());
     let first = Harness::builder(journal.clone()).build();
     let second = Harness::builder(journal.clone()).build();
@@ -680,22 +680,45 @@ async fn a_resume_fails_when_another_runtime_wrote_after_its_read() {
     gate.arrived.notified().await;
     first.endpoint().close_inbox(id).unwrap();
     running.join().await.unwrap();
+    let finished = journal.records();
+    assert!(!harness_core::is_open(finished.clone()));
     gate.release.notify_one();
     let (second, result) = resume.await.unwrap();
-    let message = format!("agent {id} was written to by another runtime");
-    assert!(matches!(&result, Err(Error::Journal(m)) if m.contains(&message)), "got: {result:?}");
-    let resumed: Vec<_> = journal.events_of(id).iter().map(|e| label(e)).collect();
-    assert_eq!(
-        resumed[resumed.len() - 2..],
-        ["agent_spawned", "agent_finished"],
-        "the stale resume journals nothing but its spawn and finish"
-    );
+    assert!(matches!(&result, Err(Error::StaleResume(a)) if *a == id), "got: {result:?}");
+    assert_eq!(journal.records(), finished, "the agent stays finished");
 
     let fresh = Agent::new(provider(), Arc::new(Recite));
     let fresh = second.resume(id, fresh).execute().await.unwrap();
     assert_eq!(fresh.join().await.unwrap().text(), "hello|last word");
+    let Event::AgentSpawned(spawned) = &*journal.records()[finished.len()].event else { panic!() };
+    assert_eq!(spawned.after, finished.last().map(|r| r.seq), "the newest record it read");
+    let Event::AgentSpawned(first_spawn) = &*finished[0].event else { panic!() };
+    assert_eq!(first_spawn.after, None, "a new agent read nothing");
     first.shutdown().await;
     second.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_resume_and_its_input_are_one_append() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let agent = || Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(Recite));
+    let first = harness.spawn(agent()).prompt("hello").execute().await.unwrap();
+    first.join().await.unwrap();
+    let before = journal.records().len();
+
+    journal.fail_after(0);
+    let result = harness.resume(first.id(), agent()).prompt("again").execute().await;
+    assert!(matches!(result.map(|_| ()), Err(Error::Journal(_))));
+    assert_eq!(journal.records().len(), before);
+
+    journal.fail_after(1);
+    harness.resume(first.id(), agent()).prompt("again").execute().await.unwrap();
+    let resumed: Vec<_> =
+        journal.events_of(first.id())[before..].iter().map(|e| label(e)).collect();
+    assert_eq!(resumed[0], "agent_spawned");
+    assert_eq!(resumed.len(), 2, "its spawn and its prompt: {resumed:?}");
+    harness.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -748,6 +771,7 @@ async fn crashed_run(journal: &MemoryJournal, messages: Vec<Message>) -> AgentId
         policy: "p".into(),
         name: None,
         resumed: false,
+        after: None,
         tool_use: None,
         lifetime: None,
     }))];
@@ -808,6 +832,7 @@ async fn abandon_closes_out_an_open_agent_without_running_it() {
             policy: "p".into(),
             name: None,
             resumed: true,
+            after: None,
             tool_use: None,
             lifetime: None,
         }))])
@@ -1386,7 +1411,7 @@ async fn a_stale_resume_journals_no_recovered_results() {
     assert_eq!(fresh.join().await.unwrap().text(), "go||from the journal");
     gate.release.notify_one();
     let (second, result) = resume.await.unwrap();
-    assert!(matches!(&result, Err(Error::Journal(_))), "got: {result:?}");
+    assert!(matches!(&result, Err(Error::StaleResume(a)) if *a == id), "got: {result:?}");
 
     let tool_messages =
         journal.events_of(id).iter().filter(|e| label(e) == "message_appended:tool").count();

@@ -43,8 +43,9 @@
 //! directory.
 //!
 //! A new agent's `AgentSpawned` fails with [`Error::AlreadyJournaled`] when the file already holds
-//! a record of that agent. Only one process can open the file, so this does not let several live
-//! processes claim ids; use the SQLite journal for that.
+//! a record of that agent, and a resume's fails with [`Error::StaleResume`] when the agent has a
+//! newer record than the resume read. Only one process can open the file, so this does not let
+//! several live processes claim ids; use the SQLite journal for that.
 
 mod recover;
 mod storage;
@@ -161,8 +162,11 @@ impl Journal for JsonlJournal {
             if !event.is_durable() {
                 return Err(refuse("is not durable"));
             }
-            let starts = matches!(&**event, Event::AgentSpawned(spawned) if !spawned.resumed);
-            encoded.push(Encoded { agent, starts, json: event.to_json()? });
+            let (starts, after) = match &**event {
+                Event::AgentSpawned(spawned) => (!spawned.resumed, spawned.after),
+                _ => (false, None),
+            };
+            encoded.push(Encoded { agent, starts, after, json: event.to_json()? });
         }
         let mut state = self.state.clone().lock_owned().await;
         let path = self.path.clone();
@@ -214,6 +218,8 @@ struct Encoded {
     agent: AgentId,
     /// Whether it starts a new agent.
     starts: bool,
+    /// For a resume, the sequence that must be the agent's newest.
+    after: Option<u64>,
     json: String,
 }
 
@@ -221,11 +227,15 @@ impl State {
     fn append(&mut self, path: &Path, events: &[Encoded]) -> Result<(), Error> {
         let fail = |why: String| Error::Journal(format!("{}: {why}", path.display()));
         let mut earlier = HashSet::new();
-        for Encoded { agent, starts, .. } in events {
-            if *starts && (self.lines.contains_key(agent) || earlier.contains(agent)) {
+        for Encoded { agent, starts, after, .. } in events {
+            let first = earlier.insert(*agent);
+            let newest = self.lines.get(agent).and_then(|lines| lines.last()).map(|line| line.seq);
+            if *starts && (newest.is_some() || !first) {
                 return Err(Error::AlreadyJournaled(*agent));
             }
-            earlier.insert(*agent);
+            if after.is_some() && (*after != newest || !first) {
+                return Err(Error::StaleResume(*agent));
+            }
         }
         let size = events.len() as u64;
         let (first_seq, last_seq) = self
@@ -248,7 +258,7 @@ impl State {
                 let _ = write!(buf, "\"batch\":[{},{size}],", seq - first_seq + 1);
             }
             let _ = write!(buf, "\"event\":{json}}}");
-            let line = Line { offset: self.len + start as u64, len: buf.len() - start };
+            let line = Line { seq, offset: self.len + start as u64, len: buf.len() - start };
             lines.push((*agent, line));
             buf.push('\n');
         }

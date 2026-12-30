@@ -36,6 +36,13 @@ pub struct AgentSpawned {
     /// The agent continues a journaled history rather than starting fresh.
     #[serde(default)]
     pub resumed: bool,
+    /// For a resume, the sequence of the newest record of the agent it read. The journal refuses
+    /// the event with [`Error::StaleResume`](crate::Error::StaleResume) unless that record is
+    /// still the agent's newest; see [`Journal::append`](crate::Journal::append). It names a
+    /// record of the journal the event is appended to, so clear it to copy the event to another.
+    /// `None` for a new agent, and for a resume journaled without the check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<u64>,
     /// The parent's tool use whose call spawned the agent, if a tool spawned it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_use: Option<String>,

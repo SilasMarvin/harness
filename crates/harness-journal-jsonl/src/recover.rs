@@ -18,9 +18,10 @@ use harness_core::AgentId;
 use harness_core::Error;
 use serde::Deserialize;
 
-/// Byte range of one record, excluding its newline.
+/// Where one record is: its sequence, and its bytes in the file, excluding its newline.
 #[derive(Clone, Copy)]
 pub(crate) struct Line {
+    pub(crate) seq: u64,
     pub(crate) offset: u64,
     pub(crate) len: usize,
 }
@@ -166,7 +167,7 @@ pub(crate) fn recover(file: &File, path: &Path) -> Result<Recovered, Error> {
         }
         let pending = batch.get_or_insert_with(|| Batch { size, last_seq: 0, lines: Vec::new() });
         pending.last_seq = *seq;
-        pending.lines.push((event.agent, Line { offset, len: body.len() }));
+        pending.lines.push((event.agent, Line { seq: *seq, offset, len: body.len() }));
         offset += read as u64;
         if place == size {
             for (agent, line) in batch.take().into_iter().flat_map(|batch| batch.lines) {

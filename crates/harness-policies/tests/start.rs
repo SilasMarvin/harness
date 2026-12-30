@@ -93,6 +93,7 @@ async fn a_history_ending_in_a_cut_off_reply_starts_interrupted() {
         policy: "Chat".into(),
         name: None,
         resumed: false,
+        after: None,
         tool_use: None,
         lifetime: None,
     };

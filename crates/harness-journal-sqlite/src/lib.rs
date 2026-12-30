@@ -34,14 +34,15 @@
 //! agent until it appends the agent's `AgentFinished` or is dropped, so a second runtime spawning,
 //! resuming or finishing the agent meanwhile fails. An `AgentFinished` for an agent whose last
 //! record is already its `AgentFinished` fails too, so an agent finishes once however many runtimes
-//! close it out. A resume that read the journal before another runtime's last writes to the agent
-//! fails too.
+//! close it out.
 //!
 //! A new agent's `AgentSpawned` fails with [`Error::AlreadyJournaled`] when the database already
-//! holds a record of that agent. The check runs in the append's transaction, which holds the
-//! database's write lock, so of several journals in any processes starting one agent, exactly one
-//! succeeds. One that waits longer than its `busy_timeout` for the lock fails with
-//! [`Error::Journal`] instead, which says nothing about whether another journal started the agent.
+//! holds a record of that agent. A resume's fails with [`Error::StaleResume`] when the agent has a
+//! newer record than the resume read, or has been removed. Both checks run in the append's
+//! transaction, which holds the database's write lock, so of several journals in any processes
+//! starting one agent, or resuming it from the same records, exactly one succeeds. One that waits
+//! longer than its `busy_timeout` for the lock fails with [`Error::Journal`] instead, which says
+//! nothing about whether another journal has the agent.
 //!
 //! A journal records the agents it holds in the database under an owner id, and holds an
 //! exclusive advisory lock on the owner file `<database>-owners/<id>.lock`. An agent is held while
@@ -71,7 +72,8 @@
 //! interrupts and checkpoints an agent's newest context checkpoint supersedes, and may run at any
 //! time, while the agent runs included. [`SqliteJournal::remove_agent`] removes a finished agent
 //! that nothing will resume; abandon an orphan with `Harness::abandon` first. A resume that read
-//! an agent before `remove_agent` removed it fails. Sequences are never reused and `head` never
+//! an agent before `remove_agent` removed it fails; `remove_superseded` keeps an agent's newest
+//! record, so it fails none. Sequences are never reused and `head` never
 //! regresses. A consumer following the journal misses records removed before it reads them, so to
 //! keep one complete, remove an agent's records only once that consumer's cursor is past them.
 //! Removed records' pages are reused by later appends; the file does not shrink.
@@ -313,16 +315,13 @@ fn last_event(tx: &rusqlite::Transaction<'_>, agent: AgentId) -> Result<Option<S
     .map_err(error)
 }
 
-/// Whether `tx` holds any record of `agent`.
-fn has_records(tx: &rusqlite::Transaction<'_>, agent: AgentId) -> Result<bool, Error> {
-    tx.query_row(
-        "SELECT 1 FROM harness_records WHERE agent = ?1 LIMIT 1",
-        [agent.to_string()],
-        |_| Ok(()),
-    )
-    .optional()
-    .map(|row| row.is_some())
-    .map_err(error)
+/// Reads the end of the agent's entries in `harness_records_agent`, however many it has.
+const NEWEST_SEQ: &str =
+    "SELECT seq FROM harness_records WHERE agent = ?1 ORDER BY seq DESC LIMIT 1";
+
+/// The sequence of `agent`'s newest record in `tx`, `None` when it has no records.
+fn newest_seq(tx: &rusqlite::Transaction<'_>, agent: AgentId) -> Result<Option<u64>, Error> {
+    tx.query_row(NEWEST_SEQ, [agent.to_string()], |r| r.get(0)).optional().map_err(error)
 }
 
 impl Drop for Owners {
@@ -693,7 +692,7 @@ impl Journal for SqliteJournal {
     /// taken.
     async fn append(&self, events: &[Arc<Event>]) -> Result<(), Error> {
         let mut spawned = Vec::new();
-        let mut started = Vec::new();
+        let mut claims = Vec::new();
         let mut finished = Vec::new();
         let mut earlier = HashSet::new();
         let events = events
@@ -706,13 +705,14 @@ impl Journal for SqliteJournal {
                 }
                 match &**event {
                     Event::AgentSpawned(event) => {
-                        spawned.push(agent);
-                        if !event.resumed {
-                            if earlier.contains(&agent) {
-                                return Err(Error::AlreadyJournaled(agent));
-                            }
-                            started.push(agent);
+                        if !event.resumed && earlier.contains(&agent) {
+                            return Err(Error::AlreadyJournaled(agent));
                         }
+                        if event.after.is_some() && earlier.contains(&agent) {
+                            return Err(Error::StaleResume(agent));
+                        }
+                        spawned.push(agent);
+                        claims.push((agent, event.resumed, event.after));
                     }
                     Event::AgentFinished(_) => finished.push(agent),
                     _ => {}
@@ -728,9 +728,13 @@ impl Journal for SqliteJournal {
         run(self.inner.clone(), move |inner, db| {
             owners.check_in_place()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(error)?;
-            for agent in started {
-                if has_records(&tx, agent)? {
+            for (agent, resumed, after) in claims {
+                let newest = newest_seq(&tx, agent)?;
+                if !resumed && newest.is_some() {
                     return Err(Error::AlreadyJournaled(agent));
+                }
+                if after.is_some() && after != newest {
+                    return Err(Error::StaleResume(agent));
                 }
             }
             owners.update(&tx, &spawned, &finished)?;
@@ -862,5 +866,45 @@ impl ConsumerCursors for SqliteJournal {
             Ok(stored)
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::StatementStatus;
+
+    use super::*;
+
+    /// The virtual machine steps `NEWEST_SEQ` takes for an agent with `records` records.
+    async fn steps(records: usize) -> i32 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.db");
+        let second = Duration::from_secs(1);
+        let journal = SqliteJournal::open(&path, second, second).await.unwrap();
+        run(journal.inner.clone(), move |_, db| {
+            let agent = AgentId::new().to_string();
+            let other = AgentId::new().to_string();
+            let tx = db.transaction().unwrap();
+            for _ in 0..records {
+                for agent in [&agent, &other] {
+                    tx.execute(
+                        "INSERT INTO harness_records(agent, ts_millis, event) VALUES (?1, 0, '{}')",
+                        [agent],
+                    )
+                    .unwrap();
+                }
+            }
+            let mut query = tx.prepare(NEWEST_SEQ).unwrap();
+            let newest: u64 = query.query_row([&agent], |r| r.get(0)).unwrap();
+            assert_eq!(newest, 2 * records as u64 - 1);
+            Ok(query.get_status(StatementStatus::VmStep))
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn finding_an_agents_newest_record_takes_no_longer_with_more_records() {
+        assert_eq!(steps(2).await, steps(2000).await);
     }
 }

@@ -57,6 +57,8 @@ pub trait JournalStore: Send + Sync {
 ///   could not be loaded again, however deep that event nests;
 /// - a new agent is refused at an id with records, for good, and one of several concurrent appends
 ///   starting an agent wins;
+/// - a resume that names the newest record it read is refused once the agent has a newer one, and
+///   one of several concurrent appends resuming an agent wins;
 /// - an append whose future is dropped keeps all of its events or none;
 /// - `load_resume` starts at the newest context checkpoint, and `agents` lists every agent once.
 ///
@@ -86,6 +88,9 @@ pub async fn check_journal<S: JournalStore>(new_store: impl Fn() -> S) {
     checked("order and agents", order(&new_store())).await;
     checked("refused appends", refusals(&new_store())).await;
     checked("new agents", new_agents(&new_store())).await;
+    checked("resumed agents", resumed_agents(&new_store())).await;
+    checked("concurrent resumes", concurrent_resumes(&new_store())).await;
+    checked("a resume while the agent finishes", resume_and_finish(&new_store())).await;
     checked("load_resume", resume(&new_store())).await;
     checked("concurrent appends", concurrent(&new_store())).await;
     checked("dropped appends", dropped(&new_store())).await;
@@ -113,15 +118,29 @@ fn event(event: impl Into<Event>) -> Arc<Event> {
 }
 
 fn spawned(agent: AgentId, resumed: bool) -> Arc<Event> {
+    spawned_after(agent, resumed, None)
+}
+
+/// A resume of `agent` that read its records up to sequence `after`.
+fn resumed(agent: AgentId, after: u64) -> Arc<Event> {
+    spawned_after(agent, true, Some(after))
+}
+
+fn spawned_after(agent: AgentId, resumed: bool, after: Option<u64>) -> Arc<Event> {
     event(AgentSpawned {
         agent,
         lineage: Lineage::root(),
         policy: "conformance".into(),
         name: None,
         resumed,
+        after,
         tool_use: None,
         lifetime: None,
     })
+}
+
+fn finished(agent: AgentId) -> Arc<Event> {
+    event(AgentFinished { agent, message: None, error: None, cancel_cause: None })
 }
 
 fn note(agent: AgentId, data: Value) -> Arc<Event> {
@@ -310,11 +329,7 @@ async fn new_agents<S: JournalStore>(store: &S) {
     let batch = [note(b, json!(1)), spawned(b, false)];
     taken(journal.append(&batch).await, b, "a start after a record in one append");
     holds(&*journal, b, &[], "after refused starts").await;
-    append(
-        &*journal,
-        &[event(AgentFinished { agent: a, message: None, error: None, cancel_cause: None })],
-    )
-    .await;
+    append(&*journal, &[finished(a)]).await;
     drop(journal);
 
     let journal = store.open().await;
@@ -337,6 +352,122 @@ async fn new_agents<S: JournalStore>(store: &S) {
     }
     assert_eq!(won, 1, "of concurrent appends starting one agent, how many succeed");
     assert_eq!(load(&*journal, c).await.len(), 2, "records of concurrently started agent");
+}
+
+/// The sequence of `agent`'s newest record.
+async fn newest(journal: &dyn Journal, agent: AgentId) -> u64 {
+    load(journal, agent).await.last().expect("the agent has records").seq
+}
+
+/// Panics unless `result` refuses a resume of `agent` as stale.
+fn stale(result: Result<(), Error>, agent: AgentId, when: &str) {
+    match result {
+        Err(Error::StaleResume(refused)) if refused == agent => {}
+        other => panic!("{when}: expected StaleResume({agent}), got {other:?}"),
+    }
+}
+
+async fn resumed_agents<S: JournalStore>(store: &S) {
+    let journal = store.open().await;
+    let (a, b, unknown) = (AgentId::new(), AgentId::new(), AgentId::new());
+    let mut expected = vec![spawned(a, false), message(a, "hi"), finished(a)];
+    append(&*journal, &expected[..2]).await;
+    let old = newest(&*journal, a).await;
+    append(&*journal, &expected[2..]).await;
+    let read = newest(&*journal, a).await;
+    append(&*journal, &[note(b, json!("another agent's record is no newer one"))]).await;
+
+    let refused = [
+        ("after an older record", a, vec![resumed(a, old), message(a, "more")]),
+        ("after a record still to come", a, vec![resumed(a, u64::MAX)]),
+        ("after another agent's record", a, vec![resumed(a, newest(&*journal, b).await)]),
+        ("of an agent with no records", unknown, vec![resumed(unknown, read)]),
+        ("after a record in the same append", a, vec![message(a, "more"), resumed(a, read)]),
+        ("twice in one append", a, vec![resumed(a, read), resumed(a, read)]),
+    ];
+    for (what, agent, events) in refused {
+        let batch: Vec<_> = [note(b, json!("refused"))].into_iter().chain(events).collect();
+        stale(journal.append(&batch).await, agent, &format!("a resume {what}"));
+        holds(&*journal, a, &expected, &format!("after refusing a resume {what}")).await;
+    }
+    assert_eq!(load(&*journal, b).await.len(), 1, "a refused resume's append keeps no event");
+    assert!(load(&*journal, unknown).await.is_empty(), "a refused resume starts no agent");
+
+    let batch = [note(b, json!(1)), resumed(a, read), message(a, "again")];
+    append(&*journal, &batch).await;
+    append(&*journal, &[finished(a)]).await;
+    expected.extend([resumed(a, read), message(a, "again"), finished(a)]);
+    holds(&*journal, a, &expected, "after a resume").await;
+    drop(journal);
+
+    let journal = store.open().await;
+    stale(journal.append(&[resumed(a, read)]).await, a, "a second resume after reopening");
+    let read = newest(&*journal, a).await;
+    append(&*journal, &[resumed(a, read)]).await;
+    expected.push(resumed(a, read));
+    holds(&*journal, a, &expected, "after a resume after reopening").await;
+}
+
+async fn concurrent_resumes<S: JournalStore>(store: &S) {
+    let journal = store.open().await;
+    let other = if store.shared() { store.open().await } else { journal.clone() };
+    for _ in 0..4 {
+        let agent = AgentId::new();
+        append(&*journal, &[spawned(agent, false), finished(agent)]).await;
+        let read = newest(&*journal, agent).await;
+        let resumes = (0..16).map(|i| {
+            let journal = if i % 2 == 0 { journal.clone() } else { other.clone() };
+            let events = [resumed(agent, read), message(agent, "again")];
+            tokio::spawn(async move { journal.append(&events).await })
+        });
+        let mut won = 0;
+        for resume in resumes.collect::<Vec<_>>() {
+            match resume.await.unwrap() {
+                Ok(()) => won += 1,
+                refused => stale(refused, agent, "a concurrent resume"),
+            }
+        }
+        assert_eq!(won, 1, "of concurrent resumes after one record, how many succeed");
+        assert_eq!(
+            load(&*journal, agent).await.len(),
+            4,
+            "records of a concurrently resumed agent"
+        );
+    }
+}
+
+/// Resumes an agent from what was read of it while the agent finishes.
+async fn resume_and_finish<S: JournalStore>(store: &S) {
+    let journal = store.open().await;
+    let other = if store.shared() { store.open().await } else { journal.clone() };
+    for round in 0..20 {
+        let agent = AgentId::new();
+        append(&*journal, &[spawned(agent, false), message(agent, "hi")]).await;
+        let read = newest(&*journal, agent).await;
+        let finish = tokio::spawn({
+            let journal = journal.clone();
+            async move { journal.append(&[finished(agent)]).await }
+        });
+        let resume = tokio::spawn({
+            let journal = other.clone();
+            async move {
+                if round % 2 == 0 {
+                    tokio::task::yield_now().await;
+                }
+                journal.append(&[resumed(agent, read)]).await
+            }
+        });
+        let (finish, resume) = (finish.await.unwrap(), resume.await.unwrap());
+        let started = [spawned(agent, false), message(agent, "hi")];
+        let end = match (finish, resume) {
+            (Ok(()), Ok(())) => vec![resumed(agent, read), finished(agent)],
+            // A journal may refuse a resume of an agent that is still running.
+            (Ok(()), Err(Error::StaleResume(_) | Error::Journal(_))) => vec![finished(agent)],
+            other => panic!("an agent that finishes while it is resumed: {other:?}"),
+        };
+        let expected: Vec<_> = started.into_iter().chain(end).collect();
+        holds(&*journal, agent, &expected, "a resume is never journaled after the finish").await;
+    }
 }
 
 async fn resume<S: JournalStore>(store: &S) {
