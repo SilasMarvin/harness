@@ -18,12 +18,17 @@ use harness_core::Journal;
 use harness_core::Lifetime;
 use harness_core::Limit;
 use harness_core::NoopJournal;
+use harness_core::Outcome;
 use harness_core::Role;
 use harness_core::StopReason;
 use harness_core::ToolError;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::Usage;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::ModelCall;
+use harness_core::middleware::ModelCallReq;
+use harness_core::middleware::Next;
 use harness_core::render_text;
 use harness_middleware::Budget;
 use harness_middleware::TurnLimit;
@@ -576,6 +581,44 @@ async fn a_budget_rebuilt_from_the_journal_rejects_after_restart() {
     );
     assert_eq!(provider.calls(), 1, "80 spent before the restart admits one more call");
     harness.shutdown().await;
+}
+
+/// Cancels the agent as its reply arrives.
+struct CancelOnReply;
+
+#[async_trait]
+impl Middleware<ModelCall> for CancelOnReply {
+    async fn handle(
+        &self,
+        req: ModelCallReq,
+        next: Next<ModelCall>,
+    ) -> harness_core::Result<Outcome> {
+        let cx = req.cx.clone();
+        let outcome = next.run(req).await;
+        cx.cancel(cx.agent_id()).unwrap();
+        outcome
+    }
+}
+
+#[tokio::test]
+async fn only_the_budget_has_the_tokens_of_a_reply_that_was_not_appended() {
+    let twins = ["a", "b"].map(|text| ("same", "echo", json!({"text": text})));
+    for (case, step) in [("refused", Step::tool_uses(twins)), ("cancelled", Step::text("hello"))] {
+        let journal = Arc::new(MemoryJournal::new());
+        let budget = Arc::new(Budget::new());
+        let harness = Harness::builder(journal.clone()).build();
+        let provider = Arc::new(ScriptedProvider::new([step.usage(usage(30, 10))]));
+        let mut agent = Agent::new(provider, Arc::new(Chat::new(turns())));
+        if case == "cancelled" {
+            agent = agent.layer_model(Arc::new(CancelOnReply));
+        }
+        let agent = agent.layer_model(budget.clone());
+        let result = harness.spawn(agent).prompt("go").execute().await.unwrap().join().await;
+        assert!(result.is_err(), "{case}: {result:?}");
+        assert_eq!(budget.tokens_spent(), 40, "{case}");
+        assert_eq!(spent(journal.as_ref()).await, 0, "{case}");
+        harness.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -184,13 +184,13 @@ impl Policy for Tested {
 impl Tested {
     async fn report(&self, name: &str, summary: &str) -> anyhow::Result<String> {
         let dir = &self.dir;
-        if !git(dir, &["status", "--porcelain"])?.is_empty() {
-            git(dir, &["add", "-A"])?;
+        git(dir, &["add", "-A"])?;
+        if !git(dir, &["diff-index", "--cached", "--name-only", "HEAD"])?.is_empty() {
             let title = summary.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
             let title: String = title.trim().chars().take(72).collect();
             git(dir, &["commit", "-q", "-m", &format!("{name}: {title}")])?;
         }
-        let stat = git(dir, &["diff", "--shortstat", &self.base, "HEAD"])?.trim().to_string();
+        let stat = shortstat(dir, &self.base)?;
         if stat.is_empty() {
             term::note_as(name, "", format!("{}  no change", self.label));
             return Ok(format!("No change.\n\nSummary:\n{}", summary.trim()));
@@ -198,7 +198,7 @@ impl Tested {
         let (passed, tests) = run_tests(dir, &self.test).await;
         let result = if passed { "pass" } else { "FAIL" };
         term::note_as(name, "", format!("{}  tests {result}  {stat}", self.label));
-        let diff = git(dir, &["diff", &self.base, "HEAD"])?;
+        let diff = git(dir, &["diff-tree", "-p", "-M", &self.base, "HEAD"])?;
         Ok(format!(
             "Summary:\n{}\n\nTests {result}:\n```\n{tests}\n```\n\nDiff ({stat}):\n```diff\n{}\n```",
             summary.trim(),
@@ -292,18 +292,29 @@ impl Worktrees {
         trees.iter().filter(changed).map(|t| t.index + 1).collect()
     }
 
-    /// `git diff --shortstat` of variant `n` (from 1).
+    /// How much variant `n` (from 1) changed.
     pub fn stat(&self, n: usize) -> anyhow::Result<String> {
         let trees = self.trees.lock().unwrap();
         let tree = trees.iter().find(|t| t.index + 1 == n).context("no such variant")?;
-        Ok(git(&tree.dir, &["diff", "--shortstat", &tree.base, "HEAD"])?.trim().to_string())
+        shortstat(&tree.dir, &tree.base)
     }
 
-    /// Fast-forward the repository to variant `n` (from 1).
+    /// Fast-forward the repository to variant `n` (from 1), committed anew as the repository's
+    /// user commits: under their identity as committer, with their hooks and signature. A failure
+    /// names the engineer's commit, which outlives its worktree until git collects it.
     pub fn land(&self, n: usize) -> anyhow::Result<()> {
         let trees = self.trees.lock().unwrap();
         let tree = trees.iter().find(|t| t.index + 1 == n).context("no such variant")?;
-        git(&self.repo, &["merge", "--ff-only", "-q", &tree.branch]).map(drop)
+        let commit = git(&tree.dir, &["rev-parse", "HEAD"])?.trim().to_string();
+        let land = || {
+            git(&tree.dir, &["reset", "-q", "--soft", &tree.base])?;
+            run_git(&tree.dir, &["commit", "-q", "-C", &commit])?;
+            run_git(&self.repo, &["merge", "--ff-only", "-q", &tree.branch])
+        };
+        land().map(drop).or_else(|error| {
+            git(&tree.dir, &["reset", "-q", "--soft", &commit])?;
+            Err(error.context(format!("commit {commit} did not land")))
+        })
     }
 
     /// The worktrees' directories.
@@ -330,11 +341,30 @@ impl Drop for Worktrees {
     }
 }
 
-/// Run git in `dir` as the `fan-out` identity; its stdout.
+/// What changed in `dir` from the commit `base` to `HEAD`, as `git diff --shortstat` says it.
+fn shortstat(dir: &Path, base: &str) -> anyhow::Result<String> {
+    Ok(git(dir, &["diff-tree", "--shortstat", "-M", base, "HEAD"])?.trim().to_string())
+}
+
+/// Run git in `dir` as the `fan-out` identity, without the hooks and signatures the repository's
+/// user has for their own commits; its stdout.
 fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let identity = ["-c", "user.name=fan-out", "-c", "user.email=fan-out@localhost"];
-    let mut git = std::process::Command::new("git");
-    let out = git.arg("-C").arg(dir).args(identity).args(args).output()?;
+    let own = [
+        "-c",
+        "user.name=fan-out",
+        "-c",
+        "user.email=fan-out@localhost",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "commit.gpgSign=false",
+    ];
+    run_git(dir, &[&own, args].concat())
+}
+
+/// Run git in `dir` with the user's settings; its stdout.
+fn run_git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output()?;
     anyhow::ensure!(
         out.status.success(),
         "git {}: {}",

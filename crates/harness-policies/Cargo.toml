@@ -21,5 +21,5 @@ schemars      = { workspace = true }
 [dev-dependencies]
 hegel         = { workspace = true }
 harness-testing = { workspace = true }
-tokio         = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio         = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
 serde_json    = { workspace = true }

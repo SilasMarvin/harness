@@ -39,6 +39,7 @@ pub use read::GrepInput;
 pub use read::GrepTool;
 pub use read::ListInput;
 pub use read::ListTool;
+use read::NAMES;
 use read::clip;
 use read::run;
 use schemars::JsonSchema;
@@ -137,7 +138,8 @@ impl Team {
 
     /// What changed from tree `base` to tree `tree`: the stat, then the diff.
     async fn diff(&self, base: &str, tree: &str, cx: &Cx) -> Result<String, ToolError> {
-        let args = ["diff", "--stat", "--patch", base, tree];
+        // Unlike `diff`, it is not subject to the user's configuration.
+        let args = ["-c", NAMES, "diff-tree", "--stat", "--patch", "-M", base, tree];
         let ran = run(&self.dir, "git", &args, cx).await?;
         match ran.code {
             0 if ran.stdout.is_empty() => Ok("(no changes)".into()),
