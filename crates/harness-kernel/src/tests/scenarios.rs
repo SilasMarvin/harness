@@ -166,6 +166,20 @@ fn a_late_end_of_a_call_whose_id_is_used_again_answers_nothing() {
 }
 
 #[test]
+fn the_next_call_starts_as_one_ends_and_in_the_order_they_are_open() {
+    let mut state = running(false, vec![assistant(&[3, 1, 2])]);
+    let start = |call| Effect::StartCall { dispatch: 2, call };
+    assert_eq!(step(&mut state, begin(2, Request::Dispatch { max: 1 })), [start(3)]);
+    let answer = Effect::Write(vec![result(3, Source::Returned { dispatch: 2, call: 3 })]);
+    let effects = step(&mut state, returned(2, 3));
+    assert!(effects.contains(&start(1)), "its write is still in progress: {effects:?}");
+    assert!(effects.contains(&answer) && effects.len() == 2, "{effects:?}");
+    assert_eq!(step(&mut state, DURABLE), []);
+    let effects = step(&mut state, returned(2, 1));
+    assert!(effects.contains(&start(2)) && effects.len() == 2, "{effects:?}");
+}
+
+#[test]
 fn a_shutdown_leaves_a_parked_call_open_whatever_it_then_returns() {
     let mut state = dispatching(true);
     let parked = vec![Item { entry: Entry::Parked(1), source: Source::Agent }];
