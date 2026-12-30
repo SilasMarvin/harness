@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use harness_core::Block;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::ModelParams;
 use harness_core::ModelRequest;
 use harness_core::NoopJournal;
 use harness_core::render_text;
@@ -164,6 +165,7 @@ async fn unplanned_writes_are_refused_until_an_approved_amendment_covers_them() 
 
     // Every call reached a judge, and only the judges after the amendment saw it.
     let judged = run.judge.requests();
+    assert_eq!(judged[0].params, ModelParams::new(), "some models refuse any other");
     assert_eq!(judged.len(), 5);
     assert!(text(&judged[0]).contains("-keep = [e for e in xs if start < e.day < end]\n+keep"));
     assert!(text(&judged[3]).contains("command: ls ledger | head -3"));

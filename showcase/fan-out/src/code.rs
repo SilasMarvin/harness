@@ -231,17 +231,22 @@ async fn run_tests(dir: &Path, test: &str) -> (bool, String) {
         Ok(Ok(out)) => {
             let output = String::from_utf8_lossy(&out.stdout).to_string()
                 + &String::from_utf8_lossy(&out.stderr);
-            (out.status.success(), cut_front(output.trim(), TEST_TAIL).to_string())
+            (out.status.success(), cut_front(output.trim(), TEST_TAIL))
         }
         Ok(Err(error)) => (false, format!("could not run the tests: {error}")),
         Err(_) => (false, "the tests timed out".into()),
     }
 }
 
-/// The last `max` characters of `text`.
-fn cut_front(text: &str, max: usize) -> &str {
-    let start = text.char_indices().rev().nth(max).map_or(0, |(i, _)| i);
-    &text[start..]
+/// `text`, or its last `max` characters after a line that says how many came before.
+fn cut_front(text: &str, max: usize) -> String {
+    match text.chars().count().checked_sub(max) {
+        None | Some(0) => text.into(),
+        Some(cut) => {
+            let kept: String = text.chars().skip(cut).collect();
+            format!("[characters left out here: {cut}]\n{kept}")
+        }
+    }
 }
 
 /// The worktrees of the current message's engineers, each on its own branch of `repo`; removed
@@ -369,4 +374,15 @@ fn inside(root: &Path, path: &str) -> bool {
         }
     }
     resolved.starts_with(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_text_keeps_as_many_characters_as_it_may_and_says_it_is_cut() {
+        assert_eq!(cut_front("añb", 3), "añb");
+        assert_eq!(cut_front("añbc", 2), "[characters left out here: 2]\nbc");
+    }
 }

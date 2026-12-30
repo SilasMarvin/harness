@@ -9,6 +9,7 @@ use core_war::arena::Activity;
 use core_war::arena::Arena;
 use core_war::arena::Death;
 use core_war::arena::Node;
+use harness_core::ModelParams;
 use harness_core::Role;
 use harness_testing::PreservedThinking;
 use harness_testing::ScriptedProvider;
@@ -206,6 +207,24 @@ async fn fan_out_and_a_full_arena_block_spawns() {
     assert!(log.contains("red-2 spawn failed: budget exceeded: live"), "{log}");
     referee.bell().await;
     referee.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn agents_leave_every_model_setting_to_the_provider() {
+    let commanders = Arc::new(ScriptedProvider::new([
+        call("spawn", json!({"prompt": "a", "detached": false})),
+        Step::text("red-1 is out"),
+    ]));
+    let troops = Arc::new(ScriptedProvider::new([Step::text("ok")]));
+    let referee = Referee::new(Rules::default(), commanders.clone(), troops.clone());
+    referee.deploy().await.unwrap();
+    referee.sitrep(Team::Red, MINUTE).await.unwrap();
+    settle(&referee.arena).await;
+    referee.bell().await;
+    referee.shutdown().await;
+    let requests = [commanders.requests(), troops.requests()].concat();
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|request| request.params == ModelParams::new()));
 }
 
 #[tokio::test(start_paused = true)]
