@@ -472,9 +472,13 @@ impl Checker<'_> {
         let asked = self.between(life.from, end).filter(
             |(_, what)| matches!(what, What::ModelCall { agent, .. } if *agent == life.agent),
         );
-        let asked = asked.count();
+        let refused = self.between(life.from, end).filter(
+            |(_, what)| matches!(what, What::RefusedReasoning { agent, .. } if *agent == life.agent),
+        );
+        let refused = refused.count();
+        let asked = asked.count() + refused;
         let faults = [Fault::Error, Fault::CutOff, Fault::LeftOpen, Fault::NoReply];
-        let failing = self.count_of(life.agent, Io::Reply, &faults, life.from..end);
+        let failing = self.count_of(life.agent, Io::Reply, &faults, life.from..end) + refused;
         let (mut started, mut failed) = (0, 0);
         for (_, event) in self.yielded(life) {
             match event {

@@ -14,6 +14,7 @@ use harness_core::Message;
 use harness_core::Record;
 use harness_core::Role;
 use harness_core::StopReason;
+use harness_core::without_bound_thinking;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -1523,6 +1524,14 @@ impl Checker<'_> {
             {
                 None
             }
+            // `reasoning` checks each refusal.
+            Error::Provider(_)
+                if self.between(life.from, at).any(|(_, what)| {
+                    matches!(what, What::RefusedReasoning { agent: a, .. } if *a == agent)
+                }) =>
+            {
+                None
+            }
             Error::UnexpectedStop(stop) if replied(stop) => None,
             Error::BudgetExceeded { .. }
                 if self.entry(agent).is_some_and(|entry| entry.max_turns.is_some()) =>
@@ -1939,7 +1948,16 @@ impl Checker<'_> {
                     continue;
                 }
             };
+            let first = live.history.first().filter(|m| m.role == Role::System);
+            // They leave out the reasoning bound to those before, unless a parked call puts them
+            // off.
+            let instructed = probe
+                .instructions
+                .is_some_and(|new| first.is_some_and(|first| first.text() == new));
             let (mut was, mut is) = (texts(&expected.history), texts(&live.history));
+            if instructed {
+                was = texts(&without_bound_thinking(&expected.history));
+            }
             if probe.instructions.is_some() {
                 for (history, texts) in [(&expected.history, &mut was), (&live.history, &mut is)] {
                     if history.first().is_some_and(|m| m.role == Role::System) {

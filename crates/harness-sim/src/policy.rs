@@ -20,6 +20,7 @@ use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
+use harness_core::ToolChoice;
 use harness_core::ToolResult;
 use harness_core::text_content;
 
@@ -30,6 +31,7 @@ use crate::act::await_delivery;
 use crate::act::took;
 use crate::agent::answered;
 use crate::agent::deep_message;
+use crate::agent::offered;
 use crate::agent::race;
 use crate::agent::user;
 use crate::plan::Act;
@@ -120,6 +122,8 @@ pub struct Moves {
     pub runtime: usize,
     pub moves: Vec<Move>,
     pub at_once: NonZeroUsize,
+    /// See [`AgentPlan::reasons`](crate::plan::AgentPlan::reasons).
+    pub reasons: bool,
 }
 
 /// Notes the end of a session call, or that it was dropped.
@@ -239,6 +243,21 @@ impl Moves {
         let (world, agent) = (&self.world, session.cx().agent_id());
         match made {
             Move::Step => self.step(session).await?,
+            Move::StepOnly(tool) => {
+                let mut request = self.request(session).await?;
+                // Its reasoning is bound to the tools listed, and not to the choice among them.
+                if self.reasons {
+                    let has = request.tools.iter().any(|spec| spec.name == tool.name());
+                    request.params.tool_choice = match has {
+                        true => ToolChoice::Named(tool.name().into()),
+                        false => ToolChoice::None,
+                    };
+                } else {
+                    request.tools.retain(|spec| spec.name == tool.name());
+                }
+                world.saw(What::Offering { agent, tools: offered(&request) });
+                self.call(agent, "step", session.step(request, self.at_once)).await?;
+            }
             Move::StepFor(patience) => {
                 let patience = world.sim().wait(*patience);
                 if let Some(stepped) = race(self.step(session), patience).await {

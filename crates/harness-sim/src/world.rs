@@ -20,6 +20,7 @@ use futures::future::Abortable;
 use futures::future::Either;
 use harness_core::AgentHandle;
 use harness_core::AgentId;
+use harness_core::Block;
 use harness_core::CancelCause;
 use harness_core::Content;
 use harness_core::DeliveryId;
@@ -31,7 +32,9 @@ use harness_core::Harness;
 use harness_core::InboxReservation;
 use harness_core::Lifetime;
 use harness_core::Message;
+use harness_core::RedactedThinking;
 use harness_core::StopReason;
+use harness_core::Thinking;
 use harness_core::ToolUse;
 use harness_core::text_content;
 use serde_json::Value;
@@ -138,11 +141,23 @@ pub enum What {
         agent: AgentId,
         call: u64,
     },
+    /// The policy is about to make a request that lets the model call only these tools.
+    Offering {
+        agent: AgentId,
+        tools: Vec<String>,
+    },
     /// The provider is called.
     ModelCall {
         agent: AgentId,
+        /// The number that the text of its reply holds.
+        answer: u64,
         messages: Vec<Arc<Message>>,
         tools: Vec<String>,
+    },
+    /// The provider refuses a request that sends back reasoning it bound to something else.
+    RefusedReasoning {
+        agent: AgentId,
+        why: String,
     },
     /// A stream yields a provider's error.
     StreamFailed {
@@ -1153,6 +1168,10 @@ pub fn message(message: &Message) -> String {
             parts.push(format!("result {}={text:?}", result.id));
         } else if let Some(text) = block.as_text() {
             parts.push(format!("{:?}", text.text));
+        } else if let Block::Thinking(Thinking { signature: Some(signed), .. })
+        | Block::RedactedThinking(RedactedThinking { data: signed }) = block
+        {
+            parts.push(format!("reasoning {}", &signed[..signed.len().min(4)]));
         }
     }
     format!("{:?}[{}]", message.role, parts.join(", ")).to_lowercase()
@@ -1226,6 +1245,9 @@ impl What {
             What::LayerStarted { agent, call } => {
                 format!("layer   {} call {call}", name(agent))
             }
+            What::RefusedReasoning { agent, why } => {
+                format!("model   {} refuses: {why}", name(agent))
+            }
             What::StreamFailed { agent } => format!("stream  {} yields an error", name(agent)),
             What::Streamed { agent, text } => format!("stream  {}: {text:?}", name(agent)),
             What::Invoked { agent, result, .. } => {
@@ -1278,6 +1300,7 @@ impl What {
             What::Lagging { runtime, events } => {
                 format!("a small subscription of runtime {runtime} yielded {} events", events.len())
             }
+            What::Offering { agent, tools } => format!("{} offers {tools:?}", name(agent)),
             What::ModelCall { agent, messages, .. } => {
                 format!("model   {} called with {}", name(agent), brief(messages))
             }

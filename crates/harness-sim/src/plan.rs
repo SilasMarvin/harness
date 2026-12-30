@@ -61,6 +61,9 @@ pub struct AgentPlan {
     /// Number tool-use ids from 0 in every reply, as some providers do.
     #[serde(default)]
     pub ids_per_reply: bool,
+    /// Its model signs its reasoning, and refuses a request in which what came before has changed.
+    #[serde(default)]
+    pub reasons: bool,
     #[serde(default)]
     pub tools_at_once: usize,
     #[serde(default)]
@@ -156,6 +159,16 @@ pub enum ToolName {
     Finish,
     /// A tool the agent does not have.
     Missing,
+}
+
+impl ToolName {
+    pub fn name(self) -> &'static str {
+        match self {
+            ToolName::Act => "act",
+            ToolName::Finish => "finish",
+            ToolName::Missing => "missing",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -369,7 +382,9 @@ pub enum Operation {
 pub enum Move {
     /// Build a request and step.
     Step,
-    /// The same, dropped after this long.
+    /// The same, letting the model call no tool but this one.
+    StepOnly(ToolName),
+    /// The same as `Step`, dropped after this long.
     StepFor(Micros),
     /// Call, wait as for an approval, then dispatch.
     CallThenDispatch(Micros),
@@ -897,6 +912,7 @@ impl Generator {
             instructions: self.maybe(2, |_| 0),
             replies: self.many(4, Self::reply),
             ids_per_reply: self.rng.one_in(4),
+            reasons: self.rng.one_in(3),
             tools_at_once: 1 + self.rng.below(3),
             max_turns: self.maybe(8, |g| 1 + g.rng.below(3) as u32),
             compact_over: self.maybe(4, |g| 2 + g.rng.below(4)),
@@ -962,6 +978,10 @@ impl Generator {
     fn a_move(&mut self) -> Move {
         match self.rng.below(31) {
             27..=30 => self.beside(),
+            0 if self.rng.one_in(2) => {
+                let tools = [ToolName::Act, ToolName::Finish, ToolName::Missing];
+                Move::StepOnly(*self.rng.pick(&tools))
+            }
             0..=6 => Move::Step,
             7 | 8 => Move::StepFor(self.time()),
             9 => Move::CallThenDispatch(self.time()),
