@@ -1,9 +1,8 @@
 //! What may happen next in a [`World`], for the exhaustive and the random runs alike.
 
-use harness_kernel::*;
-
 use super::world::Want;
 use super::world::World;
+use crate::*;
 
 pub fn user() -> Message {
     Message { role: Role::User, uses: vec![], results: vec![] }

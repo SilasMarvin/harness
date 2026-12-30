@@ -2,23 +2,21 @@
 //! `World` checks each step; from every state reached, the agent must also be able to go on and to
 //! end.
 
-mod common;
-
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::hash::BuildHasherDefault;
 use std::hash::DefaultHasher;
 
-use common::play::CAUSES;
-use common::play::Menu;
-use common::play::assistant;
-use common::play::choices;
-use common::play::play;
-use common::play::running;
-use common::play::tool;
-use common::play::user;
-use common::world::World;
-use harness_kernel::*;
+use super::play::CAUSES;
+use super::play::Menu;
+use super::play::assistant;
+use super::play::choices;
+use super::play::play;
+use super::play::running;
+use super::play::tool;
+use super::play::user;
+use super::world::World;
+use crate::*;
 
 struct Explorer {
     menu: Menu,

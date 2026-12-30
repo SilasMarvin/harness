@@ -1,9 +1,8 @@
 //! An asynchronous driver small enough to read, and what a harness needs of it.
 
-#[path = "../common/mod.rs"]
-mod common;
-
 mod agent;
+#[path = "../../src/tests/history.rs"]
+mod history;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,8 +15,9 @@ use agent::Session;
 use agent::Tool;
 use agent::Work;
 use agent::said;
-use common::history::first_fault;
 use harness_kernel::*;
+use history::first_fault;
+use history::first_fault_read;
 use tokio::sync::oneshot;
 use tokio::time::sleep;
 use tokio::time::timeout;
@@ -57,6 +57,7 @@ async fn never() -> Said {
 fn check(journal: &Journal) {
     let entries = journal.entries();
     assert_eq!(first_fault(&entries), None, "{entries:?}");
+    assert_eq!(first_fault_read(&entries), None, "{entries:?}");
 }
 
 async fn run<F>(journal: &Journal, tools: Tool, policy: impl FnOnce(Session) -> F) -> Agent

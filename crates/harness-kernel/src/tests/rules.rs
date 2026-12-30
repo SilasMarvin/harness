@@ -1,19 +1,17 @@
-//! `History` and `replay` against the rules in `common::history`, over every short journal.
+//! `History` and `replay` against the rules in `super::history`, over every short journal.
 
-mod common;
-
-use common::history::first_fault;
-use common::history::first_fault_read;
-use common::history::may_follow;
-use common::history::view;
-use harness_kernel::Cause;
-use harness_kernel::Checkpoint;
-use harness_kernel::Entry;
-use harness_kernel::History;
-use harness_kernel::Message;
-use harness_kernel::Role;
-use harness_kernel::Rule;
-use harness_kernel::replay;
+use super::history::first_fault;
+use super::history::first_fault_read;
+use super::history::may_follow;
+use super::history::view;
+use crate::Cause;
+use crate::Checkpoint;
+use crate::Entry;
+use crate::History;
+use crate::Message;
+use crate::Role;
+use crate::Rule;
+use crate::replay;
 
 fn message(role: Role, uses: &[u64], results: &[u64]) -> Message {
     Message { role, uses: uses.to_vec(), results: results.to_vec() }

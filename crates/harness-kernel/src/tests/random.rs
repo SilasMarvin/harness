@@ -1,13 +1,11 @@
 //! Long random lives, from fixed seeds, with everything allowed at once.
 
-mod common;
-
-use common::play::CAUSES;
-use common::play::Menu;
-use common::play::choices;
-use common::play::user;
-use common::world::World;
-use harness_kernel::*;
+use super::play::CAUSES;
+use super::play::Menu;
+use super::play::choices;
+use super::play::user;
+use super::world::World;
+use crate::*;
 
 /// Marsaglia's xorshift64.
 struct Random(u64);

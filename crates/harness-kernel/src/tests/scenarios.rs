@@ -1,11 +1,9 @@
 //! What the kernel asks for, step by step, where an agent could go wrong.
 
-mod common;
-
-use common::play::assistant;
-use common::play::tool;
-use common::play::user;
-use harness_kernel::*;
+use super::play::assistant;
+use super::play::tool;
+use super::play::user;
+use crate::*;
 
 const DURABLE: Input = Input::Written(Written::Durable);
 const DONE: Reply = Ok(Outcome::Completed);

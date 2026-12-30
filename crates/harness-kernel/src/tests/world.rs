@@ -3,11 +3,10 @@
 
 use std::collections::BTreeMap;
 
-use harness_kernel::*;
-
 use super::history::first_fault_read;
 use super::history::may_follow;
 use super::history::view;
+use crate::*;
 
 macro_rules! ensure {
     ($cond:expr, $($why:tt)*) => {
