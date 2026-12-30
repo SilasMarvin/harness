@@ -599,9 +599,9 @@ impl Checker<'_> {
             });
             // Or else everyone who was to be told may have been dropped.
             let tells = |op: &&Op<'_>| op.dropped && (op.is_wait() || ENDED.contains(&op.call));
-            let came =
-                interrupts.iter().find(|it| it.note == noted(&self.appends[&first]).flatten());
-            let came = came.map_or(life.from, |it| it.begun);
+            let note = noted(&self.appends[&first]).flatten();
+            let came = interrupts.iter().filter(|it| it.note == note).map(|it| it.begun).min();
+            let came = came.unwrap_or(life.from);
             let dropped = ops.iter().filter(tells).filter(|op| op.overlaps(came, second));
             let dropped = dropped.filter_map(|op| op.ended).min().filter(|_| !surely);
             let over = dropped.map_or(done, |dropped| dropped.min(done));

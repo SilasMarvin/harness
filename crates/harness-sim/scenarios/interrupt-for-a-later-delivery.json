@@ -1,0 +1,54 @@
+{
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached",
+          "reserve": true
+        }
+      }
+    ]
+  ],
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Beside": {
+              "op": "Call",
+              "each": [
+                [
+                  {
+                    "InterruptDelivery": {
+                      "to": "Me",
+                      "back": 0,
+                      "note": "None"
+                    }
+                  }
+                ],
+                [
+                  {
+                    "Interrupt": {
+                      "to": "Me",
+                      "note": "None"
+                    }
+                  }
+                ]
+              ]
+            }
+          },
+          {
+            "StepFor": 0
+          },
+          {
+            "Receive": 0
+          },
+          {
+            "AppendReply": {}
+          }
+        ]
+      }
+    }
+  ]
+}
