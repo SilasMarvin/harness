@@ -566,7 +566,13 @@ impl Checker<'_> {
             let tells = |op: &&Op<'_>| op.is_wait() || ENDED.contains(&op.call);
             let dropped = ops.iter().filter(tells).filter(|op| op.dropped);
             let dropped = dropped.filter_map(|op| op.ended);
-            let dropped = dropped.filter(|ended| came < *ended && *ended < first).max();
+            let dropped = dropped.filter(|ended| came < *ended && *ended < first);
+            // An operation begun once none was left is of the work that follows.
+            let none_left = |dropped: &usize| {
+                let mut told = ops.iter().filter(tells);
+                !told.any(|op| op.begun < *dropped && op.ended.is_none_or(|ended| ended > *dropped))
+            };
+            let dropped = dropped.clone().filter(none_left).min().or(dropped.max());
             let told = ops.iter().filter(tells).any(|op| {
                 op.overlaps(first, first + 1) && dropped.is_none_or(|dropped| op.begun < dropped)
             });
