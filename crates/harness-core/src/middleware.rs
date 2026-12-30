@@ -218,6 +218,11 @@ impl Operation for ModelCall {
 /// Which of the reply's tool uses run is bound by the request the policy made, not by this one:
 /// a middleware that removes a tool from `request.tools` only stops offering it, and a model
 /// that calls it anyway has it run. To forbid a tool, refuse its calls in tool middleware.
+///
+/// Only the request changes, not the history. So a middleware changes the messages and tools alike
+/// in every request of a conversation, or a provider that
+/// [binds reasoning](crate::without_bound_thinking) to what came before it refuses a later one. A
+/// note for one turn belongs in the history, by way of [`ContextUpdate`].
 #[derive(Clone)]
 pub struct ModelCallReq {
     /// What to send.
@@ -278,7 +283,9 @@ impl Operation for ContextUpdate {
 }
 
 /// The history to rewrite. Changing it changes the agent's history durably, so a layer decides
-/// what the model must keep seeing, such as system instructions and the latest request.
+/// what the model must keep seeing, such as system instructions and the latest request. One that
+/// changes a message, or leaves out one that others follow, also takes out the reasoning after it;
+/// see [`without_bound_thinking`](crate::without_bound_thinking).
 #[derive(Clone)]
 pub struct ContextUpdateReq {
     /// The agent's history. Returning it unchanged writes no checkpoint.

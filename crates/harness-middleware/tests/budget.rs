@@ -19,6 +19,7 @@ use harness_core::Lifetime;
 use harness_core::Limit;
 use harness_core::NoopJournal;
 use harness_core::Role;
+use harness_core::StopReason;
 use harness_core::ToolError;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
@@ -26,6 +27,7 @@ use harness_core::Usage;
 use harness_core::render_text;
 use harness_middleware::Budget;
 use harness_middleware::TurnLimit;
+use harness_middleware::TurnWarning;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
 use harness_policies::Service;
@@ -131,16 +133,16 @@ async fn turn_limit_counts_each_agent_separately() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn turn_limit_warns_in_the_requests_within_its_last_turns() {
+async fn turn_warnings_go_into_the_history_before_each_of_the_last_turns() {
     let provider = Arc::new(ScriptedProvider::new([
         Step::tool_use("c1", "echo", json!({"text": "a"})),
         Step::tool_use("c2", "echo", json!({"text": "b"})),
         Step::text("done"),
     ]));
-    let limit = TurnLimit::new(3).warn_within(2, |left| format!("{left} turns left"));
+    let warning = TurnWarning::new(3, 2, |left| format!("{left} turns left"));
     let agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns())))
         .tool(Arc::new(EchoTool))
-        .layer_model(Arc::new(limit));
+        .layer_context(Arc::new(warning));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
@@ -152,7 +154,55 @@ async fn turn_limit_warns_in_the_requests_within_its_last_turns() {
         .collect();
     assert_eq!(notes, [None, Some("2 turns left".into()), Some("1 turns left".into())]);
     let history = handle.snapshot().history.clone();
-    assert!(history.iter().all(|m| m.role != Role::System), "the history keeps no note");
+    let kept: Vec<String> =
+        history.iter().filter(|m| m.role == Role::System).map(|m| m.text()).collect();
+    assert_eq!(kept, ["2 turns left", "1 turns left"]);
+    harness.shutdown().await;
+}
+
+/// Builds every request twice, and one more after a call that failed.
+struct BuildsTwice;
+
+#[async_trait]
+impl harness_core::Policy for BuildsTwice {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "BuildsTwice".into()
+    }
+
+    async fn run(
+        &self,
+        session: &mut harness_core::Session,
+    ) -> harness_core::Result<Arc<harness_core::Message>> {
+        loop {
+            session.build_request().await?;
+            let request = session.build_request().await?;
+            let Ok(outcome) = session.call(request).await else { continue };
+            if outcome.stop != StopReason::Pause {
+                return Ok(outcome.message);
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_gets_one_warning_and_a_paused_reply_none() {
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::error("no"),
+        Step::text("hold on").stop(StopReason::Pause),
+        Step::text("done"),
+        Step::text("more"),
+    ]));
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let warning = Arc::new(TurnWarning::new(3, 3, |left| format!("{left} left")));
+    let agent =
+        || Agent::new(provider.clone(), Arc::new(BuildsTwice)).layer_context(warning.clone());
+    let handle = harness.spawn(agent()).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+    let resumed = harness.resume(handle.id(), agent()).prompt("on").execute().await.unwrap();
+    resumed.join().await.unwrap();
+    let history: Vec<String> = resumed.snapshot().history.iter().map(|m| m.text()).collect();
+    assert_eq!(history, ["go", "3 left", "hold on", "done", "on", "1 left", "more"]);
     harness.shutdown().await;
 }
 
@@ -180,18 +230,12 @@ impl harness_core::Policy for SamplesAfterATurn {
 async fn turn_limit_leaves_samples_alone() {
     let provider =
         Arc::new(ScriptedProvider::new([Step::text("a"), Step::text("b"), Step::text("c")]));
-    let limit = TurnLimit::new(1).warn_within(1, |left| format!("{left} turns left"));
-    let agent =
-        Agent::new(provider.clone(), Arc::new(SamplesAfterATurn)).layer_model(Arc::new(limit));
+    let agent = Agent::new(provider.clone(), Arc::new(SamplesAfterATurn))
+        .layer_model(Arc::new(TurnLimit::new(1)));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let result = harness.spawn(agent).prompt("go").execute().await.unwrap().join().await;
     assert_eq!(result.unwrap().text(), "c", "a sample is no turn, so none is refused");
-    let warned: Vec<bool> = provider
-        .requests()
-        .iter()
-        .map(|request| request.messages.iter().any(|m| m.role == Role::System))
-        .collect();
-    assert_eq!(warned, [true, false, false]);
+    assert_eq!(provider.calls(), 3);
     harness.shutdown().await;
 }
 

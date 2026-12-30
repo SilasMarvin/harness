@@ -50,6 +50,10 @@
 //! longer than its `busy_timeout` for the lock fails with [`Error::Journal`] instead, which says
 //! nothing about whether another journal has the agent.
 //!
+//! These checks are between journals. Runtimes that share one open journal are one holder to them,
+//! and two of those can both resume an agent, so give an open journal to one
+//! [`Harness`](harness_core::Harness) at a time, and each further one a journal of its own.
+//!
 //! Journals write in turn, however much one of them has to write: the next to have the database's
 //! write lock holds an advisory lock on the file `<database>-turns` until it has it.
 //!

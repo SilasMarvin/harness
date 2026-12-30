@@ -24,6 +24,7 @@ use harness_core::Role;
 use harness_core::text_content;
 use harness_policies::Chat;
 use harness_policies::Service;
+use harness_testing::PreservedThinking;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use harness_testing::drain_events;
@@ -34,7 +35,8 @@ use serde_json::json;
 const WAIT: Duration = Duration::from_secs(10);
 
 fn seat(provider: &Arc<ScriptedProvider>) -> Seat {
-    Seat { provider: provider.clone(), params: ModelParams::new() }
+    let provider = Arc::new(PreservedThinking::new(provider.clone()));
+    Seat { provider, params: ModelParams::new() }
 }
 
 fn harness() -> (Harness, Events) {
@@ -44,6 +46,7 @@ fn harness() -> (Harness, Events) {
 }
 
 fn lead(model: Arc<ScriptedProvider>, fan_out: impl Policy + 'static) -> Agent {
+    let model = Arc::new(PreservedThinking::new(model));
     Agent::new(model, Arc::new(Service::new(Arc::new(fan_out))))
 }
 

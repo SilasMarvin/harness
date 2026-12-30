@@ -74,7 +74,7 @@ impl Tool for Adder {
     }
 
     async fn call(&self, input: Add, _cx: Cx) -> Result<i64, ToolError> {
-        Ok(input.a + input.b)
+        input.a.checked_add(input.b).ok_or_else(|| ToolError::message("the sum overflows"))
     }
 }
 
@@ -137,7 +137,7 @@ as they stream.
 | [`harness-core`](crates/harness-core) | A runtime for LLM agents, extended through traits for providers, policies, tools, middleware and journals. An `Executor` decides what runs its tasks and timers. |
 | [`harness-kernel`](crates/harness-kernel) | One agent's history and ordering rules as a synchronous state machine without IO. Internal to harness-core. |
 | [`harness-policies`](crates/harness-policies) | Reference policies for harness-core: the Chat, StructuredOutput, Service and Collaborative control loops. |
-| [`harness-middleware`](crates/harness-middleware) | Reference middleware for harness-core: Budget, TurnLimit, Retry, Summarize, LowerBlocks and SchemaValidation. |
+| [`harness-middleware`](crates/harness-middleware) | Reference middleware for harness-core: Budget, TurnLimit, TurnWarning, Retry, Summarize, LowerBlocks and SchemaValidation. |
 | [`harness-tools`](crates/harness-tools) | Reference tools for harness-core: reading, writing and editing files, running bash, and delegating to sub-agents. |
 | [`harness-codemode`](crates/harness-codemode) | A tool for harness-core that runs model-written JavaScript over other tools, in QuickJS on WebAssembly. |
 | [`harness-skills`](crates/harness-skills) | Named skills for harness-core agents: descriptions in the system message, bodies loaded on demand. |

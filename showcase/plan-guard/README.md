@@ -1,10 +1,10 @@
 # plan-guard
 
 A coding agent whose every file write and shell command is checked against a plan before it runs.
-A judge (the coder's model, thinking off) reads each `write_file`, `edit`, or `bash` call (a write as a diff) next
-to the plan and lists the changes it makes, each with the plan step that asks for it. A call with
-any change no step covers is refused with the judge's reason, and the agent has to ask you to
-amend the plan.
+A judge (the coder's model, thinking off) reads each `write_file`, `edit`, or `bash` call (a write
+as a diff) next to the plan and lists the changes it makes, each with the plan step that asks for
+it. A call with any change no step covers is refused with the judge's reason, and the agent has to
+ask you to amend the plan.
 
 ## What makes it work
 
@@ -13,7 +13,9 @@ amend the plan.
 - What the judge reads is what the tool would do: `edit` input is replayed with
   `harness_tools::apply_edits` on the file at `harness_tools::resolve_path`, and the result is
   shown as a unified diff (`harness_tools::unified_diff`, the diff `edit` itself returns). An
-  edit that would not apply skips the judge and fails in the tool as usual.
+  edit that would not apply skips the judge and fails in the tool as usual. A call that takes more
+  than 30,000 characters to show is refused, since the judge would not see all it does; the agent
+  is told to split it.
 - A fresh judge per call, spawned from the tool call's `Cx` (`cx.spawn(judge, Lifetime::Call)`),
   running `StructuredOutput<Verdict>` with a `check` on the step numbers and
   `ModelParams::new().disable_thinking()`. It is a sub-agent of the call, so cancelling the coder

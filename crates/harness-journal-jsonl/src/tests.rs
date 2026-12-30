@@ -6,6 +6,7 @@ use serde_json::json;
 
 use super::*;
 use crate::storage::Faults;
+use crate::storage::SYNCED_DIRS;
 
 fn note(agent: AgentId, text: &str) -> Arc<Event> {
     let (kind, data) = ("note".into(), json!(text));
@@ -116,4 +117,25 @@ async fn dropping_the_journal_unlocks_a_file_whose_state_is_still_owned() {
     let _owned = journal.state.clone();
     drop(journal);
     JsonlJournal::open(&path).await.unwrap();
+}
+
+#[test]
+fn opening_an_empty_file_syncs_the_directories_an_earlier_open_may_have_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("a/b/j");
+    let synced = |expected: bool| {
+        SYNCED_DIRS.take();
+        drop(Storage::open(&path).unwrap().unwrap());
+        let dirs = SYNCED_DIRS.take();
+        for dir in ["a/b", "a", ""] {
+            assert_eq!(dirs.contains(&root.join(dir)), expected, "{dir:?} in {dirs:?}");
+        }
+    };
+    // What an open that stopped before its syncs leaves.
+    std::fs::create_dir_all(root.join("a/b")).unwrap();
+    synced(true);
+    synced(true);
+    std::fs::write(&path, "{}\n").unwrap();
+    synced(false);
 }

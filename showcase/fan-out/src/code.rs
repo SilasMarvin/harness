@@ -25,6 +25,7 @@ use harness_core::middleware::Next;
 use harness_core::middleware::ToolCall;
 use harness_core::middleware::ToolCallReq;
 use harness_middleware::TurnLimit;
+use harness_middleware::TurnWarning;
 use harness_policies::Chat;
 use harness_policies::StructuredOutput;
 use harness_tools::BashOptions;
@@ -109,7 +110,8 @@ pub fn subagent(
             .tool(Arc::new(EditTool::new(&dir, FileOptions::default()).map_err(tool)?))
             .tool(Arc::new(BashTool::new(&dir, without_secrets()).map_err(tool)?))
             .layer_tool(Arc::new(Confine(dir)))
-            .layer_model(Arc::new(TurnLimit::new(MAX_TURNS).warn_within(5, |left| {
+            .layer_model(Arc::new(TurnLimit::new(MAX_TURNS)))
+            .layer_context(Arc::new(TurnWarning::new(MAX_TURNS, 5, |left| {
                 format!("{left} turns left: wrap up and reply with your summary.")
             }))))
     }

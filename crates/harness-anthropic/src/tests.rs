@@ -28,6 +28,7 @@ use harness_provider_http::Reader;
 use serde_json::json;
 
 use crate::Anthropic;
+use crate::AnthropicBuilder;
 use crate::streaming::Reply;
 use crate::wire::ContentBlock;
 use crate::wire::ContentDelta;
@@ -297,6 +298,151 @@ fn multiple_system_messages_join_with_blank_line() {
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
     assert_eq!(v["system"], "be brief.\n\nuse lowercase.");
+}
+
+/// The roles and text of the messages `provider` sends for `messages`, and its `system` field.
+fn sent_text(provider: &Anthropic, messages: Vec<Arc<Message>>) -> (Option<String>, Vec<String>) {
+    let wire = provider.build_wire(&request(messages)).unwrap();
+    let text = |b: &ContentBlock| match b {
+        ContentBlock::Text { text } => text.clone(),
+        other => format!("{other:?}"),
+    };
+    let messages = wire.messages.iter().map(|m| {
+        let content: Vec<String> = m.content.iter().map(text).collect();
+        format!("{:?}: {}", m.role, content.join(" "))
+    });
+    (wire.system, messages.collect())
+}
+
+/// The API takes a system message only after a user message, and before an assistant message or at
+/// the end. Between the same two assistant messages it takes the place it keeps once a reply
+/// follows, so what comes before that reply does not change.
+#[test]
+fn a_later_system_message_is_sent_after_the_user_messages_around_it() {
+    let user = |text: &str| Arc::new(Message::user(text));
+    let system = |text: &str| Arc::new(Message::system(text));
+    let reply = |text: &str| assistant(vec![Block::text(text)]);
+    let history = vec![
+        system("a"),
+        system("b"),
+        user("1"),
+        system("c"),
+        user("2"),
+        system("d"),
+        reply("3"),
+        system("e"),
+        user("4"),
+    ];
+    let start = ["User: 1", "User: 2", "System: c", "System: d"];
+    assert_eq!(
+        sent_text(&provider(), history[..6].to_vec()),
+        (Some("a\n\nb".into()), start.map(String::from).to_vec())
+    );
+    let sent = [&start[..], &["Assistant: 3", "User: 4", "System: e"]].concat();
+    assert_eq!(sent_text(&provider(), history.clone()).1, sent);
+
+    let older = |builder: AnthropicBuilder| builder.api_key("k").max_tokens(1).build().unwrap();
+    for provider in [
+        older(Anthropic::builder().model("claude-opus-4-7")),
+        older(Anthropic::builder().model("claude-test").system_messages_in_place(false)),
+    ] {
+        let sent = ["User: 1", "User: 2", "Assistant: 3", "User: 4"].map(String::from).to_vec();
+        let system = Some("a\n\nb\n\nc\n\nd\n\ne".into());
+        assert_eq!(sent_text(&provider, history.clone()), (system, sent));
+    }
+}
+
+#[test]
+fn a_system_message_with_no_user_message_to_follow_is_sent_as_one() {
+    let user = Arc::new(Message::user("q"));
+    let system = Arc::new(Message::system("note"));
+    let reply = assistant(vec![Block::text("a")]);
+    let (_, sent) = sent_text(&provider(), vec![user.clone(), reply, system.clone()]);
+    assert_eq!(sent.last().unwrap(), "User: note");
+
+    let data = json!({"tool_use_id": "srvtoolu_1", "content": []});
+    let result = harness_core::Custom::new("web_search_tool_result", data).unwrap();
+    let paused = assistant(vec![Block::Custom(result)]);
+    let (_, sent) = sent_text(&provider(), vec![user, paused, system]);
+    assert_eq!(sent.last().unwrap(), "System: note");
+}
+
+/// The models are those of the API's documentation of system messages among the others.
+#[test]
+fn the_name_of_the_model_says_whether_it_takes_system_messages() {
+    for model in [
+        "claude-fable-5-2",
+        "claude-mythos-5",
+        "claude-opus-4-8",
+        "claude-opus-5",
+        "claude-opus-5-20270101",
+        "claude-opus-5-6",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "claude-haiku-6",
+        "us.anthropic.claude-opus-5-6-v1:0",
+        "anthropic/claude-opus-4.8",
+        "claude-saga-1",
+    ] {
+        assert!(crate::takes_system_messages(model), "{model}");
+    }
+    for model in [
+        "claude-opus-4-7",
+        "claude-opus-4-20250514",
+        "claude-sonnet-5",
+        "claude-sonnet-5-20260801",
+        "claude-sonnet-4-5@20250929",
+        "claude-haiku-4-5",
+        "claude-mythos-preview",
+        "claude-3-7-sonnet-latest",
+        "claude-2.1",
+        "anthropic.claude-v2",
+        "claude-instant-1.2",
+        "another-model",
+    ] {
+        assert!(!crate::takes_system_messages(model), "{model}");
+    }
+}
+
+/// The signature of a thinking block covers the text before it in its own message, blank or not.
+#[test]
+fn thinking_after_text_that_is_left_out_is_left_out() {
+    let thinking = |text: &str| {
+        Block::Thinking(Thinking { text: text.into(), signature: Some(format!("signed {text}")) })
+    };
+    let redacted = Block::RedactedThinking(RedactedThinking { data: "r".into() });
+    let content =
+        vec![thinking("1"), Block::text("\n\n"), thinking("2"), redacted, Block::text("a")];
+    let messages = messages_sent(vec![Arc::new(Message::user("q")), assistant(content)]);
+    assert_eq!(
+        messages[1]["content"],
+        json!([
+            {"type": "thinking", "thinking": "1", "signature": "signed 1"},
+            {"type": "text", "text": "a"},
+        ])
+    );
+}
+
+/// The API takes tool use ids matching `^[a-zA-Z0-9_-]+$`; servers behind other APIs give others.
+#[test]
+fn a_tool_use_id_the_api_does_not_take_is_escaped_in_the_call_and_its_result() {
+    for (id, sent) in [
+        ("toolu_01-a", "toolu_01-a"),
+        ("functions.echo:0", "functions_2e_echo_3a_0"),
+        ("é", "_e9_"),
+        ("", "_"),
+    ] {
+        let messages = messages_sent(vec![
+            Arc::new(Message::user("q")),
+            assistant(vec![call(id)]),
+            tool_result(id, ok()),
+        ]);
+        assert_eq!(messages[1]["content"][0]["id"], sent);
+        assert_eq!(messages[2]["content"][0]["tool_use_id"], sent);
+    }
+    let calls = |a, b| request(vec![assistant(vec![call(a), call(b)])]);
+    assert_unsupported(calls("a.b", "a_2e_b"), "`a.b`");
+    assert_unsupported(calls("a.2e_b", "a_2e.b"), "is another call's");
 }
 
 #[test]
@@ -1010,6 +1156,45 @@ async fn api_key_requests_send_anthropic_version() {
     let head = request_head(provider_at(&url), server).await;
     assert!(head.contains("\r\nanthropic-version: 2023-06-01"), "{head}");
     assert!(head.contains("\r\nx-api-key: test"), "{head}");
+}
+
+#[tokio::test]
+async fn betas_and_what_they_allow_are_sent() {
+    let builder = Anthropic::builder().api_key("test").model("claude-test").max_tokens(1);
+    let (url, server) = harness_testing::serve_once("400 Bad Request", "{}").await;
+    let p = builder.base_url(url).beta("thinking-binding-controls-2026-08-01").beta("b").build();
+    let head = request_head(p.unwrap(), server).await;
+    assert!(head.contains("anthropic-beta: thinking-binding-controls-2026-08-01,b\r\n"), "{head}");
+    let (url, server) = harness_testing::serve_once("400 Bad Request", "{}").await;
+    let head = request_head(provider_at(&url), server).await;
+    assert!(!head.contains("anthropic-beta"), "{head}");
+
+    let thinking =
+        json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}});
+    let mut req = request(vec![Arc::new(Message::user("hi"))]);
+    req.params.extra.insert("thinking".into(), thinking.clone());
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    assert_eq!(v["thinking"], thinking);
+}
+
+/// Its signature holds the reasoning; without it the thinking after it is refused.
+#[tokio::test]
+async fn a_thinking_block_that_got_no_text_is_kept() {
+    let events = reply_events(
+        &[
+            (
+                json!({"type": "thinking", "thinking": "", "signature": ""}),
+                &[json!({"type": "signature_delta", "signature": "sig"})],
+                true,
+            ),
+            (json!({"type": "text", "text": "a"}), &[], true),
+        ],
+        "end_turn",
+    );
+    let (content, _, _) = done(assemble(events)).await;
+    let messages = messages_sent(vec![Arc::new(Message::user("q")), assistant(content)]);
+    let kept = json!({"type": "thinking", "thinking": "", "signature": "sig"});
+    assert_eq!(messages[1]["content"][0], kept);
 }
 
 #[tokio::test]

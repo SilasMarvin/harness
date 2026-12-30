@@ -4,9 +4,11 @@ An agent's history grows with every message. A context checkpoint replaces it wi
 
 ## Mechanism
 
-`Session::checkpoint_context(replacement)` journals a `ContextCheckpoint` event holding the new history, then adopts it. A resume whose agent's instructions differ from the restored history's leading system message journals one too. Resuming an agent replays from its newest checkpoint: the checkpoint's messages, then every message appended after it. `Journal::load_resume` supplies those records. Its default reads the agent's full stream and drops what precedes the newest checkpoint; a backend can override it to skip that work, as the SQLite journal does with an index.
+`Session::checkpoint_context(replacement)` journals a `ContextCheckpoint` event holding the new history, then adopts it. A resume whose agent's instructions differ from the restored history's leading system message journals one too, without the signed reasoning. Resuming an agent replays from its newest checkpoint: the checkpoint's messages, then every message appended after it. `Journal::load_resume` supplies those records. Its default reads the agent's full stream and drops what precedes the newest checkpoint; a backend can override it to skip that work, as the SQLite journal does with an index.
 
 Core checks only that the replacement is structurally valid; `Session::checkpoint_context` lists the checks. What to keep is the caller's decision. Core does not require keeping system messages or the latest request; `Summarize`, below, keeps system messages and the most recent messages.
+
+A replacement that changes a message, or leaves out one that others follow, takes the signed reasoning out of the messages after it with `without_bound_thinking`. Its signature covers everything the model had read before it, and a provider that checks this refuses every later request. Cutting the history off at some point, or appending to it, changes nothing before what is kept.
 
 A checkpoint is a self-contained snapshot: it holds every message it keeps, so a resume needs nothing before it, and records before it are never read again. The cost is that each checkpoint writes the whole kept history again, images included, and the journal keeps the superseded copies until they are removed. Layers should therefore change the history rarely, in steps, rather than a little on every request.
 

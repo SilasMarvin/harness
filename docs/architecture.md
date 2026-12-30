@@ -107,7 +107,7 @@ flowchart LR
         tools["harness-tools<br/>ReadFileTool, WriteFileTool,<br/>EditTool, BashTool, TaskTool"]
         codemode["harness-codemode<br/>CodeTool; embeds guest.wasm,<br/>built from its guest/"]
         skills["harness-skills<br/>Skills: read_skill"]
-        mw["harness-middleware<br/>Budget, TurnLimit, Retry, Summarize,<br/>LowerBlocks, SchemaValidation"]
+        mw["harness-middleware<br/>Budget, TurnLimit, TurnWarning, Retry,<br/>Summarize, LowerBlocks, SchemaValidation"]
         journals["harness-journal-jsonl, harness-journal-sqlite<br/>Journals"]
     end
     testing["harness-testing<br/>scripted provider, memory journal,<br/>test tools and helpers"]
@@ -171,7 +171,7 @@ runtime and an agent.
 | Chain | Runs when | Terminal does | Reference middleware |
 |---|---|---|---|
 | Spawn | `Harness::spawn` or `Cx::spawn` executes | Journals `AgentSpawned`, starts the policy task | `Budget` (depth and live agents) |
-| Context update | `Session::build_request` | Returns the history unchanged; the session checkpoints a changed result | `Summarize` |
+| Context update | `Session::build_request` | Returns the history unchanged; the session checkpoints a changed result | `Summarize`, `TurnWarning` |
 | Model call | `Session::call`, and so `step` | Streams the request through the provider | `Budget` (tokens), `TurnLimit`, `Retry`, `LowerBlocks` |
 | Tool call | `Session::dispatch`, once per tool use, and `Cx::invoke_tool` | Looks the tool up and calls it | `SchemaValidation` |
 

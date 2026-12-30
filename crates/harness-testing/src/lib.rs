@@ -3,6 +3,8 @@
 //!
 //! - [`ScriptedProvider`]: replays scripted model responses, from one script or one per key of the
 //!   request, and records every request it receives.
+//! - [`PreservedThinking`]: signs its reasoning over all that came before it, and refuses a request
+//!   in which that has changed.
 //! - [`EchoTool`]: a tool with a required-field schema that echoes its input.
 //! - [`MemoryJournal`]: an in-memory journal that can be told to fail.
 //! - [`check_journal`] and [`check_journal_read`]: check that a journal, yours included, does what
@@ -16,6 +18,7 @@
 mod conformance;
 mod helpers;
 mod journal;
+mod preserved;
 mod provider;
 mod tools;
 
@@ -27,6 +30,7 @@ pub use helpers::drain_events;
 pub use helpers::serve_once;
 pub use helpers::transcript;
 pub use journal::MemoryJournal;
+pub use preserved::PreservedThinking;
 pub use provider::ScriptedProvider;
 pub use provider::Step;
 pub use tools::EchoInput;

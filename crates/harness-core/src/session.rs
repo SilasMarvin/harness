@@ -211,6 +211,9 @@ impl Session {
     /// operation dropped before it or an interrupt that a wait through a [`Cx`] reported: `history`
     /// then shows the change, to make the replacement again.
     ///
+    /// Reasoning in `replacement` that follows a changed or missing message has to go; see
+    /// [`without_bound_thinking`](crate::without_bound_thinking).
+    ///
     /// A policy can rewind with it: drop a failed attempt and continue from an earlier point.
     /// Since a history ending in a model reply must still end in an assistant message, append the
     /// message that should follow the rewind first, then checkpoint the kept prefix followed by

@@ -11,6 +11,7 @@ use harness_core::Message;
 use harness_core::ModelRequest;
 use harness_core::Policy;
 use harness_core::Result;
+use harness_core::Role;
 use harness_core::Session;
 use harness_core::input_schema_for;
 use schemars::JsonSchema;
@@ -43,9 +44,10 @@ type Check<T> = dyn Fn(&T, &Session) -> std::result::Result<(), String> + Send +
 /// [`Error::Interrupted`], and so does resuming it with no new input after one.
 ///
 /// Built with [`new`](Self::new), it tells the model `T`'s JSON Schema in a system message,
-/// [`SCHEMA_INSTRUCTIONS`] with the schema in it, added to every request; the history does not keep
-/// it. Built with [`described_by_prompt`](Self::described_by_prompt), for a `T` with no schema, it
-/// tells the model nothing: describe the shape `T` must have in the agent's instructions or prompt.
+/// [`SCHEMA_INSTRUCTIONS`] with the schema in it. Every request has it after the history's leading
+/// system messages, the agent's instructions, and the history does not keep it. Built with
+/// [`described_by_prompt`](Self::described_by_prompt), for a `T` with no schema, it tells the model
+/// nothing: describe the shape `T` must have in the agent's instructions or prompt.
 ///
 /// The agent's result is the accepted reply; read the value from it with
 /// [`parse(&reply.text())`](Self::parse).
@@ -123,8 +125,12 @@ impl<T: DeserializeOwned + 'static> Policy for StructuredOutput<T> {
         }
         let mut attempts = 0;
         loop {
-            let add_schema =
-                |request: &mut ModelRequest| request.messages.extend(self.schema.clone());
+            // At the same place in every request: the model's reasoning is bound to all before it.
+            let add_schema = |request: &mut ModelRequest| {
+                let messages = &mut request.messages;
+                let instructions = messages.iter().take_while(|m| m.role == Role::System).count();
+                messages.splice(instructions..instructions, self.schema.clone());
+            };
             let reply = run_until_end_turn(session, &self.turns, add_schema).await?;
             attempts += 1;
             let problem = match self.accept(&reply, session) {
