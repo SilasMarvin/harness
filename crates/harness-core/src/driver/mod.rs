@@ -165,6 +165,8 @@ pub(crate) struct Live {
     pub(crate) last_reply: Option<LastReply>,
     /// See [`Session::is_interrupted`].
     pub(crate) interrupted: bool,
+    /// Instructions a resume brought that the history does not have yet.
+    pub(crate) instructions: Option<Arc<Message>>,
 }
 
 impl Live {
@@ -287,7 +289,6 @@ struct Inner {
     /// The start was dropped before that, or its write failed.
     given_up: bool,
     spawned: Option<AgentSpawned>,
-    instructions: Option<Arc<Message>>,
     recovery: Arc<Stop>,
     /// Its `AgentSpawned` is journaled, and it is not over.
     listed: bool,
@@ -360,7 +361,6 @@ impl Driver {
                 start_written: false,
                 given_up: false,
                 spawned: None,
-                instructions: None,
                 recovery: Arc::default(),
                 listed: false,
                 test: false,
@@ -453,7 +453,8 @@ impl Driver {
                     return Err(Error::StaleCheckpoint);
                 }
                 let shapes = replacement.clone();
-                let bodies = vec![Body::Context(replacement.clone())];
+                let bodies =
+                    vec![Body::Context { messages: replacement.clone(), instructed: false }];
                 let checkpoint = |op, ids: &mut Ids| {
                     let request = Request::Checkpoint(ids.shapes(&shapes));
                     Input::Begin { op, request }
@@ -565,6 +566,12 @@ impl Driver {
     pub(crate) fn live(&self) -> Live {
         let inner = self.inner.lock();
         Live { interrupted: inner.state.history().is_interrupted(), ..inner.live.clone() }
+    }
+
+    /// A context update that began with [`Live::instructions`] has ended without an error, also if
+    /// it changed nothing.
+    pub(crate) fn instructed(&self) {
+        self.inner.lock().live.instructions = None;
     }
 
     pub(crate) fn snapshot(&self) -> HistorySnapshot {
@@ -855,14 +862,14 @@ impl Inner {
             harness_kernel::step(&mut state, Input::CloseInbox);
         }
         let op = self.ticket + 1;
-        let (mut ids, mut restored, mut instructions) = (Ids::default(), Live::default(), None);
+        let (mut ids, mut restored) = (Ids::default(), Live::default());
         let input = match resumed {
             None => Input::Spawn { op, seed: ids.shapes(&seed) },
             Some(resumed) => {
                 ids = resumed.ids;
                 restored.history = Arc::new(resumed.history);
                 restored.last_reply = resumed.last_reply;
-                instructions = resumed.instructions;
+                restored.instructions = resumed.instructions;
                 Input::Resume { op, journal: resumed.entries, seed: ids.shapes(&seed) }
             }
         };
@@ -886,7 +893,6 @@ impl Inner {
         self.ticket = op;
         self.ids = ids;
         self.live = restored;
-        self.instructions = instructions;
         self.facts = Some(facts);
         self.start = Some(Box::new(start));
         self.start_op = op;
@@ -1051,7 +1057,8 @@ impl Inner {
 
     fn invalid(&self, op: Ticket, asked: Option<Asked>, invalid: Invalid) -> Error {
         if invalid.rule == Rule::CheckpointOpen
-            && let Some(Body::Context(messages)) = self.given.get(&op).and_then(VecDeque::front)
+            && let Some(Body::Context { messages, .. }) =
+                self.given.get(&op).and_then(VecDeque::front)
         {
             let open = unanswered(messages).into_iter().map(|tool_use| tool_use.id.clone());
             return Error::UnansweredToolUses(open.collect());
