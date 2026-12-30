@@ -315,11 +315,11 @@ theorem start_calls (op : U64) (max : Usize) (f : Small g out 1) :
     List.length_map, h5]
   rfl
 
-theorem start_calls_act {i : Input} (op max : Nat) {s : State} (k : State.Fair s)
+theorem start_calls_act (op max : Nat) {s : State} (k : State.Fair s)
     (ho : s.op = .dispatch op max) (hh : s.halted = false) :
-    Acts i 0 0 s none (s.startCalls op max) none := by
+    Acts .deliver 0 0 s none (s.startCalls op max) none := by
   obtain ⟨-, rest, hr⟩ := k.inOrder.first hh
-  refine State.walk_startEach op max _ ho hh ?_ k.distinct
+  refine State.walk_startEach (i := .deliver) rfl op max _ ho hh ?_ k.distinct
   rw [← hr, List.drop_left' (by simp)]
 
 theorem dispatch (f : Fits past g out none 4) :
@@ -346,7 +346,7 @@ theorem dispatch (f : Fits past g out none 4) :
       | false =>
         obtain ⟨g1, o1, h1, h2⟩ := start_calls (past := past) op max (f.small.le (by omega))
         obtain ⟨ps, hl, f⟩ := f
-        have f1 := f.free (start_calls_act (i := .deliver) _ _ f.good hop hb)
+        have f1 := f.free (start_calls_act _ _ f.good hop hb)
         refine ⟨g1, o1, h1, h2, Fits.small (past := past) (h := none) ⟨ps, ?_, ?_⟩⟩
         · obtain ⟨calls, log, e⟩ := State.startEach_eq op.val max.val
             ((View.state past g out).history.opened.drop (View.state past g out).calls.length)

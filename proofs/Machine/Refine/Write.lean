@@ -197,7 +197,8 @@ theorem begin_pending (f : Fit past (View.state past g out) none 4) :
     (by
       rintro it it' ⟨g, out⟩ x xs hn ⟨f, h1⟩
       obtain ⟨g', o', h2, h3⟩ := begin_next hn f
-      have a := walk_beginNext (i := .deliver) (View.pending x) (xs.map View.pending) _ f.good rfl
+      have a := walk_beginNext (i := .deliver) rfl (View.pending x) (xs.map View.pending) _
+        f.good rfl
       have b := f.free a
       refine ⟨(g', o'), h2, ?_, ?_⟩
       · dsimp only; rw [h3]; exact b
@@ -219,8 +220,8 @@ theorem advance (f : Fit past (View.state past g out) none 5)
   have k1 := k.acts (i := .childrenClosed) rfl walk_finishResume
   rw [← h2] at f1 k1
   obtain ⟨g2, o2, h3, h4⟩ := dispatch (past := past) (f1.le (by omega : 4 ≤ 5)).fits
-  have f2 := f1.free (walk_dispatch (i := .deliver) f1.good)
-  have k2 := k1.acts (i := .childrenClosed) rfl (walk_dispatch k1.toFair)
+  have f2 := f1.free (walk_dispatch (i := .deliver) rfl f1.good)
+  have k2 := k1.acts (i := .childrenClosed) rfl (walk_dispatch rfl k1.toFair)
   rw [← h4] at f2 k2
   obtain ⟨g3, h5, h6⟩ := forget_untold (past := past) g2 o2
   have f3 := f2.free (Act.forgetUntold (i := .deliver)).one
@@ -230,7 +231,7 @@ theorem advance (f : Fit past (View.state past g out) none 5)
   have f4 := f3.free (walk_reportToWaits (i := .deliver) k3)
   rw [← h8] at f4
   obtain ⟨g5, o5, h9, h10⟩ := begin_pending (f4.le (by omega : 4 ≤ 5))
-  have f5 := f4.free (walk_begins (i := .deliver) (View.state past g4 o2).pending [] f4.good
+  have f5 := f4.free (walk_begins (i := .deliver) rfl (View.state past g4 o2).pending [] f4.good
     (by simp))
   rw [show (View.state past g4 o2).pending.foldl beginNext
     { View.state past g4 o2 with pending := [] } = _ from h10.symm] at f5
@@ -294,7 +295,7 @@ theorem settle (f : Fit past (View.state past g out) none 11)
     Gives past (kernel.write.State.settle g out) (View.state past g out).settle := by
   obtain ⟨g1, o1, h1, h2⟩ := advance (f.le (by omega : 5 ≤ 11)) c hr.view
   have k : Good (View.state past g out) := ⟨f.good, c⟩
-  have a1 := walk_advance (i := .deliver) k
+  have a1 := walk_advance (i := .deliver) rfl k
   have k1 := k.advance
   have f1 := Fit.acts (k := 9) f a1
   rw [← h2] at f1 k1
@@ -312,7 +313,7 @@ theorem settle (f : Fit past (View.state past g out) none 11)
     have hr2 : Seeded Usize.max (View.state past g2 o2) := (hr.acts (h2 ▸ a1) (by simp)).acts a2
         (by simp)
     obtain ⟨g3, o3, h5, h6⟩ := advance (f2.le (by omega : 5 ≤ 6)) k2.calm hr2.view
-    have a3 := walk_advance (i := .deliver) k2
+    have a3 := walk_advance (i := .deliver) rfl k2
     have f3 := Fit.acts (k := 4) f2 a3
     rw [← h6] at f3
     obtain ⟨b, g4, o4, h7, h8⟩ := write_next f3

@@ -64,6 +64,7 @@ kernel asks of the driver, which is in [`Machine/Asks.lean`](Machine/Asks.lean).
 | Deliveries are numbered from 1 as they are queued and are taken in that order, each once. `Ready` is said only while one is there to take | `deliveries_in_order` |
 | Once the driver has answered all it was asked for and the policy has returned, the agent never wrote anything or is over. While the policy runs, only one that waits for input and interrupts not yet reported lack an answer, and after a stop none | `nothing_stalls` |
 | After a stop or a failed write no chain and no call starts | `nothing_starts` |
+| After a stop or a failed write every chain and call that runs has been told to stop, and so has every call of a dropped dispatch and of a policy that has returned. Each is told once, while it runs, with the cause that is recorded if one is | `told_to_stop`, `dropped_told`, `told_once` |
 | After a stop the kernel asks for a bounded number of things: at most 26 for each input before it, one for each call that runs, and one for each operation or record that is requested later | `asks_bounded` |
 
 `nothing_stalls` and `asks_bounded` together are the progress of a stopped agent. Each thing the
@@ -129,6 +130,8 @@ reaches it.
 | `Machine/Deliveries.lean` | How deliveries are numbered and taken |
 | `Machine/Settled.lean`, `Machine/Chains.lean`, `Machine/Due.lean`, `Machine/Rests.lean` | What a step leaves waiting, and why the driver was asked for each of these |
 | `Machine/Starts.lean` | Why nothing starts after a stop or a failed write |
+| `Machine/Told.lean`, `Machine/Aborts.lean`, `Machine/Tells.lean` | Why what runs is told to stop, and once |
+| `Machine/Heard.lean`, `Machine/Hears.lean`, `Machine/Dropped.lean` | What the log says of what runs, was told to stop or was dropped |
 | `Machine/Winds.lean`, `Machine/Ends.lean` | How much the kernel may still ask for after a stop |
 | `Machine/Load.lean`, `Machine/Known.lean`, `Machine/Size.lean`, `Machine/Room.lean` | How long the lists of a state can get |
 | `Machine/Refine/` | The proof that each translated function returns what the model does |

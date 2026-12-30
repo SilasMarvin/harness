@@ -271,11 +271,11 @@ theorem advance_settles (g : Good s) (hc : s.phase = .closing → .finished ∈ 
       (s.advance.phase = .finishing → s.advance.childrenClosed = true → s.advance.op ≠ .none) ∧
       (s.advance.phase = .closing → .finished ∈ s.advance.thens) := by
   have gr := g.acts (i := .childrenClosed) rfl walk_finishResume
-  have b := walk_dispatch (i := .deliver) gr.toFair
-  have gd := (gr.acts (i := .childrenClosed) rfl (walk_dispatch gr.toFair)).acts
+  have b := walk_dispatch (i := .deliver) rfl gr.toFair
+  have gd := (gr.acts (i := .childrenClosed) rfl (walk_dispatch rfl gr.toFair)).acts
     (i := .childrenClosed) rfl Act.forgetUntold.one
   have b := (b.then Act.forgetUntold.one).then (walk_reportToWaits gd)
-  have c := walk_begins (i := .deliver)
+  have c := walk_begins (i := .deliver) rfl
     s.finishResume.dispatch.forgetUntold.reportToWaits.pending [] (gr.toFair.acts b) (by simp)
   obtain ⟨h1, h2⟩ := beginPending_settles
     (s := s.finishResume.dispatch.forgetUntold.reportToWaits)
@@ -352,7 +352,7 @@ theorem Drained.acts (d : Drained s) (g : Fair s) (a : Acts i n m s h s' h')
 theorem settle_settles (g : Good s) (d : Drained s)
     (hc : s.phase = .closing → .finished ∈ s.thens) : s.settle.Settled := by
   obtain ⟨h1, h2, h3, h4, h5⟩ := advance_settles g hc
-  have a := walk_advance (i := .deliver) g
+  have a := walk_advance (i := .deliver) rfl g
   have ga := g.toFair.acts a
   have da := d.acts g.toFair a rfl
   have key : ∃ v, s.advance.writeNext = (true, v) ∧ v.Settled := by

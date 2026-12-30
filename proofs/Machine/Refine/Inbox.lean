@@ -241,7 +241,8 @@ theorem take_delivery (op : U64) (hp : g.phase = .Running) (ht : g.taken.val < g
     (by intro it st hn _; simp [kernel.inbox.State.take_delivery_loop.body, hn])
     (by
       rintro it it' ⟨g1, w1⟩ x xs hn ⟨t, kept, f1, h5, h6, h7, h8, h9⟩
-      obtain ⟨u, kept', a, h10, h11, h12, h13⟩ := State.walk_mark (i := .deliver) h5 h6 h7
+      obtain ⟨u, kept', a, h10, h11, h12, h13⟩ :=
+        State.walk_mark (i := .receive op.val .take) ⟨_, rfl⟩ h5 h6 h7
       have small : Small g1 w1 2 := by
         refine Room.small (past := past) (h := none) ?_ ?_
         · have := f1.room

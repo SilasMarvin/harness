@@ -152,6 +152,16 @@ def started (dispatch : Nat) (log : List Event) : List Nat := log.filterMap fun
   | .effect (.startCall other call) => if other = dispatch then some call else none
   | _ => none
 
+/-- The operations whose chains were told to stop, oldest first. -/
+def aborted (log : List Event) : List Nat := log.filterMap fun
+  | .effect (.abort op _) => some op
+  | _ => none
+
+/-- The calls that were told to stop, each with its dispatch, oldest first. -/
+def abortedCalls (log : List Event) : List (Nat × Nat) := log.filterMap fun
+  | .effect (.abortCall dispatch call _) => some (dispatch, call)
+  | _ => none
+
 /-- How many deliveries were queued. -/
 def queued (log : List Event) : Nat := log.countP fun
   | .effect (.queued _) => true

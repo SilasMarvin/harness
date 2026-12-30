@@ -28,12 +28,20 @@ def Event.EndsChain (log : List Event) (op : Nat) : Event → Prop
   | .input .returned => True
   | _ => False
 
+/-- The chain of the operation `op` was started, and has not ended. -/
+def ChainRuns (log : List Event) (op : Nat) : Prop :=
+  Open (· = .effect (.run op)) (·.EndsChain log op) log
+
+/-- The driver dropped the operation `op` after it was asked for. -/
+def WasDropped (log : List Event) (op : Nat) : Prop :=
+  ∃ past rest, log = past ++ .input (.drop op) :: rest ∧ (asked past op).isSome
+
 /-- The driver has answered all the kernel asked of it. -/
 structure Answered.All (log : List Event) : Prop where
   /-- Every write was acknowledged, or failed. -/
   write : inFlight log = none
   /-- Every chain ended. -/
-  chains : ∀ op, ¬ Open (· = .effect (.run op)) (·.EndsChain log op) log
+  chains : ∀ op, ¬ ChainRuns log op
   /-- Every call ended. -/
   calls : running log = []
   /-- Every recovery ended, or was called off. -/

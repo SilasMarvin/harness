@@ -261,7 +261,8 @@ theorem Sound.waiting (k : Sound s) (h : s.pending ≠ []) : s.phase = .running 
   cases hp : s.phase <;> rw [hp] at this <;> simp only [InPhase, idle_iff] at this <;> simp_all
 
 /-- One pending operation: `p` is the next to look at, `kept` go on waiting, and `ps` follow. -/
-theorem walk_beginNext (p : Pending) (ps kept : List Pending) {t : State} (k : Fair t)
+theorem walk_beginNext (hi : i.goesOn = true) (p : Pending) (ps kept : List Pending) {t : State}
+    (k : Fair t)
     (hq : t.pending = kept ++ p :: ps) :
     Acts i 0 0 t none { ({ t with pending := kept } : State).beginNext p with
       pending := (({ t with pending := kept } : State).beginNext p).pending ++ ps } none := by
@@ -276,7 +277,7 @@ theorem walk_beginNext (p : Pending) (ps kept : List Pending) {t : State} (k : F
     split
     · rename_i hd
       have a := Act.next (i := i) hq (by simpa using hd) free
-      have b := walk_begin (i := i) (op := p.op) (dropped := p.dropped) (k.act a) hp rfl free rfl
+      have b := walk_begin hi (op := p.op) (dropped := p.dropped) (k.act a) hp rfl free rfl
         ⟨(k.apart.pending p (by simp [hq])).1, fun x hx e => by
             have := k.apart.pendingDistinct
             rw [hq, List.map_cons, List.nodup_cons] at this
@@ -299,7 +300,7 @@ theorem walk_beginNext (p : Pending) (ps kept : List Pending) {t : State} (k : F
     · rename_i hd hf
       simp only [Decidable.not_not] at hd
       have a := Act.nextDropped (i := i) hq hd free (by simpa using hf)
-      have b := walk_dispatch (i := i) (k.act a)
+      have b := walk_dispatch hi (k.act a)
       have e := dispatch_pending (s := t.abandon p.op) ps
       have e' := dispatch_pending (s := t.abandon p.op) []
       have e'' : ({ (({ t with pending := [] } : State).abandon p.op).dispatch with
@@ -316,7 +317,7 @@ theorem walk_beginNext (p : Pending) (ps kept : List Pending) {t : State} (k : F
     exact .refl
 
 /-- The pending operations one by one: `ps` are left to look at, and `kept` go on waiting. -/
-theorem walk_begins (ps kept : List Pending) {t : State} (k : Fair t)
+theorem walk_begins (hi : i.goesOn = true) (ps kept : List Pending) {t : State} (k : Fair t)
     (hq : t.pending = kept ++ ps) :
     Acts i 0 0 t none (ps.foldl beginNext { t with pending := kept }) none := by
   induction ps generalizing kept t with
@@ -325,7 +326,7 @@ theorem walk_begins (ps kept : List Pending) {t : State} (k : Fair t)
     simp only [List.foldl_nil, this]
     exact .refl
   | cons p ps ih =>
-    have a := walk_beginNext (i := i) p ps kept k hq
+    have a := walk_beginNext hi p ps kept k hq
     exact a.then (ih _ (k.acts a) rfl)
 
 /-- `reportToWait` does not look at the waits. -/
@@ -400,13 +401,13 @@ theorem walk_reportToWaits (k : Good s) : Acts i 0 0 s none s.reportToWaits none
     exact walk_reportToEach s.waits k.toFair rfl fun hw => k.tells hw h.1 h.2
   · exact .refl
 
-theorem walk_advance (k : Good s) : Acts i 2 0 s none s.advance none := by
+theorem walk_advance (hi : i.goesOn = true) (k : Good s) : Acts i 2 0 s none s.advance none := by
   have k1 := k.acts (i := .childrenClosed) rfl walk_finishResume
-  have k2 := k1.acts (i := .childrenClosed) rfl (walk_dispatch k1.toFair)
+  have k2 := k1.acts (i := .childrenClosed) rfl (walk_dispatch rfl k1.toFair)
   have k3 := k2.acts (i := .childrenClosed) rfl Act.forgetUntold.one
-  have a := (((walk_finishResume (i := i) (s := s)).then (walk_dispatch k1.toFair)).then
+  have a := (((walk_finishResume (i := i) (s := s)).then (walk_dispatch hi k1.toFair)).then
     Act.forgetUntold.one).then (walk_reportToWaits k3)
-  have d := a.then (walk_begins (i := i)
+  have d := a.then (walk_begins hi
     s.finishResume.dispatch.forgetUntold.reportToWaits.pending [] (k.toFair.acts a) (by simp))
   unfold advance
   generalize he : s.finishResume.dispatch.forgetUntold.reportToWaits = u at d
@@ -460,11 +461,11 @@ theorem Good.writeNext (k : Good s) : Good s.writeNext.2 := by
   · exact lose_calm _
 
 theorem Good.advance (k : Good s) : Good s.advance :=
-  k.acts (i := .childrenClosed) rfl (walk_advance k)
+  k.acts (i := .childrenClosed) rfl (walk_advance rfl k)
 
 theorem walk_settle (k : Good s) : Acts .deliver 10 0 s none s.settle none := by
-  have a := (walk_advance k).trans walk_writeNext
-  have b := a.trans ((walk_advance k.advance.writeNext).trans walk_writeNext)
+  have a := (walk_advance rfl k).trans walk_writeNext
+  have b := a.trans ((walk_advance rfl k.advance.writeNext).trans walk_writeNext)
   unfold settle
   rcases h : s.advance.writeNext with ⟨written, t⟩
   rw [h] at a b

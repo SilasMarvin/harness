@@ -28,7 +28,7 @@ theorem startEach_eq (dispatch max : Nat) (ids : List Nat) (running : Nat) (t : 
       exact ⟨calls, log, h⟩
     · exact ⟨t.calls, t.log, rfl⟩
 
-theorem walk_startEach (dispatch max : Nat) (ids : List Nat) {t : State}
+theorem walk_startEach (hi : i.goesOn = true) (dispatch max : Nat) (ids : List Nat) {t : State}
     (ho : t.op = .dispatch dispatch max) (hh : t.halted = false)
     (hs : t.history.opened = t.calls.map (·.id) ++ ids) (hd : t.history.opened.Nodup) :
     Acts i 0 0 t none (startEach dispatch max ids (t.calls.countP (!·.ended)) t) none := by
@@ -41,7 +41,7 @@ theorem walk_startEach (dispatch max : Nat) (ids : List Nat) {t : State}
       have hn : id ∉ t.calls.map (·.id) := by
         rw [hs, List.nodup_append] at hd
         exact fun h => hd.2.2 id h id (by simp) rfl
-      refine (Act.startOne ho hh hs hn hc).one.then ?_
+      refine (Act.startOne hi ho hh hs hn hc).one.then ?_
       have := ih (t := ({ t with
         calls := t.calls ++ [⟨id, false, false, decide (id ∈ t.history.parked), false, 0⟩] } :
         State).say (.startCall dispatch id)) ho hh (by simp [say, hs]) hd
@@ -95,7 +95,7 @@ theorem walk_endDispatch (k : Sound s) {op max : Nat} (ho : s.op = .dispatch op 
   · rw [endOp_of hd]
     exact a.then (walk_tell rfl rfl)
 
-theorem walk_dispatch (k : Fair s) :
+theorem walk_dispatch (hi : i.goesOn = true) (k : Fair s) :
     Acts i 0 0 s none s.dispatch none := by
   unfold dispatch
   split
@@ -115,7 +115,7 @@ theorem walk_dispatch (k : Fair s) :
       obtain ⟨-, rest, hr⟩ := k.inOrder.first (by simpa using hh)
       have hr : s.history.opened = s.calls.map (·.id) ++ s.history.opened.drop s.calls.length := by
         rw [← hr, List.drop_left' (by simp)]
-      refine key _ (walk_startEach op max _ ho (by simpa using hh) hr k.distinct) ?_
+      refine key _ (walk_startEach hi op max _ ho (by simpa using hh) hr k.distinct) ?_
       change (startEach op max (s.history.opened.drop s.calls.length)
         (s.calls.countP (!·.ended)) s).op = _
       rw [he]; exact ho
@@ -210,7 +210,8 @@ theorem walk_checkpoint {op : Nat} {ms : List Msg} (hp : s.phase = .running)
   · exact (Act.writeLast (h := ⟨op, ms, q, b⟩) hw (by simpa using hr) hp hf ho hs hl
       (.checkpoint ‹_›)).one
 
-theorem walk_begin (k : Fair s) {op : Nat} {request : Request} {dropped : Bool}
+theorem walk_begin (hi : i.goesOn = true) (k : Fair s) {op : Nat} {request : Request}
+    {dropped : Bool}
     (hp : s.phase = .running) (hl : s.landed = none) (free : s.Free request)
     (hq : s.stepping = decide (request = .step)) (hu : s.Unasked op) (hw : s.resting = false) :
     Acts i 0 0 s (some (Pending.held ⟨op, request, dropped⟩)) (s.begin op request) none := by
@@ -252,14 +253,14 @@ theorem walk_begin (k : Fair s) {op : Nat} {request : Request} {dropped : Bool}
     · have a := Act.startDispatch (i := i) (h := ⟨op, [], some (.dispatch max), none⟩) max rfl
         hw hp hf
         free hl ‹_›
-      have := a.one.then (walk_dispatch (k.act a))
+      have := a.one.then (walk_dispatch hi (k.act a))
       simp only [hl, hq] at this ⊢
       exact this
   · refine chain _ fun h1 h2 => ?_
     unfold startContext
     split
     · exact walk_tell rfl rfl
-    · exact (Act.startContext (h := ⟨op, [], _, _⟩) rfl hw hp hf h1 h2 free hl (by simp_all)).one
+    · exact (Act.startContext (h := ⟨op, [], _, _⟩) hi rfl hw hp hf h1 h2 free hl (by simp_all)).one
   iterate 2
     · refine chain _ fun h1 h2 => ?_
       unfold startCall
@@ -267,9 +268,9 @@ theorem walk_begin (k : Fair s) {op : Nat} {request : Request} {dropped : Bool}
       · exact walk_tell rfl rfl
       split
       · exact walk_tell rfl rfl
-      · exact (Act.startCall (h := ⟨op, [], _, _⟩) (by simp) hw hp hf h1 h2
+      · exact (Act.startCall (h := ⟨op, [], _, _⟩) hi (by simp) hw hp hf h1 h2
           (by simpa [Free] using free) hl (by simp_all) ‹_›).one
-  · exact chain _ fun h1 h2 => (Act.startSample (h := ⟨op, [], _, _⟩) rfl hw hp hf h1 h2 free hl
+  · exact chain _ fun h1 h2 => (Act.startSample (h := ⟨op, [], _, _⟩) hi rfl hw hp hf h1 h2 free hl
       hu).one
 
 /-! ### Ending one -/
@@ -295,7 +296,10 @@ theorem walk_contextEnded (k : Sound s) {op : Nat} {how : ContextEnd}
     have h1 := k.samples
     have h2 := k.landed
     cases hl : s.landed <;> simp_all
-  have start := fun ms h => (Act.chainEnded (i := i) ms (.inl ho) hd h).one
+  have why : (∃ how, i = .contextEnded running how ∧ s.op = .context running cut) ∨
+      (∃ reply text, i = .modelEnded running reply text ∧ s.op = .call running cut) ∨
+      i = .drop running := .inl ⟨how, hi, ho⟩
+  have start := fun ms h => (Act.chainEnded (i := i) ms why (.inl ho) hd h).one
   have told : ∀ r : Reply, r.plain = true → r.isClosed = false →
       Acts i 2 0 s none (s.endOp running r) none := by
     intro r hr hc
@@ -312,7 +316,7 @@ theorem walk_contextEnded (k : Sound s) {op : Nat} {how : ContextEnd}
   · rename_i hs hx
     rw [← report_op (op' := .none) hx]
     exact (start [] (by simp)).trans
-      (walk_report (k.act (.chainEnded (i := i) [] (.inl ho) hd (by simp))) hp hf hs rfl hx
+      (walk_report (k.act (.chainEnded (i := i) [] why (.inl ho) hd (by simp))) hp hf hs rfl hx
           (by simp) (.inl rfl))
   split
   · exact told _ rfl rfl
@@ -387,7 +391,7 @@ theorem walk_sampleEnded (k : Sound s) (p : Apart s) {op : Nat} {reply : Option 
     cases hl : s.landed
     · rfl
     · exact absurd (this (by simp [hl])).2 (List.ne_nil_of_mem hx1)
-  have act := Act.takeSample (i := i) reply.toList hx1 he
+  have act := Act.takeSample (i := i) reply.toList ⟨_, _, hi⟩ hx1 he
     (fun m hm => ⟨text, by simp at hm; simp [hi, hm]⟩)
   have a := act.one
   have told : ∀ r : Reply, r.plain = true → r.isClosed = false →
@@ -457,7 +461,10 @@ theorem walk_modelEnded (k : Sound s) (p : Apart s) {op : Nat} {reply : Option M
     have h1 := k.samples
     have h2 := k.landed
     cases hl : s.landed <;> simp_all
-  have start := fun ms h => ((Act.chainEnded (i := i) ms (.inr ho) hd h).one).weaken
+  have why : (∃ how, i = .contextEnded running how ∧ s.op = .context running cut) ∨
+      (∃ reply text, i = .modelEnded running reply text ∧ s.op = .call running cut) ∨
+      i = .drop running := .inr (.inl ⟨reply, text, hi, ho⟩)
+  have start := fun ms h => ((Act.chainEnded (i := i) ms why (.inr ho) hd h).one).weaken
     (n' := 3) (m' := 0) (by omega) (by omega)
   have told : ∀ r : Reply, r.plain = true → r.isClosed = false →
       Acts i 3 0 s none (s.endOp running r) none := by
@@ -475,7 +482,7 @@ theorem walk_modelEnded (k : Sound s) (p : Apart s) {op : Nat} {reply : Option M
   · rename_i hs hx
     rw [← report_op (op' := .none) hx]
     exact (start [] (by simp)).trans
-      (walk_report (k.act (.chainEnded (i := i) [] (.inr ho) hd (by simp))) hp hf hs rfl hx
+      (walk_report (k.act (.chainEnded (i := i) [] why (.inr ho) hd (by simp))) hp hf hs rfl hx
         (fun _ => ⟨k.chain _ _ (.inr ho), k.turn _ _ ho⟩) (.inl rfl))
   unfold replied
   split
@@ -546,7 +553,8 @@ theorem walk_dropOp (k : Sound s) {op : Nat} (hi : i = .drop op) :
     intro cut ho
     obtain ⟨-, hd⟩ := k'.working ho
     rw [endOp_of hd]
-    exact ((a.trans (Act.chainEnded [] ho hd (by simp)).one).trans (walk_tell rfl rfl)).weaken
+    have b := (Act.chainEnded [] (.inr (.inr hi)) ho hd (by simp)).one
+    exact ((a.trans b).trans (walk_tell rfl rfl)).weaken
       (by omega) (by omega)
   by_cases hr : op ∈ t.roused
   · rw [ite_eq_left hr]
@@ -566,7 +574,7 @@ theorem walk_dropOp (k : Sound s) {op : Nat} (hi : i = .drop op) :
     split
     · rename_i hc
       obtain ⟨rfl, hd⟩ := hc
-      exact (((a.trans (Act.dropRunning (.inl ⟨max, ho⟩) (by simpa using hd)).one).trans
+      exact (((a.trans (Act.dropRunning hi (.inl ⟨max, ho⟩) (by simpa using hd)).one).trans
         (walk_tell rfl rfl)).trans (Act.abortCalls .cancelled (.inr ⟨rfl, rfl⟩)).one).weaken
         (by omega) (by omega)
     · exact stay
@@ -574,11 +582,11 @@ theorem walk_dropOp (k : Sound s) {op : Nat} (hi : i = .drop op) :
     split
     · rename_i hc
       obtain ⟨rfl, hd⟩ := hc
-      exact ((a.trans (Act.dropRunning (.inr ho) (by simpa using hd)).one).trans
+      exact ((a.trans (Act.dropRunning hi (.inr ho) (by simpa using hd)).one).trans
         (walk_tell rfl rfl)).weaken (by omega) (by omega)
     · exact stay
   · split
-    · exact (a.trans (Act.dropLanded ‹_› ‹_›).one).weaken (by omega) (by omega)
+    · exact (a.trans (Act.dropLanded hi ‹_› ‹_›).one).weaken (by omega) (by omega)
     · exact stay
   · exact stay
 

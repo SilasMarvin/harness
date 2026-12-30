@@ -279,7 +279,7 @@ theorem owed_act (a : Act i n m s h s' h') (k : Sound s) (all : ∀ t, (s.owed h
   case' abortOp | interrupt | markHit =>
     cases ho : s.op <;> (try cases ‹Bool›) <;> cases hd : s.dropped <;> tally
   case abortCalls => cases ho : s.op <;> tally
-  case takeSample x messages _ _ _ =>
+  case takeSample x messages _ _ _ _ =>
     have hx : x ∈ s.samples := ‹_›
     have := List.count_pos_iff.mpr (List.mem_map_of_mem (f := Sample.op) hx)
     by_cases ht : t = x.op

@@ -140,7 +140,7 @@ theorem Apart.cutter_act (p : Apart s) (k : Sound s) (a : Act i n m s h s' h') :
     rintro - x hx _ hb ⟨⟩
     have := p.cuts k hc hn.2.1 x hx hb
     simp [this]
-  case markHit t before after hm hp _ hr hi =>
+  case markHit t before after _ hm hp _ hr hi =>
     rintro hc x hx _ hb ⟨⟩
     have hc : s.canBeInterrupted = true := hc
     have := p.cuts k hc (k1 t (by simp [hm])).2.2 x hx hb

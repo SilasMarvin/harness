@@ -218,21 +218,19 @@ theorem _root_.Machine.Act.hands (a : Act i n m s h s' h') (g : (s.pending.map (
     simp at hr
   all_goals grind
 
-theorem Began.act (a : Act i n m s h s' h') (g : (s.pending.map (·.op)).Nodup)
-    (hs : ∀ d, started d s'.log = started d s.log)
-    (dated : ∀ d, s.Began d → d ≤ s.ticket) (pending : ∀ p ∈ s.pending, ¬ s.Began p.op)
+/-- If only the operation in hand begins, under `B`, what begins later is newer and has not begun.
+-/
+theorem _root_.Machine.Act.dates (a : Act i n m s h s' h') {B B' : Nat → Prop}
+    (key : ∀ d, B' d → B d ∨
+      ∃ x, h = some x ∧ x.request.isSome ∧ x.op = d ∧ h' = none ∧ s'.pending = s.pending)
+    (g : (s.pending.map (·.op)).Nodup) (dated : ∀ d, B d → d ≤ s.ticket)
+    (pending : ∀ p ∈ s.pending, ¬ B p.op)
     (held : ∀ x, h = some x → x.request.isSome →
-      ¬ s.Began x.op ∧ x.op ≤ s.ticket ∧ ∀ p ∈ s.pending, p.op ≠ x.op) (waited : ∀ p ∈ s.pending,
-        p.op ≤ s.ticket) :
-    (∀ d, s'.Began d → d ≤ s'.ticket) ∧ (∀ p ∈ s'.pending, ¬ s'.Began p.op) ∧
+      ¬ B x.op ∧ x.op ≤ s.ticket ∧ ∀ p ∈ s.pending, p.op ≠ x.op)
+    (waited : ∀ p ∈ s.pending, p.op ≤ s.ticket) :
+    (∀ d, B' d → d ≤ s'.ticket) ∧ (∀ p ∈ s'.pending, ¬ B' p.op) ∧
       ∀ x, h' = some x → x.request.isSome →
-        ¬ s'.Began x.op ∧ x.op ≤ s'.ticket ∧ ∀ p ∈ s'.pending, p.op ≠ x.op := by
-  -- Whatever began by now had begun, or is in hand.
-  have key : ∀ d, s'.Began d → s.Began d ∨
-      ∃ x, h = some x ∧ x.request.isSome ∧ x.op = d ∧ h' = none ∧ s'.pending = s.pending := by
-    rintro d (⟨max, ho, hd⟩ | hd)
-    · exact (a.goes ho hd).imp (fun h => .inl ⟨max, h⟩) id
-    · exact .inl (.inr (hs d ▸ hd))
+        ¬ B' x.op ∧ x.op ≤ s'.ticket ∧ ∀ p ∈ s'.pending, p.op ≠ x.op := by
   rw [a.ticket]
   refine ⟨fun d hd => ?_, fun p hp hb => ?_, fun x hx hr => ?_⟩
   · rcases key d hd with h1 | ⟨x, h1, h2, rfl, -⟩
@@ -253,6 +251,20 @@ theorem Began.act (a : Act i n m s h s' h') (g : (s.pending.map (·.op)).Nodup)
     rcases key _ hb with h4 | ⟨y, -, -, -, h4, -⟩
     · exact pending q h1 (h2 ▸ h4)
     · simp [hx] at h4
+
+theorem Began.act (a : Act i n m s h s' h') (g : (s.pending.map (·.op)).Nodup)
+    (hs : ∀ d, started d s'.log = started d s.log)
+    (dated : ∀ d, s.Began d → d ≤ s.ticket) (pending : ∀ p ∈ s.pending, ¬ s.Began p.op)
+    (held : ∀ x, h = some x → x.request.isSome →
+      ¬ s.Began x.op ∧ x.op ≤ s.ticket ∧ ∀ p ∈ s.pending, p.op ≠ x.op)
+    (waited : ∀ p ∈ s.pending, p.op ≤ s.ticket) :
+    (∀ d, s'.Began d → d ≤ s'.ticket) ∧ (∀ p ∈ s'.pending, ¬ s'.Began p.op) ∧
+      ∀ x, h' = some x → x.request.isSome →
+        ¬ s'.Began x.op ∧ x.op ≤ s'.ticket ∧ ∀ p ∈ s'.pending, p.op ≠ x.op := by
+  refine a.dates ?_ g dated pending held waited
+  rintro d (⟨max, ho, hd⟩ | hd)
+  · exact (a.goes ho hd).imp (fun h => .inl ⟨max, h⟩) id
+  · exact .inl (.inr (hs d ▸ hd))
 
 /-- A dispatch goes on, or it has just begun. -/
 theorem _root_.Machine.Act.dispatching (a : Act i n m s h s' h') (k : Sound s) {d max : Nat}

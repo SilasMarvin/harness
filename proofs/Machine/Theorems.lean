@@ -2,6 +2,7 @@ import History.Theorems
 import Machine.Answers
 import Machine.Calls
 import Machine.Deliveries
+import Machine.Dropped
 import Machine.Ends
 import Machine.Finishes
 import Machine.Limit
@@ -437,5 +438,77 @@ theorem asks_bounded (r : Run keepParked run g) (b : Bounded (View.log run))
   rw [Refine.between_log, e] at h1
   obtain ⟨rfl, -, rfl⟩ := split_unique (p := (·.isStopped)) h1.symm rfl h2 h3
   omega
+
+/-! ## 10. What runs is told to stop -/
+
+namespace Refine
+
+theorem telling (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    let s := between (View.log run) g
+    s.Good ∧ s.Owing ∧ s.Quits ∧ s.Hears ∧ s.Marked none none := by
+  obtain ⟨k, o, -, q⟩ := r.model (P := fun s => s.Owing ∧ s.Listing ∧ s.Quits ∧ s.Hears ∧
+    s.Marked none none) b ⟨.new _, .new _, .new _, .new _, .new _⟩
+    fun _ _ k c ⟨o, l, q, h, m⟩ => ⟨o.step k.good c, l.step k.good c, q.step k.good o.ordered l c,
+      h.step k.good o.chained c, m.step k.good o.chained o.answers c⟩
+  exact ⟨k.good, o, q⟩
+
+end Refine
+
+/-- Once a stop is recorded or a write has failed, every chain and every call that runs was told to
+stop, whether it ran by then or not. -/
+theorem told_to_stop (r : Run keepParked run g) (b : Bounded (View.log run))
+    (h : recorded (View.log run) ≠ none ∨ Failed (View.log run)) :
+    (∀ op, ChainRuns (View.log run) op → op ∈ aborted (View.log run)) ∧
+      ∀ x ∈ running (View.log run), x ∈ abortedCalls (View.log run) := by
+  obtain ⟨k, o, q, t, -⟩ := Refine.telling r b
+  have hh : (Refine.between (View.log run) g).Halting ∨
+      (Refine.between (View.log run) g).phase = .over := by
+    rcases h with h | h
+    · exact .inl (.inl (by rw [q.stop, Refine.between_log]; exact Option.isSome_iff_ne_none.mpr h))
+    · exact (o.ordered.disciplined.failed (by simpa using h)).imp (fun h => .inr (.inl h)) id
+  have live := o.tracked.live
+  rw [Refine.between_log] at live
+  rcases hh with hh | hh
+  · refine ⟨fun op hr => ?_, fun x hx => ?_⟩
+    · simpa using t.aborted q.told hh (op := op) (by simpa using hr)
+    · simpa using t.abortedCalls q.told (d := x.1) (id := x.2) (live ▸ hx) (.inl hh)
+  · have idle := k.sound.phase
+    rw [hh] at idle
+    have idle : State.Idle _ := idle.1
+    refine ⟨fun op hr => ?_, fun x hx => ?_⟩
+    · exact absurd (t.runs op (by simpa using hr))
+        (State.chains_none (by simp [idle.op]) (by simp [idle.op]) (by simp [idle.samples]) op)
+    · obtain ⟨_, h⟩ := State.live_op (d := x.1) (id := x.2) (live ▸ hx)
+      simp [idle.op] at h
+
+/-- Every call that runs for a dispatch that was dropped was told to stop, and every call that runs
+once the policy does not. -/
+theorem dropped_told (r : Run keepParked run g) (b : Bounded (View.log run)) {dispatch call : Nat}
+    (hr : (dispatch, call) ∈ running (View.log run))
+    (h : WasDropped (View.log run) dispatch ∨ ¬ PolicyRuns (View.log run)) :
+    (dispatch, call) ∈ abortedCalls (View.log run) := by
+  obtain ⟨k, o, q, t, m⟩ := Refine.telling r b
+  have live := o.tracked.live
+  rw [Refine.between_log] at live
+  rw [live] at hr
+  obtain ⟨max, ho⟩ := State.live_op hr
+  have hd : (Refine.between (View.log run) g).dropped = true := by
+    rcases h with h | h
+    · exact (m.op _ _ ho (by simpa using h)).resolve_right (by simp)
+    · exact k.sound.outlives ho fun hp => h (by simpa using o.runs hp)
+  simpa using t.abortedCalls q.told hr (.inr hd)
+
+/-- A chain and a call are told to stop only while they run, and once. They are told the cause of
+the stop that is recorded, and `Cancelled` where none is. -/
+theorem told_once (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    (∀ past op cause rest, View.log run = past ++ .effect (.abort op cause) :: rest →
+      ChainRuns past op ∧ op ∉ aborted past ∧ cause = (recorded past).getD .cancelled) ∧
+    ∀ past dispatch call cause rest,
+      View.log run = past ++ .effect (.abortCall dispatch call cause) :: rest →
+        (dispatch, call) ∈ running past ∧ (dispatch, call) ∉ abortedCalls past ∧
+          cause = (recorded past).getD .cancelled := by
+  have k := (Refine.telling r b).2.2.1.once.right
+  simp only [Refine.between_log] at k
+  exact ⟨fun past _ _ rest e => k past _ rest e, fun past _ _ _ rest e => k past _ rest e⟩
 
 end Machine

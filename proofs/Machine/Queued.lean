@@ -350,7 +350,7 @@ theorem chained_act (q : Queued s) (k : Sound s) (hn : s.history.opened.Nodup)
     refine ⟨last, c, r.sub ?_⟩
     simp only
     split <;> grind
-  case startOne op max id rest ho hh hi hc _ =>
+  case startOne op max id rest _ ho hh hi hc _ =>
     have hi : id ∈ s.history.opened := by simp [hi]
     obtain ⟨last, c, r⟩ := k1 hf'
     have := q.uncalled k ho hc c

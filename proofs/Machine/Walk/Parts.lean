@@ -133,8 +133,9 @@ theorem abort_keeps (cause : Cause) : (s.abort cause).marks = s.marks ∧
   cases s.op <;> simp
 
 /-- The marks of the deliveries go one by one: `ms` are left to look at, and `kept` stay. -/
-theorem walk_mark {m : Mark} {ms kept : List Mark} {t : State} (hm : t.marks = kept ++ m :: ms)
-    (hp : t.phase = .running) (hr : t.resting = false) :
+theorem walk_mark (hi : ∃ op, i = .receive op .take) {m : Mark} {ms kept : List Mark}
+    {t : State} (hm : t.marks = kept ++ m :: ms) (hp : t.phase = .running)
+    (hr : t.resting = false) :
     ∃ u kept', Acts i 0 0 t none u none ∧ u.marks = kept' ++ ms ∧ u.phase = .running ∧
       u.resting = false ∧ takeMark { t with marks := kept } m = { u with marks := kept' } := by
   simp only [takeMark]
@@ -143,11 +144,11 @@ theorem walk_mark {m : Mark} {ms kept : List Mark} {t : State} (hm : t.marks = k
     simp only [interruptWork]
     split
     · rename_i hs
-      exact ⟨_, kept, (Act.markMiss hm hp hs).one, rfl, hp, hr, rfl⟩
+      exact ⟨_, kept, (Act.markMiss hi hm hp hs).one, rfl, hp, hr, rfl⟩
     · rename_i hs
       have a : Acts i 0 0 t none (({ t with marks := kept ++ ms, interrupt := some m.interrupt } :
           State).abort .cancelled) none :=
-        (Act.markHit (i := i) hm hp hd hr (by simpa using hs)).one.then
+        (Act.markHit hi hm hp hd hr (by simpa using hs)).one.then
         (Act.abortCalls .cancelled (.inl (.inr ⟨rfl, .inr (by cases t.op <;> rfl)⟩))).one
       have hk := abort_keeps (s := { t with marks := kept ++ ms, interrupt := some m.interrupt })
         .cancelled
@@ -155,8 +156,8 @@ theorem walk_mark {m : Mark} {ms kept : List Mark} {t : State} (hm : t.marks = k
       rw [← abort_marks]
   · exact ⟨t, kept ++ [m], .refl, by simp [hm], hp, hr, rfl⟩
 
-theorem walk_marks (ms kept : List Mark) {t : State} (hm : t.marks = kept ++ ms)
-    (hp : t.phase = .running) (hr : t.resting = false) :
+theorem walk_marks (hi : ∃ op, i = .receive op .take) (ms kept : List Mark) {t : State}
+    (hm : t.marks = kept ++ ms) (hp : t.phase = .running) (hr : t.resting = false) :
     Acts i 0 0 t none (ms.foldl takeMark { t with marks := kept }) none := by
   induction ms generalizing t kept with
   | nil =>
@@ -164,15 +165,15 @@ theorem walk_marks (ms kept : List Mark) {t : State} (hm : t.marks = kept ++ ms)
     simp only [List.foldl_nil, ← hm]
     exact .refl
   | cons m ms ih =>
-    obtain ⟨u, kept', a, h1, h2, h3, h4⟩ := walk_mark (i := i) hm hp hr
+    obtain ⟨u, kept', a, h1, h2, h3, h4⟩ := walk_mark hi hm hp hr
     rw [List.foldl_cons, h4]
     exact a.then (ih kept' h1 h2 h3)
 
-theorem walk_takeDelivery {op : Nat} {ms : List Msg} {b : Option Nat} (hp : s.phase = .running)
-    (ht : s.taken < s.queued) :
+theorem walk_takeDelivery {op : Nat} {ms : List Msg} {b : Option Nat}
+    (hi : i = .receive op .take) (hp : s.phase = .running) (ht : s.taken < s.queued) :
     Acts i 0 0 s (some ⟨op, ms, q, b⟩) (s.takeDelivery op) none :=
   (Act.takeDelivery (h := ⟨op, ms, q, b⟩) hp ht).one.then
-    (walk_marks s.marks [] (t := ({ s.wake with taken := s.taken + 1 } : State).tell op
+    (walk_marks ⟨op, hi⟩ s.marks [] (t := ({ s.wake with taken := s.taken + 1 } : State).tell op
       (.ok (.took (s.taken + 1)))) rfl hp rfl)
 
 theorem walk_receiveQueued {op : Nat} {ms : List Msg} {b : Option Nat} {how : Receive}
@@ -182,7 +183,8 @@ theorem walk_receiveQueued {op : Nat} {ms : List Msg} {b : Option Nat} {how : Re
   unfold receiveQueued
   split
   · split
-    · exact walk_takeDelivery hp ‹_›
+    · rename_i hw
+      exact walk_takeDelivery (hw ▸ hi) hp ‹_›
     · rename_i h1 h2
       have a := (Act.ready (h := ⟨op, ms, q, b⟩) how hi hp (hf h2).1 (hf h2).2 h1 h2 hm).one
       refine cast ?_ a
