@@ -142,7 +142,7 @@ impl Printer {
 pub fn note(message: impl Display) {
     write(|screen, out| {
         let prefix = screen.paint("1;97", "» ");
-        screen.line(&prefix, "1", &message.to_string(), out);
+        screen.line(&prefix, "1", &visible(&message.to_string()), out);
     });
 }
 
@@ -151,8 +151,20 @@ pub fn note(message: impl Display) {
 pub fn note_as(name: &str, sgr: &str, message: impl Display) {
     write(|screen, out| {
         let prefix = format!("{} ", screen.paint(color_for(name), &format!("[{name}]")));
-        screen.line(&prefix, sgr, &message.to_string(), out);
+        screen.line(&prefix, sgr, &visible(&message.to_string()), out);
     });
+}
+
+/// `text` with its control characters escaped, except line ends and tabs. Printed as they are,
+/// those a model writes could change what is on the screen, such as what the user is asked to
+/// approve.
+pub fn visible(text: &str) -> String {
+    let shown = |c: char| match c {
+        '\n' | '\t' => c.to_string(),
+        c if c.is_control() => c.escape_default().to_string(),
+        c => c.to_string(),
+    };
+    text.replace("\r\n", "\n").chars().map(shown).collect()
 }
 
 /// Print `prompt` and read a line from stdin, without its line ending; `None` at end of input.
@@ -262,8 +274,12 @@ impl Screen {
             return;
         };
         let status = match event {
-            Event::TextDelta(e) => return self.stream(agent, Stream::Text, &e.text, out),
-            Event::ThinkingDelta(e) => return self.stream(agent, Stream::Thinking, &e.text, out),
+            Event::TextDelta(e) => {
+                return self.stream(agent, Stream::Text, &visible(&e.text), out);
+            }
+            Event::ThinkingDelta(e) => {
+                return self.stream(agent, Stream::Thinking, &visible(&e.text), out);
+            }
             Event::AgentSpawned(e) => {
                 if let Some(name) = &e.name {
                     self.names.insert(agent, name.clone());
@@ -287,14 +303,18 @@ impl Screen {
                 };
                 self.calls.insert((agent, e.tool_use.clone()), depth);
                 let indent = "  ".repeat(depth);
-                Some(format!("{indent}→ {} {}", e.name, summary(&e.input.to_string())))
+                Some(format!("{indent}→ {} {}", visible(&e.name), summary(&e.input.to_string())))
             }
             Event::ToolCallCompleted(e) => {
                 let depth = self.calls.remove(&(agent, e.tool_use.clone())).unwrap_or(0);
                 let indent = "  ".repeat(depth);
                 let mark =
                     if e.is_error { self.paint("31", "✗") } else { self.paint("32", "✓") };
-                Some(format!("{indent}{mark} {} {}", e.name, summary(&render_text(&e.content))))
+                Some(format!(
+                    "{indent}{mark} {} {}",
+                    visible(&e.name),
+                    summary(&render_text(&e.content))
+                ))
             }
             _ => None,
         };
@@ -422,9 +442,10 @@ fn short_id(agent: AgentId) -> String {
     format!("a{}", &id[id.len() - 6..])
 }
 
-/// `text` on one line, its whitespace collapsed, cut to [`SUMMARY_MAX`] characters.
+/// `text` on one line, its whitespace collapsed and the rest [`visible`], cut to [`SUMMARY_MAX`]
+/// characters.
 fn summary(text: &str) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = visible(&text.split_whitespace().collect::<Vec<_>>().join(" "));
     match line.char_indices().nth(SUMMARY_MAX) {
         Some((cut, _)) => format!("{}…", &line[..cut]),
         None => line,
@@ -433,6 +454,8 @@ fn summary(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use harness_core::event::TextDelta;
+
     use super::*;
 
     #[test]
@@ -440,6 +463,18 @@ mod tests {
         assert_eq!(summary("a\n  b\tc"), "a b c");
         let long = "é".repeat(SUMMARY_MAX + 5);
         assert_eq!(summary(&long), format!("{}…", "é".repeat(SUMMARY_MAX)));
+    }
+
+    #[test]
+    fn a_model_cannot_move_the_cursor() {
+        let shown = visible("delete it all\rfix a typo\r\n\t\x1b[2Jé");
+        assert_eq!(shown, "delete it all\\rfix a typo\n\t\\u{1b}[2Jé");
+        assert_eq!(summary("a\r\n \x1b[1Ab"), "a \\u{1b}[1Ab");
+
+        let delta = TextDelta { agent: AgentId::new(), call: 1, text: "gone\x1b[2K".into() };
+        let mut out = String::new();
+        Screen::default().event(&Event::from(delta), &mut out);
+        assert!(out.ends_with("gone\\u{1b}[2K"), "{out:?}");
     }
 
     #[test]
