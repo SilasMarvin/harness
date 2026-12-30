@@ -396,9 +396,24 @@ impl Checker<'_> {
                     {
                         continue;
                     }
+                    // What a `recv` returned is seen to be taken a little later.
+                    let taking = |message: &Message<'_>| {
+                        message.taken.is_some_and(|taken| {
+                            let ends = |what: &What| {
+                                matches!(what, What::SessionEnded { agent: a, call: "recv", .. }
+                                    if a == agent)
+                            };
+                            let returned =
+                                self.between(life.from, taken).filter(|(_, what)| ends(what));
+                            returned.last().is_some_and(|(returned, _)| {
+                                returned < i && self.at(returned) == self.at(taken)
+                            })
+                        })
+                    };
                     left(&|message| {
                         (message.to, message.runtime) == (*agent, life.runtime)
                             && message.begun > self.has_inbox_from(life)
+                            && !taking(message)
                     })
                 }
                 _ => continue,
@@ -553,16 +568,18 @@ impl Checker<'_> {
             if !self.is_moves(life.agent) && (slow_load || !reads_inbox) {
                 continue;
             }
-            let (mut waiting, mut peeking) = (0, BTreeMap::new());
+            let (mut receiving, mut waiting, mut peeking) = (0, BTreeMap::new(), BTreeMap::new());
             let mut busy = Busy::default();
             for (i, what) in self.between(started, ended) {
                 if self.at(i) > self.at(i - 1) {
+                    let polled = |begun: &usize| !self.polled_late(*begun, Some(i));
                     let receives = match self.is_moves(life.agent) {
                         // It may first journal an interrupt it reports.
-                        true => waiting > 0 && busy.has_no_append(),
+                        true => {
+                            (receiving > 0 || waiting.values().any(polled)) && busy.has_no_append()
+                        }
                         false => busy.is_idle() && !self.has_children(life, i),
                     };
-                    let polled = |begun: &usize| !self.polled_late(*begun, Some(i));
                     let waits = receives || peeking.values().any(polled);
                     let left = messages.iter().find(|(_, message)| {
                         (message.to, message.runtime) == (life.agent, life.runtime)
@@ -579,21 +596,22 @@ impl Checker<'_> {
                     }
                 }
                 match what {
-                    What::Awaiting { run, own, wait, .. } if *run == started => match own {
-                        true => waiting += 1,
-                        false => _ = peeking.insert(*wait, i),
-                    },
+                    What::Awaiting { run, own, wait, .. } if *run == started => {
+                        let waits = if *own { &mut waiting } else { &mut peeking };
+                        waits.insert(*wait, i);
+                    }
                     What::Awaited { run, wait, .. } if *run == started => {
-                        waiting -= i32::from(peeking.remove(wait).is_none());
+                        waiting.remove(wait);
+                        peeking.remove(wait);
                     }
                     What::Session { agent, call: "recv", .. } if *agent == life.agent => {
-                        waiting += 1
+                        receiving += 1
                     }
                     What::SessionEnded { agent, call: "recv", .. }
                     | What::SessionDropped { agent, call: "recv", .. }
                         if *agent == life.agent =>
                     {
-                        waiting -= 1;
+                        receiving -= 1;
                     }
                     _ => busy.see(life.agent, i, what),
                 }
@@ -662,8 +680,14 @@ impl Checker<'_> {
         if let Some(finish) = life.and_then(|life| life.finish)
             && let Some((finished, _)) = self.appends[&finish].done
             && self.at(finished) < over
-            // Whoever ran the agent next may have taken one that was still on its way.
+            // Whoever ran the agent next may have got one that was still on its way.
             && message.taken.is_none_or(|taken| taken < finished)
+            && !self.lives.iter().any(|next| {
+                (next.agent, next.phase, next.runtime)
+                    == (message.to, message.phase, message.runtime)
+                    && next.from > finished
+                    && self.at(next.from) == begun
+            })
             && polled
             && message.queued != Some(false)
             && (message.ended.is_some() || good)

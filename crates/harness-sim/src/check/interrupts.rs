@@ -309,14 +309,15 @@ impl Checker<'_> {
             }
             for op in ops {
                 let Some(ended) = op.ended else { break };
-                // It may have come before that report, of an interrupt it then did not add to.
-                if op.is_interrupted() && ended > it.begun {
+                // It may have come before that report, of an interrupt it then did not add to, or
+                // have been for the operation that the policy dropped.
+                if (op.is_interrupted() || op.dropped) && ended > it.begun {
                     break;
                 }
                 if ended < it.ended {
                     continue;
                 }
-                if op.dropped || op.is_interrupted() || self.is_over(life, ended) {
+                if self.is_over(life, ended) {
                     break;
                 }
                 let runs_tool = || {
@@ -325,6 +326,7 @@ impl Checker<'_> {
                             if *agent == life.agent)
                     })
                 };
+                let beside = |other: &Op<'_>| !other.is_wait() && other.overlaps(op.begun, ended);
                 let must_report = match op.call {
                     "recv" | WAIT => {
                         let mut closed = self.closes(life.agent, life.phase, op.begun);
@@ -335,7 +337,8 @@ impl Checker<'_> {
                         if op.begun < it.ended || !closed {
                             break;
                         }
-                        true
+                        // Beside an operation it ends no work, and says nothing of an interrupt.
+                        !ops.iter().any(beside)
                     }
                     "build_request" | "call" | "append_reply" | "step" | "sample" => {
                         !matches!(op.error, Some(Error::UnansweredToolUses(_)))
@@ -384,8 +387,11 @@ impl Checker<'_> {
                             if *to == life.agent)
                     })
             };
-            // Beside an operation it waits, and has work.
-            let works = |op: &&Op<'_>| !op.is_wait() && op.overlaps(it.begun, it.ended);
+            // Beside an operation it waits, and has work. One is dropped just after that is seen.
+            let works = |op: &&Op<'_>| {
+                let just = |ended| op.dropped && self.at(ended) == self.at(it.begun);
+                !op.is_wait() && (op.overlaps(it.begun, it.ended) || op.ended.is_some_and(just))
+            };
             // A wait is over once the inbox is closed, whenever its policy learns of it.
             let closed = self.closes(life.agent, life.phase, it.ended).next().is_some();
             let sure =

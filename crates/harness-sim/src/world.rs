@@ -251,6 +251,8 @@ pub enum What {
         runtime: usize,
         label: String,
         parent: Option<AgentId>,
+        /// Where the policy of the parent whose `Cx` it uses was seen to start.
+        run: usize,
         lifetime: Lifetime,
         /// The call of a tool or of middleware it is spawned under.
         call: Option<u64>,
@@ -315,9 +317,11 @@ pub enum What {
         stop: usize,
         ok: bool,
     },
-    /// Right after the cancel seen at `stop` returned: the agents whose token is not cancelled.
+    /// The agents whose token was not cancelled right after the cancel seen at `stop` returned,
+    /// and of those, once nothing else could run, the ones whose token still was not.
     Uncancelled {
         stop: usize,
+        settled: bool,
         agents: Vec<AgentId>,
     },
     Sending {
@@ -501,20 +505,23 @@ pub struct Held {
     pub handle: AgentHandle,
 }
 
+/// A token of each agent.
+type Tokens = BTreeMap<AgentId, CancellationToken>;
+
 pub struct Runtime {
+    /// Taken by the clients when they drop it.
     pub harness: Option<Arc<Owned>>,
+    /// There while something they began still uses it.
+    used: Weak<Owned>,
     pub endpoint: Arc<Endpoint>,
     pub journal: Weak<SimJournal>,
     down: bool,
 }
 
 impl Runtime {
-    pub fn new(
-        harness: Option<Arc<Owned>>,
-        endpoint: Arc<Endpoint>,
-        journal: Weak<SimJournal>,
-    ) -> Self {
-        Self { harness, endpoint, journal, down: false }
+    pub fn new(harness: Arc<Owned>, endpoint: Arc<Endpoint>, journal: Weak<SimJournal>) -> Self {
+        let used = Arc::downgrade(&harness);
+        Self { harness: Some(harness), used, endpoint, journal, down: false }
     }
 }
 
@@ -584,7 +591,7 @@ pub struct State {
     /// The deliveries accepted for each agent, and the token each holds, as their senders know.
     pub accepted: BTreeMap<AgentId, Vec<(DeliveryId, String)>>,
     /// A token of each agent that runs.
-    pub tokens: BTreeMap<AgentId, CancellationToken>,
+    pub tokens: Tokens,
     /// Where the policy of each agent was last seen to start.
     pub runs: BTreeMap<AgentId, usize>,
     numbers: u64,
@@ -806,17 +813,30 @@ impl World {
         self.with(|w| w.runtimes[runtime].endpoint.clone())
     }
 
-    pub fn cancel(&self, runtime: usize, agent: AgentId) {
+    pub fn cancel(self: &Arc<Self>, runtime: usize, agent: AgentId) {
         let endpoint = self.endpoint(runtime);
         let (stop, ok) =
             self.stop(runtime, Stopping::Cancel(agent), || endpoint.cancel(agent).is_ok());
-        if ok {
-            self.with(|w| {
-                let going = w.tokens.iter().filter(|(_, token)| !token.is_cancelled());
-                let agents = going.map(|(agent, _)| *agent).collect();
-                w.saw(What::Uncancelled { stop, agents });
+        if !ok {
+            return;
+        }
+        let tokens = self.with(|w| w.tokens.clone());
+        let left = self.uncancelled(stop, false, tokens);
+        if !left.is_empty() {
+            let world = self.clone();
+            self.sim().spawn_task(async move {
+                world.sim().settled().await;
+                world.uncancelled(stop, true, left);
             });
         }
+    }
+
+    /// Notes and returns those of `tokens` that are not cancelled.
+    fn uncancelled(&self, stop: usize, settled: bool, mut tokens: Tokens) -> Tokens {
+        tokens.retain(|_, token| !token.is_cancelled());
+        let agents = tokens.keys().copied().collect();
+        self.saw(What::Uncancelled { stop, settled, agents });
+        tokens
     }
 
     /// Whether `agent` is listed as waiting for input, if it is listed.
@@ -860,7 +880,19 @@ impl World {
     }
 
     pub async fn shutdown(self: &Arc<Self>, runtime: usize) {
-        let Some(harness) = self.harness(runtime) else { return };
+        if let Some(harness) = self.harness(runtime) {
+            self.shut_down(runtime, harness).await;
+        }
+    }
+
+    /// Shut down a harness that the clients dropped and something they began still uses.
+    pub async fn shutdown_used(self: &Arc<Self>, runtime: usize) {
+        if let Some(harness) = self.with(|w| w.runtimes[runtime].used.upgrade()) {
+            self.shut_down(runtime, harness).await;
+        }
+    }
+
+    async fn shut_down(self: &Arc<Self>, runtime: usize, harness: Arc<Owned>) {
         let stop = self.saw(What::Stopping { runtime, stop: Stopping::Shutdown });
         // A waker or a destructor of the simulator's own may panic in it.
         let _ = AssertUnwindSafe(self.sim().hot_async(harness.shutdown())).catch_unwind().await;
@@ -1143,9 +1175,10 @@ impl What {
             What::Interrupted { stop, waiting, .. } => {
                 format!("interrupt #{stop} found the agent waiting: {waiting:?}")
             }
-            What::Uncancelled { stop, agents } => {
+            What::Uncancelled { stop, settled, agents } => {
                 let agents: Vec<_> = agents.iter().map(name).collect();
-                format!("cancel #{stop} left running: {agents:?}")
+                let when = if *settled { "leaves" } else { "left" };
+                format!("cancel #{stop} {when} running: {agents:?}")
             }
             What::Joined { agent, result, .. } => match result {
                 Ok(answer) => format!("joined  {}: {}", name(agent), message(answer)),

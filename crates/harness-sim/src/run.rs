@@ -126,7 +126,7 @@ fn start(world: &Arc<World>, runtimes: usize) {
         let endpoint = Arc::new(harness.endpoint());
         let events = harness.subscribe(NonZeroUsize::new(100_000).expect("not 0"));
         let small = harness.subscribe(NonZeroUsize::new(SMALL).expect("not 0"));
-        let harness = Some(Owned::new(harness, world.clone(), runtime));
+        let harness = Owned::new(harness, world.clone(), runtime);
         world.with(|w| {
             w.names.insert(endpoint.id(), "clients".into());
             w.runtimes.push(Runtime::new(harness, endpoint.clone(), held));
@@ -173,6 +173,7 @@ async fn process(world: Arc<World>, phase: usize) {
         if world.harness(runtime).is_none() {
             // Dropping it does not wait for its agents.
             sim.wait(PATIENCE).await;
+            world.shutdown_used(runtime).await;
         }
     }
     done.await;

@@ -267,19 +267,10 @@ impl Checker<'_> {
         }
         let name = self.name(life.agent);
         // A run of a call that stops while it is parked and stays open is not reported to end.
-        let calls = self.tool_calls();
-        let left = |id: &str| {
-            let is_parked = |at| self.kept_parked(life.agent, at).contains(id);
-            // Another run of it starts once that it is parked is journaled, or none does.
-            let starts = calls.values().filter(|tool| {
-                (tool.agent, tool.id, tool.invoked) == (life.agent, Some(id), false)
-                    && tool.begun > life.started.unwrap_or(life.from)
-                    && is_parked(tool.begun)
-            });
-            let first = life.started.is_some_and(is_parked);
-            starts.count().saturating_sub(usize::from(first))
-                + usize::from(life.finish.is_some_and(is_parked))
-        };
+        // Another run of it starts once that it is parked is journaled, or none does.
+        let mut parked = BTreeSet::new();
+        let mut left: BTreeMap<&str, usize> = BTreeMap::new();
+        let stays = life.finish.map(|finish| self.kept_parked(life.agent, finish));
         let mut models: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
         let mut tools: BTreeMap<&str, (usize, usize, bool)> = BTreeMap::new();
         for (_, event) in self.yielded(life) {
@@ -287,7 +278,12 @@ impl Checker<'_> {
                 Event::ModelCallStarted(started) => models.entry(started.call).or_default().0 += 1,
                 Event::ModelCallCompleted(ended) => models.entry(ended.call).or_default().1 += 1,
                 Event::ModelCallFailed(ended) => models.entry(ended.call).or_default().1 += 1,
+                Event::ToolCallParked(event) => _ = parked.insert(&*event.tool_use),
+                Event::ToolCallUnparked(event) => _ = parked.remove(&*event.tool_use),
                 Event::ToolCallStarted(started) => {
+                    if parked.remove(&*started.tool_use) {
+                        *left.entry(&started.tool_use).or_default() += 1;
+                    }
                     let tool = tools.entry(&started.tool_use).or_default();
                     tool.0 += 1;
                     tool.2 |= started.origin != ToolCallOrigin::Model;
@@ -310,7 +306,9 @@ impl Checker<'_> {
             // A call stopped before it starts is only reported to end, and one whose result cannot
             // be journaled only to start.
             let failed = !invoked && life.failure.is_some();
-            if ends < starts && !failed && starts - ends > left(id) || invoked && ends > starts {
+            let left = left.get(id).copied().unwrap_or(0)
+                + usize::from(stays.as_ref().is_some_and(|stays| stays.contains(id)));
+            if ends < starts && !failed && starts - ends > left || invoked && ends > starts {
                 let detail =
                     format!("{name}: tool call {id} starts {starts} times and ends {ends}");
                 found.push(("tool-call-ends", String::new(), detail));
@@ -512,13 +510,14 @@ impl Checker<'_> {
                 .w
                 .seen
                 .partition_point(|other| (other.phase, other.at) < (seen.phase, self.at(*since)));
-            // The handle is of that life, whoever ran the agent since.
+            // The handle is of that life, whoever ran the agent since, here or in another runtime.
+            let to = life.finish.map_or(life.to, |finish| life.to.min(finish + 1));
             let mut earliest = self.told_of(&self.records_at(*agent, moment), moment);
-            earliest.retain(|record| record.append < life.to);
+            earliest.retain(|record| record.append < to);
             let mut appends: Vec<usize> = vec![earliest.last().map_or(0, |last| last.append)];
             let known = earliest.len();
             let mut latest = self.records_at(*agent, i);
-            latest.retain(|record| record.append < life.to);
+            latest.retain(|record| record.append < to);
             appends.extend(latest.iter().skip(known).map(|record| record.append));
             let is = |append: &usize| {
                 let state = replay(self.records_to(*agent, *append));
@@ -707,7 +706,7 @@ impl Checker<'_> {
     pub(super) fn cancels(&mut self) {
         let mut found = Vec::new();
         for (i, seen) in self.w.seen.iter().enumerate() {
-            let What::Uncancelled { stop, agents } = &seen.what else { continue };
+            let What::Uncancelled { stop, settled, agents } = &seen.what else { continue };
             let What::Stopping { runtime, stop: Stopping::Cancel(cancelled) } =
                 &self.w.seen[*stop].what
             else {
@@ -737,12 +736,12 @@ impl Checker<'_> {
                         self.name(*cancelled),
                         self.name(*agent)
                     );
-                    found.push(detail);
+                    found.push((if *settled { "missed" } else { "late" }, detail));
                 }
             }
         }
-        for detail in found {
-            self.broke("cancel", "missed", detail);
+        for (tag, detail) in found {
+            self.broke("cancel", tag, detail);
         }
     }
 

@@ -179,6 +179,8 @@ impl Checker<'_> {
         let at_once = plan.tools_at_once.max(1);
         let mut runs: BTreeMap<(Option<usize>, &str), usize> = BTreeMap::new();
         let mut open = BTreeSet::new();
+        // Those of a dispatch the policy dropped, which count for no later reply.
+        let mut left = BTreeSet::new();
         let mut uses: Vec<&str> = Vec::new();
         let (mut begun, mut over, mut answered) = (0_usize, 0_usize, 0_usize);
         let mut busy = Busy::default();
@@ -215,6 +217,7 @@ impl Checker<'_> {
             match what {
                 What::SessionDropped { agent, .. } if *agent == life.agent => {
                     uses.clear();
+                    left.extend(open.iter().copied());
                     (begun, over, answered) = (0, 0, 0);
                 }
                 What::Append { agent, events, .. } if *agent == life.agent => {
@@ -223,6 +226,7 @@ impl Checker<'_> {
                         if m.message.role == Role::Assistant {
                             uses = m.message.tool_uses().iter().map(|u| &*u.name).collect();
                             uses.retain(|name| TOOLS.contains(name));
+                            left.extend(open.iter().copied());
                             (begun, over, answered) = (0, 0, 0);
                         }
                         let results = m.message.content.iter().filter_map(|b| b.as_tool_result());
@@ -231,7 +235,9 @@ impl Checker<'_> {
                             .count();
                     }
                 }
-                What::ToolEnded { call, .. } if open.remove(call) => over += 1,
+                What::ToolEnded { call, .. } if open.remove(call) => {
+                    over += usize::from(!left.remove(call));
+                }
                 What::ToolStarted { agent, call, invoked: false, .. } if *agent == life.agent => {
                     let tool = &tools[call];
                     let id = tool.id.unwrap_or_default();

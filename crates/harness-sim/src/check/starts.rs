@@ -19,6 +19,7 @@ use super::replay;
 use super::rules;
 use super::texts;
 use crate::plan::Io;
+use crate::sched::End;
 use crate::world::Outcome;
 use crate::world::Stopping;
 use crate::world::What;
@@ -267,7 +268,10 @@ impl Checker<'_> {
     fn late_starts(&self, found: &mut Found) {
         for (asked, what) in self.between(0, self.w.seen.len()) {
             let (runtime, parent) = match what {
-                What::Spawning { runtime, parent, .. } => (*runtime, *parent),
+                // Nothing but a shutdown ends a detached one.
+                What::Spawning { runtime, parent, lifetime, .. } => {
+                    (*runtime, parent.filter(|_| *lifetime != Lifetime::Detached))
+                }
                 What::Resuming { runtime, .. } => (*runtime, None),
                 _ => continue,
             };
@@ -304,15 +308,24 @@ impl Checker<'_> {
         }
     }
 
+    /// The life of the agent that asked for the spawn seen at `asked`, which may be over.
+    fn spawner(&self, asked: usize) -> Option<&Life> {
+        let What::Spawning { parent, run, .. } = self.w.seen[asked].what else { return None };
+        let parent = parent?;
+        let mut lives = self.lives.iter();
+        let ran = lives.find(|life| life.agent == parent && life.started == Some(run));
+        ran.or_else(|| self.life_of(parent, asked))
+    }
+
     /// A spawn, resume or abandon that fails says why.
     fn refused_starts(&self, found: &mut Found) {
         for (i, seen) in self.w.seen.iter().enumerate() {
             let (asked, agent, runtime, error) = match &seen.what {
                 What::Spawned { spawn, result: Outcome::Err(error) } => {
-                    let What::Spawning { runtime, parent, .. } = &self.w.seen[*spawn].what else {
+                    let What::Spawning { runtime, .. } = &self.w.seen[*spawn].what else {
                         continue;
                     };
-                    let over = parent.and_then(|parent| self.life_of(parent, *spawn));
+                    let over = self.spawner(*spawn);
                     if over.is_some_and(|life| !self.is_sound(life)) {
                         continue;
                     }
@@ -343,15 +356,15 @@ impl Checker<'_> {
             let good = match error {
                 Error::ShutDown => self.is_going_down(runtime, seen.phase, i),
                 Error::Cancelled => match &self.w.seen[asked].what {
-                    What::Spawning { parent: Some(parent), .. } => {
-                        self.life_of(*parent, asked).is_none_or(|life| {
+                    What::Spawning { parent: Some(_), .. } => {
+                        self.spawner(asked).is_none_or(|life| {
                             let stopped = self.cause_of(life).and_then(|(_, cause, _)| cause);
                             let down = self.shutting_down(runtime, seen.phase);
                             let over = self.call_over(life, i)
                                 || life.ended.is_some_and(|ended| ended < i);
+                            let by = if over { asked } else { i };
                             let shut_down = stopped == Some(CancelCause::ShutDown)
-                                && (!over
-                                    || down.is_some_and(|down| self.at(down) < self.at(asked)));
+                                && down.is_some_and(|down| self.at(down) < self.at(by));
                             !shut_down && (self.may_stop(life, i) || over)
                         })
                     }
@@ -388,8 +401,15 @@ impl Checker<'_> {
                     }
                     // It cannot follow a call that was open when the journal was read.
                     What::Resuming { agent, prompt, .. } => {
+                        // Another runtime's write that is under way is not read yet.
+                        let writes = self.appends.range(..asked).filter(|(_, append)| {
+                            append.agent == *agent
+                                && append.done.is_none_or(|(done, _)| done > asked)
+                        });
+                        let from = writes.map(|(at, _)| at.saturating_sub(1)).min();
                         prompt.is_some()
-                            && (asked..=i).any(|at| !self.kept_parked(*agent, at).is_empty())
+                            && (from.unwrap_or(asked)..=i)
+                                .any(|at| !self.kept_parked(*agent, at).is_empty())
                     }
                     _ => false,
                 },
@@ -492,10 +512,15 @@ impl Checker<'_> {
         });
         let over = over.filter_map(|life| life.finish).max();
         let is_over = |at: usize| over.is_some_and(|over| at <= over);
+        // A write that was asked for at the moment the process died may not have begun.
+        let last = self.w.seen.iter().rposition(|seen| seen.phase == phase);
+        let cut_short = matches!(self.ends.get(phase), Some(End::Crashed))
+            && last.is_some_and(|last| self.at(last) == self.at(to));
         let given_up = |asked: usize| {
             self.returned(asked).is_some_and(|(returned, how)| {
                 how == "dropped"
                     && returned < from
+                    && !cut_short
                     && !self.appends.range(asked..).any(|(at, append)| {
                         (append.agent, append.runtime) == (agent, runtime)
                             && self.at(*at) <= self.at(to)
@@ -540,8 +565,8 @@ impl Checker<'_> {
                 What::Spawning { label, .. } => *label == self.w.name(agent),
                 _ => false,
             };
-            // One that has not returned may have waited for that finish.
-            let waited = self.returned(i).is_none_or(|(returned, _)| returned > from);
+            // One that returned only after that finish may have waited for it.
+            let waited = self.returned(i).is_none_or(|(returned, _)| !is_over(returned));
             asks && i != from
                 && self.w.seen[i].phase == phase
                 && (!is_over(i) || waited)

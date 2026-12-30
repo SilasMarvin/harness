@@ -593,6 +593,7 @@ impl Actor {
             runtime: self.runtime,
             label,
             parent,
+            run: self.run,
             lifetime,
             call: self.call,
             seed,

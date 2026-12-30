@@ -20,10 +20,15 @@ a debug and a release build of one commit can differ.
 - A plan (`src/plan.rs`) has agents, each with a policy (those of harness-policies, or moves made
   one by one), a scripted model, tools and middleware; clients that spawn, message, interrupt,
   cancel, resume and shut down; faults; and a schedule. A seed generates one.
+- It can also misuse core as a caller may: start something and stop polling it, poll it with
+  another waker, panic or call back into the harness where core wakes a waker or drops a value,
+  spawn into a reservation twice or from another harness, and drop a harness where nothing can be
+  spawned.
 - The scheduler (`src/sched.rs`) runs one thing at a time. It can suspend a poll part way, where the
   code clones or wakes a waker, spawns, sets a timer or allocates, and run other tasks before it
   goes on, so it reaches interleavings inside a `cancel()` as well as between polls. Time passes
-  only when nothing can run.
+  only when nothing can run. Polls that wait for each other's locks, or for their own, end the run,
+  which is reported as `deadlock`.
 - Every operation of the journal, the model, tools and `recover` has a name, such as `append a0 3`,
   and can fail, take long, hang, or have the process stop or someone stop the agent
   there. After a crash the program resumes from what the journal kept.
@@ -34,6 +39,16 @@ a debug and a release build of one commit can differ.
 Two modes make plans. Random seeds vary all of it at once. The scenarios (`scenarios/`) are small
 programs, each run once for every way one operation can go wrong and once for every point at which
 one poll can be suspended.
+
+## What a run does not see
+
+- Between two scheduling points a poll is atomic. Two threads that meet between two locks taken
+  with no allocation, waker or spawn in between do not meet here, nor does anything that depends
+  on the order in which one thread sees another's memory.
+- The executor runs every task to its end, so nothing is seen of tasks an executor loses.
+- Memory and stack use.
+- What an event or an accessor holds, beyond what the checks compare: core's own tests cover the
+  fields of `LiveAgent`, tool schemas, and refusals such as `Error::AlreadyJournaled`.
 
 ## Known bugs
 
