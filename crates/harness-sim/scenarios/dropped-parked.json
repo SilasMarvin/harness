@@ -1,0 +1,44 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "StepFor": 50
+          },
+          "Step"
+        ]
+      },
+      "replies": [
+        {
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Park": {
+                    "acts": [
+                      {
+                        "Wait": 100
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "keeps_parked": true
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "append_takes": 50,
+  "agents": [
+    {
+      "policy": {
+        "Moves": []
+      }
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Wait": 1000
+      },
+      {
+        "Resume": {
+          "agent": 0
+        }
+      }
+    ],
+    [
+      {
+        "Wait": 1080
+      },
+      {
+        "Send": {
+          "Agent": 0
+        }
+      }
+    ]
+  ],
+  "faults": {
+    "Listed": {
+      "append a0 2": {
+        "Fail": "All"
+      }
+    }
+  }
+}

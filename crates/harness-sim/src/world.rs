@@ -5,10 +5,15 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
+use futures::FutureExt;
 use futures::future::AbortHandle;
 use futures::future::Abortable;
 use futures::future::Either;
@@ -16,21 +21,26 @@ use harness_core::AgentHandle;
 use harness_core::AgentId;
 use harness_core::CancelCause;
 use harness_core::Content;
+use harness_core::DeliveryId;
 use harness_core::Endpoint;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::InboxReservation;
 use harness_core::Lifetime;
 use harness_core::Message;
 use harness_core::StopReason;
 use harness_core::ToolUse;
 use harness_core::text_content;
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
+use crate::agent;
+use crate::journal::SimJournal;
 use crate::plan::At;
 use crate::plan::Fault;
 use crate::plan::Faults;
 use crate::plan::Io;
-use crate::plan::Kept;
 use crate::plan::Micros;
 use crate::plan::Note;
 use crate::plan::Plan;
@@ -44,6 +54,9 @@ use crate::sched::quiet;
 const MOST_ACTS: u32 = 400;
 /// The most agents a run starts, so that agents which spawn each other stop.
 const MOST_AGENTS: u32 = 12;
+
+/// The capacity of a subscription that cannot hold what a run emits.
+pub const SMALL: usize = 4;
 
 /// Something seen, when, and since which start of the process.
 #[derive(Clone, Debug)]
@@ -94,31 +107,53 @@ pub enum What {
     Session {
         agent: AgentId,
         call: &'static str,
+        /// The number of the call.
+        op: u64,
     },
     SessionEnded {
         agent: AgentId,
         call: &'static str,
         error: Option<Error>,
+        /// The number of the call.
+        op: u64,
     },
     /// It dropped the call before it ended.
     SessionDropped {
         agent: AgentId,
         call: &'static str,
+        /// The number of the call.
+        op: u64,
     },
     /// The agent asked its context middleware for a history to send.
     ContextUpdate {
         agent: AgentId,
     },
+    /// A call of the simulator's context or model middleware starts.
+    LayerStarted {
+        agent: AgentId,
+        call: u64,
+    },
     /// The provider is called.
     ModelCall {
         agent: AgentId,
         messages: Vec<Arc<Message>>,
+        tools: Vec<String>,
+    },
+    /// A stream yields a provider's error.
+    StreamFailed {
+        agent: AgentId,
+    },
+    /// The provider streams a piece of text.
+    Streamed {
+        agent: AgentId,
+        text: String,
     },
     ToolStarted {
         agent: AgentId,
         call: u64,
         tool_use: Option<String>,
         invoked: bool,
+        input: Arc<Value>,
     },
     /// `None` when the tool was dropped before it returned.
     ToolEnded {
@@ -140,10 +175,90 @@ pub enum What {
         call: u64,
         cancelled: bool,
     },
-    /// `Cx::record` returned.
+    /// `Cx::invoke_tool` returned the tool's result, as text.
+    Invoked {
+        agent: AgentId,
+        /// The run of the agent that made it: where its policy was seen to start.
+        run: usize,
+        /// Whether it failed as one whose call was stopped.
+        stopped: bool,
+        result: Result<String, String>,
+    },
+    /// The write of the mark `number` was asked for with `Cx::record`.
+    Recording {
+        agent: AgentId,
+        number: u64,
+    },
+    /// `Cx::record` of the mark `number` returned.
     Recorded {
         agent: AgentId,
+        number: u64,
         ok: bool,
+    },
+    /// `call`, which is not of a session, failed.
+    Refused {
+        call: &'static str,
+        error: Error,
+    },
+    /// `Cx::emit` of the mark `number` returned.
+    Emitted {
+        agent: AgentId,
+        number: u64,
+        error: Option<Error>,
+    },
+    /// A wait for a delivery through a `Cx`, by the agent's policy with its own, or else by a call.
+    Awaiting {
+        agent: AgentId,
+        /// Where that policy was seen to start.
+        run: usize,
+        own: bool,
+        wait: u64,
+    },
+    Awaited {
+        agent: AgentId,
+        run: usize,
+        wait: u64,
+        result: Outcome<()>,
+    },
+    /// `Cx::sleep` is called.
+    Sleeping {
+        sleep: u64,
+        micros: Micros,
+    },
+    /// It ended, or was dropped before it was `over`.
+    Slept {
+        sleep: u64,
+        over: bool,
+    },
+    /// `Session::try_recv` returned, having taken a delivery or found none.
+    Tried {
+        agent: AgentId,
+        took: bool,
+    },
+    /// `Cx::parked` is called, in the tool call `call` if it is one.
+    Parking {
+        agent: AgentId,
+        call: Option<u64>,
+        park: u64,
+    },
+    /// What it guards starts.
+    ParkBegun {
+        park: u64,
+    },
+    /// What it guards ended.
+    ParkOver {
+        park: u64,
+    },
+    ParkEnded {
+        park: u64,
+        result: Outcome<()>,
+    },
+    /// Something that nests too deep was to be journaled or sent with `Cx::record` or `Cx::emit`,
+    /// or was the `content` of a message.
+    TookTooDeep {
+        agent: AgentId,
+        content: bool,
+        error: Option<Error>,
     },
     Recovering {
         agent: AgentId,
@@ -152,11 +267,23 @@ pub enum What {
         agent: AgentId,
     },
     Spawning {
+        runtime: usize,
         label: String,
         parent: Option<AgentId>,
+        /// Where the policy of the parent whose `Cx` it uses was seen to start.
+        run: usize,
         lifetime: Lifetime,
         /// The call of a tool or of middleware it is spawned under.
         call: Option<u64>,
+        /// The history it is to start with.
+        seed: Vec<Arc<Message>>,
+        /// The id of the reservation it is to take, if one was made under a number.
+        into: Option<AgentId>,
+    },
+    /// What the spawn middleware is told: how many agents live, the one being started included.
+    Counted {
+        runtime: usize,
+        live: usize,
     },
     Spawned {
         spawn: usize,
@@ -165,13 +292,21 @@ pub enum What {
     Resuming {
         runtime: usize,
         agent: AgentId,
+        /// The text of the instructions and of the prompt it is resumed with.
+        instructions: Option<String>,
+        prompt: Option<String>,
     },
     Resumed {
         resume: usize,
         result: Outcome<()>,
     },
-    /// `Harness::abandon` returned.
+    /// `Harness::abandon` is called.
+    Abandoning {
+        runtime: usize,
+        agent: AgentId,
+    },
     Abandoned {
+        abandon: usize,
         agent: AgentId,
         result: Outcome<()>,
     },
@@ -180,28 +315,58 @@ pub enum What {
         agent: AgentId,
         reached: bool,
     },
-    /// Some time after the subscription saw the agent's `AgentSpawned`.
-    Listed {
+    /// `AgentHandle::join` returned, of the agent the spawn or resume seen at `start` started.
+    Joined {
         agent: AgentId,
-        listed: bool,
+        start: usize,
+        result: Result<Arc<Message>, Error>,
+    },
+    /// No join of that agent would return, although nothing can run.
+    Unjoined {
+        agent: AgentId,
     },
     Stopping {
         runtime: usize,
         stop: Stopping,
+    },
+    /// Whether the agent was listed right after the interrupt seen at `stop`, if there was a list
+    /// to look at, and whether it was listed as waiting for input then or some time before.
+    Interrupted {
+        stop: usize,
+        listed: Option<bool>,
+        waiting: Option<bool>,
     },
     /// The operation seen at `stop` returned.
     Stopped {
         stop: usize,
         ok: bool,
     },
-    Sent {
+    /// The agents whose token was not cancelled right after the cancel seen at `stop` returned,
+    /// and of those, once nothing else could run, the ones whose token still was not.
+    Uncancelled {
+        stop: usize,
+        settled: bool,
+        agents: Vec<AgentId>,
+    },
+    Sending {
+        runtime: usize,
         token: String,
         to: AgentId,
         from: AgentId,
     },
+    /// The send of `token` returned, with its place in the recipient's inbox if that took it.
+    Sent {
+        token: String,
+        id: Option<DeliveryId>,
+    },
     Requesting {
+        runtime: usize,
         token: String,
         to: AgentId,
+        from: AgentId,
+        wait: Option<Micros>,
+        /// Made on the task of an agent's policy or of one of its tool calls.
+        blocks: bool,
     },
     Answered {
         token: String,
@@ -211,13 +376,74 @@ pub enum What {
         token: String,
         ok: bool,
     },
+    /// `agent`, or an endpoint, received a delivery.
     Took {
         agent: AgentId,
         token: String,
+        from: AgentId,
+        request: bool,
+        withdrawn: bool,
+        id: DeliveryId,
     },
+    /// Whoever received this request drops it, and nobody answered it.
+    LetGo {
+        token: String,
+    },
+    /// The policy dropped a delivery it received with `Session::discard`.
+    Discarded {
+        agent: AgentId,
+        token: String,
+    },
+    /// The subscription yielded a durable event.
     Received {
         runtime: usize,
         event: Arc<Event>,
+    },
+    /// A subscription made to look for it yielded this finish, before anything acts on it.
+    Noticed {
+        event: Arc<Event>,
+    },
+    /// Whoever began something since `begun` stops polling it, for now or for good.
+    Unpolled {
+        begun: usize,
+    },
+    /// What was not polled since that was seen at `unpolled` is polled again.
+    Polled {
+        unpolled: usize,
+    },
+    /// An inbox is reserved under a number.
+    Reserved {
+        runtime: usize,
+        inbox: AgentId,
+    },
+    /// What a handle showed of its agent at some moment since `since`.
+    Looked {
+        agent: AgentId,
+        /// Where the spawn or resume of it was seen.
+        start: usize,
+        since: usize,
+        model_calls: u64,
+        history: Vec<Arc<Message>>,
+        turn: u32,
+    },
+    /// A test agent's `Cx` is dropped, the last one of it if it is `gone`.
+    TestAgentDropped {
+        agent: AgentId,
+        gone: bool,
+    },
+    /// The subscription yielded a telemetry event.
+    Telemetry {
+        runtime: usize,
+        event: Arc<Event>,
+    },
+    /// What a subscription with a queue of [`SMALL`] yielded, in order, all of it read at the end.
+    Lagging {
+        runtime: usize,
+        events: Vec<Arc<Event>>,
+    },
+    /// The clients' endpoint has given out all it was sent, and its inbox is closed.
+    EndpointClosed {
+        runtime: usize,
     },
     /// Every subscription event has been received.
     SubscriptionEnded {
@@ -228,11 +454,20 @@ pub enum What {
         runtime: usize,
         unfinished: usize,
         live: usize,
+        /// It still holds its journal.
+        journal: bool,
     },
     Used {
         agent: AgentId,
+        /// Where the spawn or resume of it was seen.
+        start: usize,
         model_calls: u64,
         input_tokens: u64,
+        /// The model calls of it and its descendants.
+        with_descendants: u64,
+        /// What its handle says its history is.
+        history: Vec<Arc<Message>>,
+        turn: u32,
     },
     Phase(String),
 }
@@ -260,7 +495,8 @@ pub enum Outcome<T> {
 #[derive(Clone, Debug)]
 pub enum Stopping {
     Cancel(AgentId),
-    Interrupt(AgentId, Option<Arc<Message>>),
+    /// With its note, and the delivery whose work it is for if it names one.
+    Interrupt(AgentId, Option<Arc<Message>>, Option<DeliveryId>),
     CloseInbox(AgentId),
     Shutdown,
     /// The last handle on the `Harness` is dropped.
@@ -290,15 +526,30 @@ pub struct Stored {
     pub phase: usize,
 }
 
+/// The handle of an agent, and where the spawn or resume that gave it was seen.
+#[derive(Clone)]
+pub struct Held {
+    pub start: usize,
+    pub handle: AgentHandle,
+}
+
+/// A token of each agent.
+type Tokens = BTreeMap<AgentId, CancellationToken>;
+
 pub struct Runtime {
+    /// Taken by the clients when they drop it.
     pub harness: Option<Arc<Owned>>,
+    /// There while something they began still uses it.
+    used: Weak<Owned>,
     pub endpoint: Arc<Endpoint>,
+    pub journal: Weak<SimJournal>,
     down: bool,
 }
 
 impl Runtime {
-    pub fn new(harness: Option<Arc<Owned>>, endpoint: Arc<Endpoint>) -> Self {
-        Self { harness, endpoint, down: false }
+    pub fn new(harness: Arc<Owned>, endpoint: Arc<Endpoint>, journal: Weak<SimJournal>) -> Self {
+        let used = Arc::downgrade(&harness);
+        Self { harness: Some(harness), used, endpoint, journal, down: false }
     }
 }
 
@@ -307,11 +558,14 @@ pub struct Owned {
     harness: Option<Harness>,
     world: Arc<World>,
     runtime: usize,
+    /// It is dropped where the executor cannot spawn.
+    pub outside: AtomicBool,
 }
 
 impl Owned {
     pub fn new(harness: Harness, world: Arc<World>, runtime: usize) -> Arc<Self> {
-        Arc::new(Self { harness: Some(harness), world, runtime })
+        let outside = AtomicBool::new(false);
+        Arc::new(Self { harness: Some(harness), world, runtime, outside })
     }
 }
 
@@ -326,7 +580,14 @@ impl Drop for Owned {
     fn drop(&mut self) {
         let what = What::Stopping { runtime: self.runtime, stop: Stopping::DropHarness };
         let stop = self.world.saw(what);
-        self.world.sim().hot(|| drop(self.harness.take()));
+        let sim = self.world.sim();
+        let harness = self.harness.take();
+        let dropped = AssertUnwindSafe(|| match self.outside.load(Ordering::SeqCst) {
+            true => sim.outside(|| sim.hot(|| drop(harness))),
+            false => sim.hot(|| drop(harness)),
+        });
+        // A waker or destructor of the simulator's own may panic in it, and this may run in one.
+        let _ = std::panic::catch_unwind(dropped);
         self.world.saw(What::Stopped { stop, ok: true });
     }
 }
@@ -352,7 +613,15 @@ pub struct State {
     in_flight: BTreeMap<usize, Vec<Arc<Event>>>,
     /// Futures an [`Fault::Abandoned`] can drop, latest last.
     waits: Vec<(u64, AbortHandle)>,
-    pub handles: Vec<(usize, AgentHandle)>,
+    pub handles: Vec<Held>,
+    /// The inboxes reserved under a number; see [`Act::Spawn`](crate::plan::Act::Spawn).
+    pub slots: BTreeMap<usize, Arc<InboxReservation>>,
+    /// The deliveries accepted for each agent, and the token each holds, as their senders know.
+    pub accepted: BTreeMap<AgentId, Vec<(DeliveryId, String)>>,
+    /// A token of each agent that runs.
+    pub tokens: Tokens,
+    /// Where the policy of each agent was last seen to start.
+    pub runs: BTreeMap<AgentId, usize>,
     numbers: u64,
     acts: u32,
 }
@@ -384,11 +653,14 @@ impl World {
 
     /// Starts the process again on `sim`.
     pub fn begin(&self, sim: Sim, phase: usize) {
+        // What the last start left does nothing when it is dropped before this one begins.
+        let waits = self.with(|w| std::mem::take(&mut w.waits));
+        drop(waits);
         self.with(|w| {
             w.sim = Some(sim);
             w.phase = phase;
             w.in_flight.clear();
-            w.waits.clear();
+            w.tokens.clear();
             for runtime in &mut w.runtimes {
                 runtime.down = false;
             }
@@ -419,6 +691,16 @@ impl World {
 
     pub fn name(&self, id: AgentId) -> String {
         self.with(|w| w.name(id))
+    }
+
+    /// Where the policy of the running agent `id` was seen to start.
+    pub fn run_of(&self, id: AgentId) -> usize {
+        self.with(|w| w.runs.get(&id).copied().unwrap_or_default())
+    }
+
+    /// The agent named `name`.
+    pub fn id(&self, name: &str) -> Option<AgentId> {
+        self.with(|w| w.names.iter().find(|(_, n)| *n == name).map(|(id, _)| *id))
     }
 
     /// The name for one more agent of entry `agent` of the plan, or `None` if there are enough.
@@ -464,7 +746,12 @@ impl World {
                 }
             }
         };
-        self.with(|w| w.waits.retain(|(n, _)| *n != number));
+        // It may hold a waker, whose drop may do anything.
+        let wait = self.with(|w| {
+            let at = w.waits.iter().position(|(n, _)| *n == number)?;
+            Some(w.waits.remove(at))
+        });
+        drop(wait);
         output
     }
 
@@ -518,7 +805,7 @@ impl World {
         match (fault, agent) {
             (Fault::Cancel(at), Some(agent)) if at == now => self.cancel(runtime, agent),
             (Fault::Interrupt(at), Some(agent)) if at == now => {
-                self.interrupt(runtime, agent, Note::Text)
+                self.interrupt(runtime, agent, Note::Text, None)
             }
             (Fault::Shutdown(at), _) if at == now => {
                 let world = self.clone();
@@ -527,7 +814,8 @@ impl World {
             (Fault::Abandoned(at), _) if at == now => {
                 let wait = self.with(|w| w.waits.pop());
                 if let Some((_, abort)) = wait {
-                    abort.abort();
+                    // The future's waker may panic.
+                    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| abort.abort()));
                 }
             }
             _ => return,
@@ -536,12 +824,12 @@ impl World {
         self.wait(10).await;
     }
 
-    /// The process dies. An append under way may have kept any prefix of its events.
+    /// The process dies. An append under way may have kept its events.
     pub fn crash(&self) {
         self.with(|w| {
             for (append, events) in std::mem::take(&mut w.in_flight) {
                 let random = hash(&[self.plan.schedule.seed, append as u64]);
-                let kept = random as usize % (events.len() + 1);
+                let kept = if random.is_multiple_of(2) { events.len() } else { 0 };
                 w.keep(append, &events[..kept]);
             }
             w.saw(What::Note("the process dies".into()));
@@ -553,32 +841,101 @@ impl World {
         self.with(|w| w.runtimes[runtime].endpoint.clone())
     }
 
-    pub fn cancel(&self, runtime: usize, agent: AgentId) {
+    pub fn cancel(self: &Arc<Self>, runtime: usize, agent: AgentId) {
         let endpoint = self.endpoint(runtime);
-        self.stop(runtime, Stopping::Cancel(agent), || endpoint.cancel(agent).is_ok());
+        let (stop, ok) = self.stop(runtime, Stopping::Cancel(agent), || endpoint.cancel(agent));
+        if !ok {
+            return;
+        }
+        let tokens = self.with(|w| w.tokens.clone());
+        let left = self.uncancelled(stop, false, tokens);
+        if !left.is_empty() {
+            let world = self.clone();
+            self.sim().spawn_task(async move {
+                world.sim().settled().await;
+                world.uncancelled(stop, true, left);
+            });
+        }
     }
 
-    pub fn interrupt(&self, runtime: usize, agent: AgentId, note: Note) {
+    /// Notes and returns those of `tokens` that are not cancelled.
+    fn uncancelled(&self, stop: usize, settled: bool, mut tokens: Tokens) -> Tokens {
+        tokens.retain(|_, token| !token.is_cancelled());
+        let agents = tokens.keys().copied().collect();
+        self.saw(What::Uncancelled { stop, settled, agents });
+        tokens
+    }
+
+    /// Whether `agent` is listed as waiting for input, if it is listed.
+    fn waits(&self, runtime: usize, agent: AgentId) -> Option<bool> {
+        let harness = self.harness(runtime)?;
+        let live = quiet(|| harness.live_agents());
+        live.iter().find(|live| live.id == agent).map(|live| live.waiting_for_input)
+    }
+
+    pub fn interrupt(
+        &self,
+        runtime: usize,
+        agent: AgentId,
+        note: Note,
+        delivery: Option<DeliveryId>,
+    ) {
         let endpoint = self.endpoint(runtime);
         let note = self.content(note);
-        let stop = Stopping::Interrupt(
-            agent,
-            note.clone().map(|note| Arc::new(Message::new(harness_core::Role::User, note))),
-        );
-        self.stop(runtime, stop, || endpoint.interrupt(agent, note).is_ok());
+        let message =
+            note.clone().map(|note| Arc::new(Message::new(harness_core::Role::User, note)));
+        let stop = Stopping::Interrupt(agent, message, delivery);
+        let before = self.waits(runtime, agent);
+        let interrupt = || match delivery {
+            None => endpoint.interrupt(agent, note),
+            Some(delivery) => endpoint.interrupt_delivery(agent, delivery, note),
+        };
+        let (stop, _) = self.stop(runtime, stop, interrupt);
+        let after = self.waits(runtime, agent);
+        let waiting = before.zip(after).map(|(before, after)| before || after);
+        let listed = self.harness(runtime).map(|_| after.is_some());
+        self.saw(What::Interrupted { stop, listed, waiting });
     }
 
-    /// Runs `f`, which does `stop`, noting when it starts and ends.
-    pub fn stop(&self, runtime: usize, stop: Stopping, f: impl FnOnce() -> bool) {
+    /// Runs `f`, which does `stop`, noting when it starts and ends, and returns where it was seen
+    /// and what `f` did.
+    pub fn stop(
+        &self,
+        runtime: usize,
+        stop: Stopping,
+        f: impl FnOnce() -> Result<(), Error>,
+    ) -> (usize, bool) {
         let stop = self.saw(What::Stopping { runtime, stop });
-        let ok = self.sim().hot(f);
-        self.saw(What::Stopped { stop, ok });
+        let stopped = self.sim().hot(f);
+        self.saw(What::Stopped { stop, ok: stopped.is_ok() });
+        self.refused("stop", &stopped);
+        (stop, stopped.is_ok())
+    }
+
+    /// Notes the error of `result`, that of `call`.
+    pub fn refused<T>(&self, call: &'static str, result: &Result<T, Error>) {
+        if let Err(error) = result {
+            self.saw(What::Refused { call, error: error.clone() });
+        }
     }
 
     pub async fn shutdown(self: &Arc<Self>, runtime: usize) {
-        let Some(harness) = self.harness(runtime) else { return };
+        if let Some(harness) = self.harness(runtime) {
+            self.shut_down(runtime, harness).await;
+        }
+    }
+
+    /// Shut down a harness that the clients dropped and something they began still uses.
+    pub async fn shutdown_used(self: &Arc<Self>, runtime: usize) {
+        if let Some(harness) = self.with(|w| w.runtimes[runtime].used.upgrade()) {
+            self.shut_down(runtime, harness).await;
+        }
+    }
+
+    async fn shut_down(self: &Arc<Self>, runtime: usize, harness: Arc<Owned>) {
         let stop = self.saw(What::Stopping { runtime, stop: Stopping::Shutdown });
-        self.sim().hot_async(harness.shutdown()).await;
+        // A waker or a destructor of the simulator's own may panic in it.
+        let _ = AssertUnwindSafe(self.sim().hot_async(harness.shutdown())).catch_unwind().await;
         self.saw(What::Stopped { stop, ok: true });
     }
 
@@ -590,6 +947,7 @@ impl World {
         quiet(|| match note {
             Note::None => None,
             Note::Text => Some(text_content(format!("note {}", self.number()))),
+            Note::TooDeep => Some(agent::deep_message().content),
             Note::Call => {
                 let id = format!("note {}", self.number());
                 let input = serde_json::json!({});
@@ -602,7 +960,13 @@ impl World {
     pub fn trace(&self) -> String {
         let w = self.lock();
         let mut trace = String::new();
-        for (i, seen) in w.seen.iter().enumerate() {
+        // Telemetry repeats what the lines before it say.
+        let shown = |seen: &Seen| match &seen.what {
+            What::Telemetry { event, .. } => matches!(**event, Event::DeliveryDropped(_)),
+            What::Streamed { .. } | What::Lagging { .. } => false,
+            _ => true,
+        };
+        for (i, seen) in w.seen.iter().enumerate().filter(|(_, seen)| shown(seen)) {
             let line = seen.what.line(&w);
             let _ = writeln!(trace, "{i:>4} {:>7}µs  {line}", seen.at);
         }
@@ -660,6 +1024,12 @@ impl State {
     pub fn name(&self, id: AgentId) -> String {
         let known = self.names.get(&id).cloned();
         known.unwrap_or_else(|| "nobody".into())
+    }
+
+    /// The token that the delivery `id` holds, if its sender knows its id.
+    pub fn token(&self, id: DeliveryId) -> &str {
+        let mut sent = self.accepted.values().flatten();
+        sent.find(|(sent, _)| *sent == id).map_or("what nobody sent", |(_, token)| token)
     }
 
     /// `text` with every id replaced by its name.
@@ -825,19 +1195,71 @@ impl What {
                 };
                 format!("policy  {} returns {result}, cause {cause:?}", name(agent))
             }
-            What::Session { agent, call } => format!("session {} {call}", name(agent)),
-            What::SessionEnded { agent, call, error } => match error {
+            What::Session { agent, call, .. } => format!("session {} {call}", name(agent)),
+            What::SessionEnded { agent, call, error, .. } => match error {
                 Some(error) => format!("session {} {call} failed: {error}", name(agent)),
                 None => format!("session {} {call} returned", name(agent)),
             },
-            What::SessionDropped { agent, call } => {
+            What::SessionDropped { agent, call, .. } => {
                 format!("session {} {call} dropped by the policy", name(agent))
             }
             What::ContextUpdate { agent } => format!("context {} updates", name(agent)),
-            What::ModelCall { agent, messages } => {
+            What::LayerStarted { agent, call } => {
+                format!("layer   {} call {call}", name(agent))
+            }
+            What::StreamFailed { agent } => format!("stream  {} yields an error", name(agent)),
+            What::Streamed { agent, text } => format!("stream  {}: {text:?}", name(agent)),
+            What::Invoked { agent, result, .. } => {
+                format!("invoke  by {}: {result:?}", name(agent))
+            }
+            What::Refused { call, error } => format!("refused {call}: {error}"),
+            What::Emitted { agent, error, .. } => match error {
+                Some(error) => format!("emit    by {} failed: {error}", name(agent)),
+                None => format!("emit    by {}", name(agent)),
+            },
+            What::Interrupted { stop, waiting, .. } => {
+                format!("interrupt #{stop} found the agent waiting: {waiting:?}")
+            }
+            What::Uncancelled { stop, settled, agents } => {
+                let agents: Vec<_> = agents.iter().map(name).collect();
+                let when = if *settled { "leaves" } else { "left" };
+                format!("cancel #{stop} {when} running: {agents:?}")
+            }
+            What::Joined { agent, result, .. } => match result {
+                Ok(answer) => format!("joined  {}: {}", name(agent), message(answer)),
+                Err(error) => format!("joined  {}: error: {error}", name(agent)),
+            },
+            What::Unjoined { agent } => format!("join    of {} would not return", name(agent)),
+            What::Telemetry { event: received, .. } => {
+                format!(
+                    "event   {}: {}",
+                    received.agent().map_or(String::new(), |a| name(&a)),
+                    event(received)
+                )
+            }
+            What::Noticed { event, .. } => {
+                let agent = event.agent().map_or(String::new(), |a| name(&a));
+                format!("notice  {agent}: its finish")
+            }
+            What::Unpolled { begun } => format!("what began since #{begun} is not polled"),
+            What::Polled { unpolled } => format!("what #{unpolled} says is polled again"),
+            What::Reserved { runtime, inbox } => {
+                format!("reserve {} in runtime {runtime}", name(inbox))
+            }
+            What::Looked { agent, history, turn, .. } => {
+                format!("look    {} is at turn {turn} with {}", name(agent), brief(history))
+            }
+            What::TestAgentDropped { agent, gone } => {
+                format!("the test agent {} is dropped, gone: {gone}", name(agent))
+            }
+            What::Discarded { agent, token } => format!("discard {token} by {}", name(agent)),
+            What::Lagging { runtime, events } => {
+                format!("a small subscription of runtime {runtime} yielded {} events", events.len())
+            }
+            What::ModelCall { agent, messages, .. } => {
                 format!("model   {} called with {}", name(agent), brief(messages))
             }
-            What::ToolStarted { agent, call, tool_use, invoked } => {
+            What::ToolStarted { agent, call, tool_use, invoked, .. } => {
                 let how = if *invoked { "invoked" } else { "called" };
                 format!("tool    {} {how}, tool use {tool_use:?}, call {call}", name(agent))
             }
@@ -852,34 +1274,61 @@ impl What {
                 let is = if *cancelled { "is" } else { "is NOT" };
                 format!("tool    {} call {call}'s token {is} cancelled", name(agent))
             }
+            What::Awaiting { agent, own, wait, .. } => {
+                let who = if *own { "policy" } else { "call" };
+                format!("await   {wait}: a {who} of {} waits for a delivery", name(agent))
+            }
+            What::Awaited { wait, result, .. } => {
+                format!("await   {wait} ended: {}", result.line(|()| "ok".into()))
+            }
+            What::Sleeping { sleep, micros } => format!("sleep   {sleep} for {micros}µs"),
+            What::Slept { sleep, over } => format!("sleep   {sleep} is over: {over}"),
+            What::Tried { agent, took } => format!("try     {} took one: {took}", name(agent)),
+            What::Parking { agent, call, park } => {
+                format!("park    {park} by {} in call {call:?}", name(agent))
+            }
+            What::ParkBegun { park } => format!("park    {park} waits"),
+            What::ParkOver { park } => format!("park    {park} has waited"),
+            What::ParkEnded { park, result } => {
+                format!("park    {park} ended: {}", result.line(|()| "ok".into()))
+            }
+            What::LetGo { token } => format!("let go  {token}, unanswered"),
+            What::TookTooDeep { agent, error, .. } => {
+                let error = error.as_ref().map(ToString::to_string);
+                format!("a value too deep by {}: {error:?}", name(agent))
+            }
             What::Recovering { agent } => format!("tool    {} recovers a call", name(agent)),
             What::Recovered { agent } => format!("tool    {} recovered a call", name(agent)),
-            What::Spawning { label, parent, lifetime, call } => {
+            What::Spawning { label, parent, lifetime, call, .. } => {
                 let by = parent.map_or("a client".into(), |p| name(&p));
                 let call = call.map_or(String::new(), |c| format!(" in call {c}"));
                 format!("spawn   {label} by {by}{call}, lifetime {lifetime:?}")
             }
+            What::Counted { live, .. } => format!("a start is told that {live} agents live"),
             What::Spawned { spawn, result } => {
                 format!("spawn #{spawn} returned: {}", result.line(name))
             }
-            What::Resuming { runtime, agent } => {
+            What::Resuming { runtime, agent, .. } => {
                 format!("resume  {} in runtime {runtime}", name(agent))
             }
             What::Resumed { resume, result } => {
                 format!("resume #{resume} returned: {}", result.line(|()| "ok".into()))
             }
-            What::Abandoned { agent, result } => {
+            What::Abandoning { runtime, agent } => {
+                format!("abandon {} in runtime {runtime}", name(agent))
+            }
+            What::Abandoned { agent, result, .. } => {
                 format!("abandon of {} returned: {}", name(agent), result.line(|()| "ok".into()))
             }
             What::Reachable { agent, reached } => {
                 format!("agent   {} reachable: {reached}", name(agent))
             }
-            What::Listed { agent, listed } => format!("agent   {} listed: {listed}", name(agent)),
             What::Stopping { runtime, stop } => match stop {
                 Stopping::Cancel(agent) => format!("cancel  {}", name(agent)),
-                Stopping::Interrupt(agent, note) => {
+                Stopping::Interrupt(agent, note, delivery) => {
                     let note = note.as_ref().map(|n| message(n));
-                    format!("interrupt {} with note {note:?}", name(agent))
+                    let of = delivery.map_or(String::new(), |d| format!(" serving {}", w.token(d)));
+                    format!("interrupt {}{of} with note {note:?}", name(agent))
                 }
                 Stopping::CloseInbox(agent) => format!("close the inbox of {}", name(agent)),
                 Stopping::Shutdown => format!("shutdown of runtime {runtime}"),
@@ -888,27 +1337,37 @@ impl What {
             What::Stopped { stop, ok } => {
                 format!("stop #{stop} returned{}", if *ok { "" } else { ": unreachable" })
             }
-            What::Sent { token, to, from } => {
+            What::Sending { token, to, from, .. } => {
                 format!("send    {token} from {} to {}", name(from), name(to))
             }
-            What::Requesting { token, to } => format!("request {token} to {}", name(to)),
+            What::Sent { token, id: Some(_) } => format!("send    {token} accepted"),
+            What::Sent { token, id: None } => format!("send    {token} refused"),
+            What::Requesting { token, to, from, .. } => {
+                format!("request {token} from {} to {}", name(from), name(to))
+            }
             What::Answered { token, result } => {
                 format!("request {token} ended: {}", result.line(Clone::clone))
             }
             What::Replied { token, ok } => {
                 format!("reply to {token} {}", if *ok { "accepted" } else { "refused" })
             }
-            What::Recorded { agent, ok: true } => format!("record  by {}", name(agent)),
+            What::Recording { agent, number } => {
+                format!("record  mark {number} by {} is asked for", name(agent))
+            }
+            What::Recorded { agent, ok: true, .. } => format!("record  by {}", name(agent)),
             What::Recorded { agent, .. } => format!("record  by {} failed", name(agent)),
-            What::Took { agent, token } => format!("took    {token} by {}", name(agent)),
+            What::Took { agent, token, .. } => format!("took    {token} by {}", name(agent)),
             What::Received { event: received, .. } => {
                 let agent = received.agent().map_or(String::new(), |a| name(&a));
                 format!("event   {agent}: {}", event(received))
             }
+            What::EndpointClosed { runtime } => {
+                format!("the clients' endpoint of runtime {runtime} closed")
+            }
             What::SubscriptionEnded { runtime } => {
                 format!("the subscription of runtime {runtime} ended")
             }
-            What::Quiet { runtime, unfinished, live } => format!(
+            What::Quiet { runtime, unfinished, live, .. } => format!(
                 "runtime {runtime} is quiet: {unfinished} tasks unfinished, {live} agents listed"
             ),
             What::Used { agent, model_calls, .. } => {
@@ -916,14 +1375,5 @@ impl What {
             }
             What::Phase(phase) => format!("──── {phase}"),
         }
-    }
-}
-
-/// How many of `events` an append that keeps `kept` has written.
-pub fn kept(kept: Kept, events: usize) -> usize {
-    match kept {
-        Kept::None => 0,
-        Kept::Part => events / 2,
-        Kept::All => events,
     }
 }

@@ -1,0 +1,85 @@
+{
+  "agents": [
+    {
+      "policy": "Chat",
+      "in_model": [
+        {
+          "FailAs": "ShutDown"
+        }
+      ]
+    },
+    {
+      "policy": "Chat",
+      "in_context": [
+        {
+          "FailAs": "Cancelled"
+        }
+      ]
+    },
+    {
+      "policy": "Chat",
+      "spawn_fails": "Journal"
+    },
+    {
+      "policy": {
+        "Moves": [
+          "Step"
+        ]
+      },
+      "replies": [
+        {
+          "calls": [
+            {
+              "acts": [
+                {
+                  "FailAs": "Cancelled"
+                }
+              ]
+            },
+            {
+              "acts": [
+                {
+                  "Invoke": [
+                    {
+                      "FailAs": "ShutDown"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Spawn": {
+          "agent": 1,
+          "lifetime": "detached"
+        }
+      }
+    ],
+    [
+      {
+        "Spawn": {
+          "agent": 2,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Spawn": {
+          "agent": 3,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ]
+}

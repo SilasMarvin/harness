@@ -1,0 +1,24 @@
+{
+  "agents": [
+    {
+      "policy": {"Moves": [{"Do": {"Spawn": {"agent": 1, "lifetime": "agent"}}}, {"Do": {"Wait": 100}}]}
+    },
+    {
+      "policy": {
+        "Moves": [{"Do": {"Spawn": {"agent": 2, "lifetime": "agent", "into": 0}}}, {"Do": {"Wait": 100}}]
+      }
+    },
+    {"policy": {"Moves": []}, "seed": "OrphanResult"},
+    {"policy": {"Moves": [{"Do": {"Wait": 100}}]}}
+  ],
+  "clients": [
+    [
+      {"Spawn": {"agent": 0, "lifetime": "detached"}},
+      {"Wait": 5},
+      {"Spawn": {"agent": 3, "lifetime": "detached", "into": 0}},
+      {"Cancel": {"Agent": 0}},
+      {"Wait": 10},
+      "Shutdown"
+    ]
+  ]
+}

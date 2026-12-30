@@ -134,7 +134,7 @@ as they stream.
 
 | Crate | What it is |
 |---|---|
-| [`harness-core`](crates/harness-core) | A runtime for LLM agents, extended through traits for providers, policies, tools, middleware and journals. |
+| [`harness-core`](crates/harness-core) | A runtime for LLM agents, extended through traits for providers, policies, tools, middleware and journals. An `Executor` decides what runs its tasks and timers. |
 | [`harness-kernel`](crates/harness-kernel) | One agent's history and ordering rules as a synchronous state machine without IO. Internal to harness-core. |
 | [`harness-policies`](crates/harness-policies) | Reference policies for harness-core: the Chat, StructuredOutput, Service and Collaborative control loops. |
 | [`harness-middleware`](crates/harness-middleware) | Reference middleware for harness-core: Budget, TurnLimit, TurnWarning, Retry, Summarize, LowerBlocks and SchemaValidation. |
@@ -147,6 +147,7 @@ as they stream.
 | [`harness-journal-jsonl`](crates/harness-journal-jsonl) | A durable harness-core journal in one JSONL file, held by one process at a time. |
 | [`harness-journal-sqlite`](crates/harness-journal-sqlite) | A durable harness-core journal in SQLite that several processes can share and consumers can follow. |
 | [`harness-testing`](crates/harness-testing) | Test support for code built on harness-core: a scripted provider, an in-memory journal, test tools and subscription helpers. |
+| [`harness-sim`](crates/harness-sim) | A deterministic simulator that runs harness-core agents under injected faults and checks what they leave behind. |
 
 ## Examples
 

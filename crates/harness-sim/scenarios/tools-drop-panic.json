@@ -1,0 +1,38 @@
+{
+  "faults": {
+    "Listed": {
+      "append a1 0": "Down"
+    }
+  },
+  "agents": [
+    {
+      "policy": {
+        "Moves": []
+      },
+      "tools_dropped": [
+        "Panic"
+      ]
+    },
+    {
+      "policy": {
+        "Moves": []
+      }
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 1,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ]
+}

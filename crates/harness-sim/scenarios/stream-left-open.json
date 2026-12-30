@@ -1,0 +1,26 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          "Step"
+        ]
+      }
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ],
+  "faults": {
+    "Listed": {
+      "reply a0 0": "LeftOpen"
+    }
+  }
+}

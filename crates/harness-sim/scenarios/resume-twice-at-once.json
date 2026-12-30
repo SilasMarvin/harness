@@ -1,0 +1,36 @@
+{
+  "schedule": {
+    "seed": 16164198880059820826,
+    "order": "Priority",
+    "preempt": 0.001,
+    "preempt_hot": 0.0,
+    "at": []
+  },
+  "agents": [
+    {
+      "policy": "Chat"
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Resume": {
+          "agent": 0
+        }
+      }
+    ],
+    [
+      {
+        "Resume": {
+          "agent": 0
+        }
+      }
+    ]
+  ]
+}

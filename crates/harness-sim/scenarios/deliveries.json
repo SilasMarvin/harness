@@ -1,0 +1,10 @@
+{
+  "agents": [
+    {"policy": {"Moves": [{"Discard": 50}, {"Do": {"Wait": 10}}, {"Receive": 50}, {"Receive": 50}, {"Receive": 50}, {"Do": "Record"}]}}
+  ],
+  "clients": [
+    [{"Spawn": {"agent": 0, "lifetime": "detached"}}, {"Request": {"to": {"Agent": 0}, "wait": 100}},
+     {"Send": {"Agent": 0}}, {"Request": {"to": {"Agent": 0}, "wait": 5}}, {"Send": {"Agent": 0}},
+     {"CloseInbox": {"Agent": 0}}, {"Send": {"Agent": 0}}]
+  ]
+}

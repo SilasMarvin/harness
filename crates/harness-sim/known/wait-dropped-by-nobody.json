@@ -1,0 +1,54 @@
+{
+  "schedule": {
+    "seed": 0,
+    "order": "Fifo",
+    "preempt": 0.03,
+    "preempt_hot": 0.05,
+    "at": []
+  },
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Do": {
+              "Background": [
+                {
+                  "AwaitDelivery": 0
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Interrupt": {
+          "to": {
+            "Agent": 0
+          },
+          "note": "Text"
+        }
+      },
+      {
+        "CloseInbox": {
+          "Agent": 0
+        }
+      }
+    ],
+    [
+      {
+        "Wait": 20
+      }
+    ]
+  ]
+}

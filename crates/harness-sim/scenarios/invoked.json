@@ -1,0 +1,8 @@
+{
+  "agents": [
+    {"policy": {"Moves": ["Step", {"Do": {"Invoke": [{"Spawn": {"agent": 1, "lifetime": "call"}}, {"Wait": 5}]}}, "Step"]},
+     "replies": [{"calls": [{"acts": [{"Invoke": [{"Spawn": {"agent": 1, "lifetime": "call"}}, {"Wait": 5}]}, {"Wait": 5}]}]}]},
+    {"policy": "Chat", "replies": [{"wait": 50}]}
+  ],
+  "clients": [[{"Spawn": {"agent": 0, "lifetime": "detached"}}]]
+}

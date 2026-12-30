@@ -15,6 +15,7 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
@@ -92,6 +93,9 @@ pub enum End {
     Stuck,
     /// It polled more than any correct run does.
     Livelock,
+    /// Every running poll waits for a lock that one of them holds: the only one, for its own, or
+    /// several for each other's.
+    Deadlock { alone: bool },
 }
 
 type TaskId = u32;
@@ -119,8 +123,6 @@ struct State {
     ready: BTreeMap<TaskId, u64>,
     wakes: u64,
     suspended: Vec<Suspended>,
-    /// Whether a lane runs [`Inner::watch`].
-    watched: bool,
     /// How often in a row every poll was found blocked.
     fruitless: u32,
     /// The next task to poll, when a preemption has picked it.
@@ -154,6 +156,9 @@ struct Inner {
     /// Which lane holds the baton, and how often the baton has moved.
     holder: Mutex<Option<Arc<Lane>>>,
     moves: AtomicU64,
+    /// No lane will run again.
+    over: Mutex<bool>,
+    ended: Condvar,
     /// Scheduling points passed.
     points: AtomicU64,
 }
@@ -177,12 +182,18 @@ struct Polling {
     /// Scheduling points passed in this poll, by class.
     passed: [Cell<u16>; CLASSES],
     hot: Cell<bool>,
+    /// The waker it polls with now must not reach the simulator's own code.
+    hostile: Cell<bool>,
+    /// The runtime runs where it cannot spawn.
+    outside: Cell<bool>,
     /// Above 0 while no scheduling point counts.
     quiet: Cell<u32>,
 }
 
 const CLASSES: usize = 64;
 const MAX_SUSPENDED: usize = 3;
+/// How often in a row every poll is found blocked in a deadlock.
+const FRUITLESS: u32 = 100;
 const MAX_POLLS: u64 = 60_000;
 
 thread_local! {
@@ -285,12 +296,40 @@ pub fn quiet<T>(f: impl FnOnce() -> T) -> T {
     if polling.is_null() {
         return f();
     }
+    struct Quiet<'a>(&'a Cell<u32>);
+    impl Drop for Quiet<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() - 1);
+        }
+    }
     // SAFETY: as in `pass`.
-    let count = unsafe { &(*polling).quiet };
-    count.set(count.get() + 1);
-    let result = f();
-    count.set(count.get() - 1);
-    result
+    let quiet = Quiet(unsafe { &(*polling).quiet });
+    quiet.0.set(quiet.0.get() + 1);
+    f()
+}
+
+/// Runs `f` with `mark` of the current poll set, and then as it was, also after a panic.
+fn marked<T>(mark: impl FnOnce(&Polling) -> &Cell<bool>, f: impl FnOnce() -> T) -> T {
+    struct Marked<'a>(&'a Cell<bool>, bool);
+    impl Drop for Marked<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let polling = POLLING.get();
+    if polling.is_null() {
+        return f();
+    }
+    // SAFETY: as in `pass`.
+    let mark = mark(unsafe { &*polling });
+    let _marked = Marked(mark, mark.replace(true));
+    f()
+}
+
+fn is_marked(mark: impl FnOnce(&Polling) -> &Cell<bool>) -> bool {
+    let polling = POLLING.get();
+    // SAFETY: as in `pass`.
+    !polling.is_null() && mark(unsafe { &*polling }).get()
 }
 
 impl Sim {
@@ -304,7 +343,6 @@ impl Sim {
                 ready: BTreeMap::new(),
                 wakes: 0,
                 suspended: Vec::new(),
-                watched: false,
                 fruitless: 0,
                 picked: None,
                 idle: Vec::new(),
@@ -325,12 +363,15 @@ impl Sim {
             blocked: AtomicBool::new(false),
             holder: Mutex::new(None),
             moves: AtomicU64::new(0),
+            over: Mutex::new(false),
+            ended: Condvar::new(),
             points: AtomicU64::new(0),
         }))
     }
 
     /// Runs `main`, and every task spawned meanwhile, until `main` completes or the run ends some
-    /// other way. Every task left is then dropped.
+    /// other way. Every task left is then dropped, unless it ended in a deadlock: the lanes that
+    /// wait for a lock then stay, and so does every task.
     ///
     /// One run at a time does so in a process: libraries keep locks all of its threads share, and a
     /// lane that waits for one another run holds looks blocked.
@@ -344,7 +385,14 @@ impl Sim {
         });
         let lane = self.0.lane(&mut self.0.state());
         self.0.hand_to(&lane);
-        // The first lane returns only once the run has ended, when no other can start.
+        let inner = self.0.clone();
+        let watcher = std::thread::spawn(move || inner.watch());
+        self.0.wait_over(Duration::MAX);
+        watcher.join().expect("the watcher only looks");
+        if let Some(end @ End::Deadlock { .. }) = self.0.state().end.clone() {
+            return end;
+        }
+        // Every other lane is idle, or returns.
         loop {
             let Some(thread) = self.0.state().threads.pop() else { break };
             thread.join().expect("a lane catches what its polls panic with");
@@ -441,16 +489,17 @@ impl Sim {
 
     /// Runs `f`, an operation another thread of the program makes, where preemption is likelier.
     pub fn hot<T>(&self, f: impl FnOnce() -> T) -> T {
-        let polling = POLLING.get();
-        if polling.is_null() {
-            return f();
-        }
-        // SAFETY: as in `pass`.
-        let hot = unsafe { &(*polling).hot };
-        let was = hot.replace(true);
-        let result = f();
-        hot.set(was);
-        result
+        marked(|polling| &polling.hot, f)
+    }
+
+    /// Runs `f`, a poll with a waker that is not the scheduler's. No [`Timer`] keeps that.
+    pub fn hostile<T>(&self, f: impl FnOnce() -> T) -> T {
+        marked(|polling| &polling.hostile, f)
+    }
+
+    /// Runs `f` where the executor cannot spawn.
+    pub fn outside<T>(&self, f: impl FnOnce() -> T) -> T {
+        marked(|polling| &polling.outside, f)
     }
 
     /// [`hot`](Self::hot) for each poll of `future`.
@@ -462,7 +511,13 @@ impl Sim {
 
 impl harness_core::Executor for Sim {
     fn spawn(&self, task: BoxFuture<'static, ()>) {
-        quiet(|| self.start(true, task));
+        quiet(|| {
+            if is_marked(|polling| &polling.outside) {
+                let what = "the runtime spawned a task where its executor cannot".into();
+                self.0.state().panics.push(what);
+            }
+            self.start(true, task);
+        });
         pass(Point::Spawn);
     }
 
@@ -490,7 +545,7 @@ impl Future for Timer {
             if state.now >= self.deadline {
                 return Poll::Ready(());
             }
-            if self.deadline < u64::MAX {
+            if self.deadline < u64::MAX && !is_marked(|polling| &polling.hostile) {
                 let key = self.registered.unwrap_or_else(|| {
                     state.registered += 1;
                     (self.deadline, state.registered)
@@ -630,6 +685,7 @@ impl Inner {
                     *self.holder.lock().unwrap() = None;
                     let idle = std::mem::take(&mut self.state().idle);
                     idle.iter().for_each(|lane| lane.give());
+                    self.set_over();
                     return;
                 }
             }
@@ -690,6 +746,8 @@ impl Inner {
             poll: self.state().polls,
             passed: [const { Cell::new(0) }; CLASSES],
             hot: Cell::new(false),
+            hostile: Cell::new(false),
+            outside: Cell::new(false),
             quiet: Cell::new(0),
         };
         let waker = waker(self.clone(), id);
@@ -806,46 +864,50 @@ impl Inner {
         // released since.
         let to = state.suspended.iter().position(|s| !s.blocked).unwrap_or_else(|| {
             state.fruitless += 1;
-            if state.suspended.is_empty() || state.fruitless > 1_000 {
-                let suspended = state.suspended.iter().map(|s| (s.task, s.blocked));
-                eprintln!(
-                    "deadlock: every running poll waits for a lock another holds\n\
-                     seed {} end {:?} polls {} rotations {} suspended {:?}",
-                    self.schedule.seed,
-                    state.end,
-                    state.polls,
-                    state.fruitless,
-                    suspended.collect::<Vec<_>>(),
-                );
-                std::process::abort();
-            }
             0
         });
+        if state.suspended.is_empty() || state.fruitless > FRUITLESS {
+            // Even one that began as the run ended.
+            state.end = Some(End::Deadlock { alone: state.suspended.is_empty() });
+            drop(state);
+            self.ending.store(true, Ordering::SeqCst);
+            self.set_over();
+            return true;
+        }
         let Next::Resume(to) = state.resume(to) else { unreachable!() };
         // The task is known only for its priority, which a blocked poll does not use.
         state.suspended.push(Suspended { lane: holder, task: 0, blocked: true });
         self.blocked.store(true, Ordering::SeqCst);
-        if !std::mem::replace(&mut state.watched, true) {
-            let sim = self.handle();
-            std::thread::spawn(move || sim.watch());
-        }
         drop(state);
         self.hand_to(&to);
         true
     }
 
-    /// Watches the lane holding the baton for as long as some poll is blocked. The suspended lanes
-    /// do too, but there may be none that is not itself blocked.
+    /// Watches the lane holding the baton until the run is over. The suspended lanes do too, but
+    /// there may be none that is not itself blocked.
     fn watch(&self) {
-        loop {
-            std::thread::sleep(Duration::from_micros(100));
+        let pause = || match self.blocked.load(Ordering::SeqCst) {
+            true => Duration::from_micros(100),
+            false => Duration::from_millis(2),
+        };
+        while !self.wait_over(pause()) {
             self.unblock();
-            let mut state = self.state();
-            if !state.suspended.iter().any(|s| s.blocked) {
-                state.watched = false;
-                return;
-            }
         }
+    }
+
+    fn set_over(&self) {
+        *self.over.lock().unwrap() = true;
+        self.ended.notify_all();
+    }
+
+    /// Waits until the run is over, for up to `patience`. Whether it is.
+    fn wait_over(&self, patience: Duration) -> bool {
+        let over = self.over.lock().unwrap();
+        let going = |over: &mut bool| !*over;
+        if patience == Duration::MAX {
+            return *self.ended.wait_while(over, going).unwrap();
+        }
+        *self.ended.wait_timeout_while(over, patience, going).unwrap().0
     }
 
     /// The `Arc` that `self`, which runs a poll, is in.
@@ -1059,6 +1121,39 @@ mod tests {
             assert_eq!(steps.load(Ordering::SeqCst), 5);
         });
         assert_eq!((end, sim.panics(), done.load(Ordering::SeqCst)), (End::Done, Vec::new(), 5));
+    }
+
+    #[test]
+    fn a_poll_that_waits_for_its_own_lock_is_a_deadlock() {
+        let sim = Sim::new(Schedule::fifo(), 0);
+        let end = sim.run(async {
+            let lock = Mutex::new(());
+            let _held = lock.lock().unwrap();
+            drop(lock.lock().unwrap());
+        });
+        assert_eq!(end, End::Deadlock { alone: true });
+    }
+
+    #[test]
+    fn polls_that_wait_for_each_others_locks_are_a_deadlock() {
+        let ends = (0..20).map(|seed| {
+            let sim = Sim::new(schedule(seed, Order::Uniform, 0.3), 0);
+            let s = sim.clone();
+            sim.run(async move {
+                let locks = Arc::new([const { Mutex::new(()) }; 2]);
+                for (first, second) in [(0, 1), (1, 0)] {
+                    let locks = locks.clone();
+                    s.spawn_task(async move {
+                        let _first = locks[first].lock().unwrap();
+                        drop(std::hint::black_box(Box::new([0_u8; 24])));
+                        drop(locks[second].lock().unwrap());
+                    });
+                }
+                s.settled().await;
+            })
+        });
+        let ends: Vec<End> = ends.collect();
+        assert!(ends.contains(&End::Done) && ends.contains(&End::Deadlock { alone: false }));
     }
 
     #[test]
