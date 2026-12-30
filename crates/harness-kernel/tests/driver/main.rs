@@ -252,6 +252,26 @@ async fn a_parked_call_survives_a_shutdown_and_a_resume() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn one_of_two_starts_from_the_same_journal_is_refused() {
+    let journal = Journal::new(TICK);
+    for (error, spawns) in [(Error::AlreadyJournaled, 1), (Error::Stale, 2)] {
+        let start = || {
+            let policy = |mut s: Session| async move {
+                s.call("", model(&[], "done")).await.unwrap();
+            };
+            Agent::start(journal.clone(), true, slow(), vec![user("go")], policy)
+        };
+        let (first, second) = tokio::join!(start(), start());
+        first.unwrap().join().await;
+        assert_eq!(second.err(), Some(error));
+        let entries = journal.entries();
+        let spawned = entries.iter().filter(|e| matches!(e, Entry::Spawned { .. })).count();
+        assert_eq!((spawned, entries.len()), (spawns, spawns * 4));
+        check(&journal);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_failed_write_ends_every_operation() {
     let mut journal = Journal::new(TICK);
     // After the spawn and the reply, the first result.

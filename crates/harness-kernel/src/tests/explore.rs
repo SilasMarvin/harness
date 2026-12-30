@@ -239,7 +239,7 @@ fn resumes() {
             for seed in [vec![], vec![user()]] {
                 let mut world = World::new(keep);
                 let journal = journal.clone();
-                play(&mut world, [Input::Resume { op: 1, first: 7, journal, seed }]);
+                play(&mut world, [Input::Resume { op: 1, journal, seed }]);
                 explore("resume", &world, menu, 6);
             }
         }

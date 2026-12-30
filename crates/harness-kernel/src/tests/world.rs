@@ -75,9 +75,10 @@ pub struct World {
     /// Calls that returned a result not yet durable.
     owed: Vec<(u64, u64)>,
     pub recovering: Vec<u64>,
-    pub reread: bool,
-    /// The journal was shown not to have changed, for a resume.
-    current: bool,
+    /// The spawn of a resume is durable.
+    claimed: bool,
+    /// The journal refused the spawn.
+    refused: bool,
     pub resumed: bool,
     pub children: bool,
     children_closed: bool,
@@ -121,8 +122,8 @@ impl World {
             calls: Vec::new(),
             owed: Vec::new(),
             recovering: Vec::new(),
-            reread: false,
-            current: false,
+            claimed: false,
+            refused: false,
             resumed: false,
             children: false,
             children_closed: false,
@@ -243,6 +244,17 @@ impl World {
         self.stop.is_none() && !self.failed && !self.returned && !self.over
     }
 
+    /// The run starts from `journal`. What was asked before counts from there.
+    fn find(&mut self, journal: Vec<Entry>) {
+        self.found = journal.len();
+        self.journal = journal;
+        let (reports, entries) = (self.reports(), self.found);
+        for asked in self.asked.values_mut() {
+            asked.reports = reports;
+            asked.entries = entries;
+        }
+    }
+
     /// Note what `input` means, before the kernel sees it.
     fn expect(&mut self, input: &Input) -> Expected {
         let (reports, entries) = (self.reports(), self.journal.len());
@@ -258,9 +270,8 @@ impl World {
                 self.ticket = *op;
                 if self.state.phase() == Phase::New {
                     // An earlier resume may have been refused.
-                    self.journal.clear();
-                    self.found = 0;
                     self.resumed = false;
+                    self.find(Vec::new());
                 }
                 return ask(Want::Start(seed.clone()));
             }
@@ -270,22 +281,10 @@ impl World {
                     && self.stop.is_none()
                     && first_fault_read(journal).is_none()
                 {
-                    self.journal = journal.clone();
-                    self.found = journal.len();
                     self.resumed = true;
+                    self.find(journal.clone());
                 }
                 return ask(Want::Start(seed.clone()));
-            }
-            Input::Reread(seen) => {
-                nothing = !self.reread;
-                if self.reread {
-                    self.reread = false;
-                    self.current = seen.is_some_and(|s| s.first == 7 && s.later == 1);
-                    if !self.current {
-                        self.pending.clear();
-                        self.marks.clear();
-                    }
-                }
             }
             Input::Recovered(call) => {
                 nothing = !self.recovering.contains(call);
@@ -403,9 +402,12 @@ impl World {
                             }
                             let reply = matches!(item.entry, Entry::Message { reply: true, .. });
                             self.replied |= reply && item.source == Source::Given(self.last);
+                            self.claimed |= item.entry == Entry::Spawned { resumed: true };
                             self.journal.push(item.entry);
                         }
                     } else {
+                        let spawns = items.iter().any(|i| matches!(i.entry, Entry::Spawned { .. }));
+                        self.refused = *written == Written::Refused && spawns;
                         self.failed = true;
                         self.pending.clear();
                         self.marks.clear();
@@ -455,6 +457,7 @@ impl World {
             Effect::Write(items) => {
                 ensure!(self.writing.is_none(), "a write while one is unacknowledged");
                 ensure!(!self.finishing, "a write after the finish");
+                ensure!(!self.refused, "a write after a refused spawn");
                 ensure!(!items.is_empty(), "an empty write");
                 let last = items.last().map(|i| &i.entry);
                 self.finishing = matches!(last, Some(Entry::Finished { .. }));
@@ -462,9 +465,9 @@ impl World {
                     let alone = items.len() == 1 && self.finishing;
                     ensure!(alone, "{items:?} after a failed write");
                 }
-                if self.resumed && !self.current {
+                if self.resumed && !self.claimed {
                     let spawn = matches!(items[..], [Item { entry: Entry::Spawned { .. }, .. }]);
-                    ensure!(spawn, "{items:?} before the journal was shown to be unchanged");
+                    ensure!(spawn, "{items:?} before the spawn was durable");
                 }
                 self.check_items(items)?;
                 for item in items {
@@ -492,12 +495,8 @@ impl World {
                 self.delivered += 1;
                 ensure!(*n == self.delivered, "delivery {n}, not {}", self.delivered);
             }
-            Effect::Reread => {
-                ensure!(self.resumed && !self.current, "a reread out of place");
-                self.reread = true;
-            }
             Effect::Recover(call) => {
-                ensure!(self.current && self.stop.is_none(), "a recovery out of place");
+                ensure!(self.claimed && self.stop.is_none(), "a recovery out of place");
                 let now = view(&self.journal);
                 ensure!(now.open.contains(call), "recovering {call}, which is not open");
                 ensure!(!(self.keep && now.parked.contains(call)), "recovering a parked call");
@@ -572,9 +571,12 @@ impl World {
                 let last = self.journal.last();
                 let finished = self.finishing && matches!(last, Some(Entry::Finished { .. }));
                 ensure!(*journaled == finished, "over, journaled: {journaled}");
-                let claimed = self.resumed && !self.current;
-                let refused = self.journal.is_empty() && self.failed && !self.finishing;
-                ensure!(finished || self.finishing || claimed || refused, "over without a finish");
+                let unclaimed = self.resumed && !self.claimed;
+                let refused = self.refused;
+                ensure!(
+                    finished || self.finishing || unclaimed || refused,
+                    "over without a finish"
+                );
                 self.over = true;
             }
         }
@@ -670,8 +672,7 @@ impl World {
         let durable = !self.failed;
         match (&asked.want, reply) {
             (_, Err(Error::Journal)) => {
-                let unread = matches!(asked.want, Want::Start(_)) && self.resumed && !self.current;
-                ensure!(self.failed || unread, "a journal error without one: {asked:?}");
+                ensure!(self.failed && !self.refused, "a journal error without one: {asked:?}");
             }
             (_, Err(Error::Dropped)) => {}
             (Want::Interrupt, Ok(Outcome::Reported)) => {
@@ -797,12 +798,15 @@ impl World {
                 ensure!(now.messages.ends_with(seed), "started without its seed");
                 ensure!(self.journal.len() > self.found, "started before its spawn was durable");
                 ensure!(self.running(), "started and does not run");
-                ensure!(!self.resumed || self.current, "a resume that did not reread");
+                ensure!(!self.resumed || self.claimed, "a resume whose spawn is not durable");
             }
             (Want::Start(_), Err(Error::Stale)) => {
-                ensure!(self.resumed && !self.current, "stale");
+                ensure!(self.resumed && self.refused, "stale");
             }
-            (Want::Start(_), Err(Error::Invalid(_) | Error::Closed | Error::AlreadyJournaled)) => {}
+            (Want::Start(_), Err(Error::AlreadyJournaled)) => {
+                ensure!(!self.resumed && self.refused, "already journaled");
+            }
+            (Want::Start(_), Err(Error::Invalid(_) | Error::Closed)) => {}
             (want, reply) => return Err(format!("{want:?} answered {reply:?}")),
         }
         Ok(())
@@ -870,9 +874,6 @@ impl World {
     fn obligation(&self, kind: usize) -> Option<Input> {
         if self.writing.is_some() {
             return Some(Input::Written(Written::Durable));
-        }
-        if self.reread {
-            return Some(Input::Reread(Some(Reread { first: 7, later: 1 })));
         }
         if let Some(call) = self.recovering.first() {
             return Some(Input::Recovered(*call));
@@ -948,7 +949,7 @@ impl World {
                 ending.settle(kind)?;
             }
             ensure!(!started || ending.over, "stopped for {stop:?}, it never ends");
-            if ending.over && !ending.failed && (!ending.resumed || ending.current) {
+            if ending.over && !ending.failed && !ending.refused {
                 let last = ending.journal.last();
                 ensure!(matches!(last, Some(Entry::Finished { .. })), "its last entry is {last:?}");
             }

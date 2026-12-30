@@ -2,7 +2,6 @@
 
 use super::Op;
 use super::Phase;
-use super::Stage;
 use super::State;
 use super::Then;
 use super::Write;
@@ -104,12 +103,7 @@ impl State {
         self.history = writing.after;
         match writing.then {
             Then::Spawned { op } | Then::Resumed { op } => self.run(op, out),
-            Then::Claimed { .. } => {
-                if let Some(resume) = &mut self.resume {
-                    resume.stage = Stage::Rereading;
-                    out.push(Effect::Reread);
-                }
-            }
+            Then::Claimed { .. } => self.claimed(out),
             Then::Done { op, reply, landed } => {
                 let landed = landed && !self.history.open().is_empty();
                 if self.dropped && landed {
@@ -154,16 +148,22 @@ impl State {
 
     pub(super) fn write_failed(&mut self, refused: bool, out: &mut Vec<Effect>) {
         let Some(writing) = self.writing.take() else { return };
-        if refused && let Then::Spawned { op } = writing.then {
-            tell(out, op, Err(Error::AlreadyJournaled));
+        let refusal = match writing.then {
+            Then::Spawned { op } if refused => Some((op, Error::AlreadyJournaled)),
+            Then::Claimed { op } if refused => Some((op, Error::Stale)),
+            _ => None,
+        };
+        if let Some((op, error)) = refusal {
+            tell(out, op, Err(error));
             self.over(false, out);
         } else {
             self.lose(writing.then, out);
         }
     }
 
-    /// A write failed. The journal may no longer match the history, so nothing more is written but
-    /// the finish, and not even that for a resume that has not shown the agent to be its own.
+    /// A write failed, and may be durable nevertheless. The journal may not match the history, so
+    /// nothing more is written but the finish, and not even that for a resume whose spawn may not
+    /// be durable: the agent may be another's.
     pub(super) fn lose(&mut self, then: Then, out: &mut Vec<Effect>) {
         self.failed = true;
         match then {

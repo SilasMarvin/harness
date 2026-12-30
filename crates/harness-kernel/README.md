@@ -21,7 +21,7 @@ sends `Input::Drop`.
 | To implement | The driver |
 |---|---|
 | Spawn | sends `Spawn` from a task the runtime owns, and starts the policy on the reply |
-| Resume | reads the journal and sends `Resume`; answers `Reread` with a second read, and each `Recover` once the tool has recovered or given up |
+| Resume | reads the journal and sends `Resume`; appends the first `Write` as a claim, see below; answers each `Recover` once the tool has recovered or given up |
 | `push`, `checkpoint_context` | sends `Begin` and awaits the reply |
 | `build_request`, `call`, `sample` | sends `Begin`; on `Run`, runs the middleware chain in the same future until it ends or `Abort` stops it; sends `ContextEnded` or `ModelEnded` and awaits the reply |
 | `dispatch` | sends `Begin` and awaits the reply, while each `StartCall` runs as a task and ends with `CallEnded` |
@@ -35,8 +35,15 @@ sends `Input::Drop`.
 | The policy's end | sends `Returned`, also after a panic |
 | Sub-agents | stops them on `Stopped`, `Abort`, `AbortCall` and `CloseChildren`, each with the cause given; ends a call only after its sub-agents, and answers `CloseChildren` only after all of them |
 
+The spawn that a resume writes is a claim on the agent. The driver appends it with the sequence
+number of the last record it read, and the journal refuses it, appending nothing, if the agent's
+newest record is by then another. The check and the append are one step for the journal, as they are
+for the spawn of a new agent, which the journal refuses if it holds any record of the agent. The
+driver answers either refusal with `Written::Refused`. The kernel cannot tell whether the number was
+given: without it, two resumes of one agent both run.
+
 What stays with the driver is what the kernel cannot see: that every `Write` reaches the journal
-whole and in order, that whatever it is told to stop ends, that ids are unique among agents and to
+whole or not at all, and in order, that whatever it is told to stop ends, that ids are unique among agents and to
 one runtime, and the replies to requests between agents.
 
 ## What always holds
@@ -53,7 +60,9 @@ The history:
 Writes:
 
 - At most one is unacknowledged, and they are made in the order they were asked for.
-- After a failed one, nothing is written but the finish. After a finish, nothing is.
+- A failed one may be durable nevertheless, and then whole. After it, nothing is written but the
+  finish, and not even that if it was the claim of a resume.
+- After a refused spawn or claim nothing is written, and after a finish nothing is.
 - A reply that says something is done comes after the write that makes it durable.
 
 Operations:
@@ -80,8 +89,8 @@ Stops and interrupts:
 
 The end:
 
-- An agent whose spawn was asked for ends with `Finished`, unless the journal already held one with
-  its id or refuses the write. A resume does once it has seen that nobody else wrote to the journal.
+- An agent whose spawn was asked for ends with `Finished`, unless the journal refuses the spawn or
+  fails the finish. A resumed one does once its claim is durable.
 - `Finished` follows the end of the policy, of its calls and of its sub-agents, and carries the
   recorded cause.
 - Nothing waits for more than the acknowledgements the kernel asked for: once they arrive, every

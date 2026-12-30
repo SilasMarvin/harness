@@ -20,7 +20,6 @@ use crate::io::Effect;
 use crate::io::Error;
 use crate::io::Item;
 use crate::io::Outcome;
-use crate::io::Reread;
 use crate::io::Source;
 use crate::rules::Entry;
 use crate::rules::History;
@@ -47,7 +46,6 @@ impl State {
     pub(super) fn start_resume(
         &mut self,
         op: Ticket,
-        first: u64,
         journal: &[Entry],
         seed: Vec<Message>,
         out: &mut Vec<Effect>,
@@ -60,7 +58,7 @@ impl State {
             tell(out, op, Err(Error::Stopped(cause)));
             return;
         }
-        match self.plan_resume(op, first, journal, seed) {
+        match self.plan_resume(op, journal, seed) {
             Ok((history, resume)) => {
                 self.phase = Phase::Starting;
                 self.history = history;
@@ -76,7 +74,6 @@ impl State {
     pub(super) fn plan_resume(
         &self,
         op: Ticket,
-        first: u64,
         journal: &[Entry],
         seed: Vec<Message>,
     ) -> Result<(History, Resume), Invalid> {
@@ -95,33 +92,21 @@ impl State {
         }
         check_all(&answered, &seed)?;
         let stage = Stage::Claiming;
-        let resume = Resume { op, first, seed, stage, answer, recovering: Vec::new() };
+        let resume = Resume { op, seed, stage, answer, recovering: Vec::new() };
         Ok((history, resume))
     }
 
-    pub(super) fn reread(&mut self, reread: Option<Reread>, out: &mut Vec<Effect>) {
+    /// The spawn is durable, so nobody else has moved the agent on. Recover the results of the
+    /// calls to answer, unless the agent is stopped.
+    pub(super) fn claimed(&mut self, out: &mut Vec<Effect>) {
         let Some(resume) = &mut self.resume else { return };
-        if resume.stage != Stage::Rereading {
-            return;
-        }
-        let op = resume.op;
-        let error = match reread {
-            None => Error::Journal,
-            // The one later record is this resume's spawn.
-            Some(reread) if reread.first == resume.first && reread.later == 1 => {
-                resume.stage = Stage::Recovering;
-                if self.stop.is_none() {
-                    for call in resume.answer.iter() {
-                        out.push(Effect::Recover(*call));
-                    }
-                    resume.recovering = resume.answer.clone();
-                }
-                return;
+        resume.stage = Stage::Recovering;
+        if self.stop.is_none() {
+            for call in resume.answer.iter() {
+                out.push(Effect::Recover(*call));
             }
-            Some(_) => Error::Stale,
-        };
-        tell(out, op, Err(error));
-        self.over(false, out);
+            resume.recovering = resume.answer.clone();
+        }
     }
 
     pub(super) fn recovered(&mut self, call: CallId) {

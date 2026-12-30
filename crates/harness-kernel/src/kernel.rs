@@ -126,7 +126,6 @@ enum Op {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Resume {
     op: Ticket,
-    first: u64,
     seed: Vec<Message>,
     stage: Stage,
     /// The calls to answer.
@@ -140,8 +139,6 @@ struct Resume {
 enum Stage {
     /// Its spawn is being journaled.
     Claiming,
-    /// The journal is being read again.
-    Rereading,
     /// Tools are recovering results.
     Recovering,
     /// The results and the seed are being journaled.
@@ -344,10 +341,7 @@ impl State {
     fn take(&mut self, input: Input, out: &mut Vec<Effect>) {
         match input {
             Input::Spawn { op, seed } => self.spawn(op, seed, out),
-            Input::Resume { op, first, journal, seed } => {
-                self.start_resume(op, first, &journal, seed, out)
-            }
-            Input::Reread(reread) => self.reread(reread, out),
+            Input::Resume { op, journal, seed } => self.start_resume(op, &journal, seed, out),
             Input::Recovered(call) => self.recovered(call),
             Input::Begin { op, request } => {
                 if self.phase == Phase::Running {
@@ -382,7 +376,7 @@ impl State {
             Input::Stop(cause) => self.stopped(cause, out),
             Input::Written(Written::Durable) => self.durable(out),
             Input::Written(Written::Failed) => self.write_failed(false, out),
-            Input::Written(Written::AlreadyJournaled) => self.write_failed(true, out),
+            Input::Written(Written::Refused) => self.write_failed(true, out),
             Input::Returned => self.returned(out),
             Input::ChildrenClosed => {
                 if self.phase == Phase::Finishing {

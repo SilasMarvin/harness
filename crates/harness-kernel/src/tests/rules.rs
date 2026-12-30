@@ -1,4 +1,4 @@
-//! `History` and `replay` against the rules in `super::history`, over every short journal.
+//! `History` and `replay` against the rules in `common::history`, over every short journal.
 
 use super::history::first_fault;
 use super::history::first_fault_read;

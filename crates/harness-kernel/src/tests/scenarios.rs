@@ -200,10 +200,10 @@ fn a_failed_write_stops_the_calls_and_leaves_only_the_finish() {
 }
 
 #[test]
-fn a_spawn_that_may_be_durable_in_part_is_finished_and_a_taken_id_is_not() {
+fn a_spawn_that_may_be_durable_is_finished_and_a_taken_id_is_not() {
     for (written, error, finishes) in [
         (Written::Failed, Error::Journal, true),
-        (Written::AlreadyJournaled, Error::AlreadyJournaled, false),
+        (Written::Refused, Error::AlreadyJournaled, false),
     ] {
         let mut state = State::new(false);
         step(&mut state, Input::Spawn { op: 1, seed: vec![user()] });
@@ -220,26 +220,24 @@ fn a_spawn_that_may_be_durable_in_part_is_finished_and_a_taken_id_is_not() {
 fn resuming() -> State {
     let mut state = State::new(false);
     let journal = vec![Entry::Message { message: assistant(&[1]), reply: true }];
-    let resume = Input::Resume { op: 1, first: 5, journal, seed: vec![user()] };
+    let resume = Input::Resume { op: 1, journal, seed: vec![user()] };
     let claim = Item { entry: Entry::Spawned { resumed: true }, source: Source::Agent };
     assert_eq!(step(&mut state, resume), [Effect::Write(vec![claim])]);
-    assert_eq!(step(&mut state, DURABLE), [Effect::Reread]);
     state
 }
 
 #[test]
-fn a_resume_of_an_agent_that_has_moved_on_writes_nothing_more() {
-    for reread in [Reread { first: 5, later: 2 }, Reread { first: 9, later: 1 }] {
-        let told = step(&mut resuming(), Input::Reread(Some(reread)));
-        assert_eq!(told, [reply(1, Err(Error::Stale)), Effect::Over { journaled: false }]);
+fn a_resume_whose_spawn_is_not_durable_writes_nothing_more() {
+    for (written, error) in [(Written::Refused, Error::Stale), (Written::Failed, Error::Journal)] {
+        let told = step(&mut resuming(), Input::Written(written));
+        assert_eq!(told, [reply(1, Err(error)), Effect::Over { journaled: false }]);
     }
 }
 
 #[test]
 fn a_stop_ends_a_recovery_that_hangs_and_the_agent_still_starts_and_finishes() {
     let mut state = resuming();
-    let current = Input::Reread(Some(Reread { first: 5, later: 1 }));
-    assert_eq!(step(&mut state, current), [Effect::Recover(1)]);
+    assert_eq!(step(&mut state, DURABLE), [Effect::Recover(1)]);
     let cause = Cause::ShutDown;
     let seed = Entry::Message { message: user(), reply: false };
     let answers =

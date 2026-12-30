@@ -30,7 +30,7 @@ pub struct Menu {
     pub interrupts: bool,
     pub drops: bool,
     pub stops: &'static [Cause],
-    /// Writes and rereads may fail.
+    /// Writes may fail.
     pub faults: bool,
     /// Operations begin while another is in progress.
     pub overlap: bool,
@@ -50,23 +50,15 @@ pub fn choices(world: &World, menu: &Menu) -> Vec<Input> {
     if phase == Phase::New {
         let journal = vec![Entry::Message { message: assistant(&[1]), reply: true }];
         next.push(Input::Spawn { op, seed: vec![user()] });
-        next.push(Input::Resume { op, first: 7, journal, seed: vec![user()] });
+        next.push(Input::Resume { op, journal, seed: vec![user()] });
     }
     if world.writing.is_some() {
         next.push(Input::Written(Written::Durable));
         if menu.faults {
             next.push(Input::Written(Written::Failed));
-            if phase == Phase::Starting {
-                next.push(Input::Written(Written::AlreadyJournaled));
+            if phase == Phase::Starting || menu.noise {
+                next.push(Input::Written(Written::Refused));
             }
-        }
-    }
-    if world.reread {
-        next.push(Input::Reread(Some(Reread { first: 7, later: 1 })));
-        if menu.faults {
-            next.push(Input::Reread(Some(Reread { first: 7, later: 2 })));
-            next.push(Input::Reread(Some(Reread { first: 8, later: 1 })));
-            next.push(Input::Reread(None));
         }
     }
     next.extend(world.recovering.iter().map(|c| Input::Recovered(*c)));
@@ -186,7 +178,6 @@ pub fn choices(world: &World, menu: &Menu) -> Vec<Input> {
 fn noise(world: &World) -> Vec<Input> {
     let op = world.ticket + 1;
     let mut noise = vec![
-        Input::Reread(None),
         Input::Recovered(9),
         Input::ContextEnded { op, end: ContextEnd::Same },
         Input::ModelEnded { op, reply: Some(assistant(&[1])), text: true },
@@ -211,7 +202,7 @@ fn noise(world: &World) -> Vec<Input> {
     }
     if world.state.phase() != Phase::New {
         noise.push(Input::Spawn { op, seed: vec![user()] });
-        noise.push(Input::Resume { op, first: 7, journal: vec![], seed: vec![] });
+        noise.push(Input::Resume { op, journal: vec![], seed: vec![] });
     }
     if world.state.phase() != Phase::Running {
         noise.push(Input::Returned);

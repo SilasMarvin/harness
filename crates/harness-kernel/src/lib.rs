@@ -28,7 +28,6 @@ pub use io::Outcome;
 pub use io::Receive;
 pub use io::Reply;
 pub use io::Request;
-pub use io::Reread;
 pub use io::Source;
 pub use io::Written;
 pub use kernel::Phase;

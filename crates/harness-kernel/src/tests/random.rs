@@ -41,8 +41,7 @@ fn ends(input: &Input) -> bool {
         Input::Stop(_)
             | Input::Returned
             | Input::CloseInbox
-            | Input::Written(Written::Failed | Written::AlreadyJournaled)
-            | Input::Reread(None | Some(Reread { first: 8, .. } | Reread { later: 2, .. }))
+            | Input::Written(Written::Failed | Written::Refused)
     )
 }
 
@@ -70,7 +69,7 @@ fn live(seed: u64, steps: usize) -> usize {
         let mut next = if journal.is_empty() {
             Input::Spawn { op: 1, seed: given }
         } else {
-            Input::Resume { op: 1, first: 7, journal, seed: given }
+            Input::Resume { op: 1, journal, seed: given }
         };
         let mut path = Vec::new();
         for step in 0..steps {

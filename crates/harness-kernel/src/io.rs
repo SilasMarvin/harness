@@ -24,15 +24,11 @@ pub enum Input {
     Resume {
         /// Its ticket.
         op: Ticket,
-        /// The sequence number of the first record read.
-        first: u64,
         /// The records read: all of the agent's, or its newest checkpoint and those after it.
         journal: Vec<Entry>,
         /// The messages to append.
         seed: Vec<Message>,
     },
-    /// Answers [`Effect::Reread`]; `None` if the journal could not be read.
-    Reread(Option<Reread>),
     /// The [`Effect::Recover`] of this call ended, with or without a result.
     Recovered(CallId),
     /// Start one of the session's operations. It waits for an earlier one that was dropped and is
@@ -186,24 +182,17 @@ pub enum Receive {
     Take,
 }
 
-/// What a second read of a resumed agent's journal holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Reread {
-    /// The sequence number of the first record.
-    pub first: u64,
-    /// How many records follow the last one the resume had read.
-    pub later: usize,
-}
-
 /// How a write ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Written {
     /// It is durable.
     Durable,
-    /// It failed, and may be durable in part.
+    /// It failed. It may be durable nevertheless, and then whole.
     Failed,
-    /// The journal already holds an agent with this id, and wrote nothing.
-    AlreadyJournaled,
+    /// The journal refused the spawn this write begins with, and wrote nothing: it holds an agent
+    /// with this id, or, for a resume, a newer record of the agent than the resume had read. For a
+    /// write without a spawn it means what [`Failed`](Self::Failed) does.
+    Refused,
 }
 
 /// Something the driver must do. The effects of all steps are to be carried out in order.
@@ -224,8 +213,6 @@ pub enum Effect {
     Refused(Error),
     /// The delivery is queued, under this number.
     Queued(DeliveryId),
-    /// Read the resumed agent's journal again and answer with [`Input::Reread`].
-    Reread,
     /// Ask the call's tool to recover its result, and answer with [`Input::Recovered`].
     Recover(CallId),
     /// Drop every [`Effect::Recover`] still running. Their answers no longer matter.
@@ -338,11 +325,11 @@ pub enum Error {
     Interrupted,
     /// The operation's middleware chain failed.
     Failed,
-    /// A write to the journal, or a read of it, failed.
+    /// A write to the journal failed.
     Journal,
     /// The journal already holds an agent with this id.
     AlreadyJournaled,
-    /// The agent's journal changed while it was being resumed.
+    /// The agent has moved on since the resume read its journal.
     Stale,
     /// The agent does not run, or its inbox is closed.
     Closed,
