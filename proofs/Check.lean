@@ -31,7 +31,9 @@ def exported : List Name := [
   ``History.Valid.only_tools_between, ``History.no_turns_of_empty,
   -- The state machine.
   -- 1. `step` always returns.
-  ``Machine.new_total, ``Machine.step_total]
+  ``Machine.new_total, ``Machine.step_total,
+  -- 2. Every write is legal.
+  ``Machine.writes_legal, ``Machine.spawned_legal, ``Machine.resumed_legal]
 
 def standard : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 

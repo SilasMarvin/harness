@@ -74,26 +74,14 @@ theorem Good.take (k : Good s) (c : i.Counted) : Good ((s.arrive i).take i) := b
   · exact (k.first c a hu).acts b
 
 theorem Good.say {e : Effect} (k : Good s) (he : (Event.effect e).quiet) : Good (s.say e) := by
-  have hb : book (s.log ++ [.effect e]) = book s.log := book_quiet (by simpa using he)
-  refine ⟨k.sound.arrive _ s.ticket, k.counted, fun op j seed h =>
-      k.given op j seed (by simpa [State.say] using h), ?_⟩
-  exact k.journaled.imp fun base j => {
-    given := j.given.imp_right fun ⟨op, seed, h⟩ => ⟨op, seed, by simp [State.say, h]⟩
-    new := fun h => by simpa only [State.say, hb] using j.new h
-    flight := by simpa only [State.say, hb] using j.flight
-    legal := by simpa only [State.say, hb] using j.legal
-    history := by simpa only [State.say, hb] using j.history }
+  exact ⟨k.sound.arrive _ s.ticket, k.counted, fun op j seed h =>
+      k.given op j seed (by simpa [State.say] using h), k.journaled.imp fun _ j => j.say he⟩
 
 theorem Good.new (keepParked : Bool) : Good (.new keepParked) where
   sound := .new keepParked
   counted := by simp [Counted, State.new]
   given := by simp [Given, State.new]
-  journaled := ⟨[], {
-    given := .inl rfl
-    new := fun _ => ⟨rfl, rfl⟩
-    flight := .inl ⟨rfl, rfl⟩
-    legal := legal_nil
-    history := means_new }⟩
+  journaled := ⟨[], .empty keepParked⟩
 
 theorem Good.step (k : Good s) (c : i.Counted) : Good (s.step i) := by
   rcases step_eq s i with ⟨⟨op, ht, -⟩, h⟩ | ⟨-, h⟩ <;> rw [h]

@@ -295,7 +295,7 @@ theorem Kept.room (k : Kept s) (c : i.Counted) :
       | none => simp
       | some w =>
         obtain ⟨base, j⟩ := k.good.journaled
-        rcases j.flight with ⟨h, -⟩ | ⟨w', es, h, -, -, hm⟩
+        rcases j.flight with ⟨h, -⟩ | ⟨w', es, h, -, -, -, hm⟩
         · simp [hw] at h
         · rw [hw, Option.some.injEq] at h
           subst h

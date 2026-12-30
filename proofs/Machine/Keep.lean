@@ -72,13 +72,6 @@ theorem Good.turns (k : Good s) : s.history.turns ≤ History.maxTurns :=
 theorem Good.distinct (k : Good s) : s.history.opened.Nodup :=
   k.journaled.elim fun _ j => j.history.openedDistinct
 
-theorem Sound.new_writing (k : Sound s) (h : s.phase = .new) : s.writing = none := by
-  have := k.phase
-  rw [h] at this
-  have := this.2.1
-  simp [thens] at this
-  exact this.1
-
 theorem Given.act (g : Given s.log) (a : Act i n m s h s' h') (hn : s.phase = .new → s.writing =
     none) :
     Given s'.log := by
@@ -89,7 +82,8 @@ theorem Given.act (g : Given s.log) (a : Act i n m s h s' h') (hn : s.phase = .n
       rcases List.mem_append.mp he with h | h
       · exact h
       · exact absurd (hq _ h) (by simp [Event.quiet])
-    · rcases a.moves hw hn with ⟨w, rest, after, -, -, -, -, -, -, hl⟩ | ⟨-, -, -, ⟨es, hl, hq⟩, -⟩
+    · rcases a.moves hw hn with ⟨w, rest, after, -, -, -, -, -, -, -, hl⟩ |
+        ⟨-, -, -, ⟨es, hl, hq⟩, -⟩
       · rw [hl]; simp
       · rw [hl]; intro e he
         rcases List.mem_append.mp he with h | h
@@ -102,7 +96,7 @@ theorem Good.act (k : Good s) (a : Act i n m s h s' h') : Good s' where
   counted := k.counted.act a k.turns
   given := k.given.act a k.sound.new_writing
   journaled := k.journaled.elim fun _ j =>
-    (j.act k.counted k.given a k.sound.new_writing).imp fun _ h => h.1
+    (j.act k.counted k.given a k.sound).imp fun _ h => h.1
 
 theorem Good.acts (k : Good s) (a : Acts i n m s h s' h') : Good s' := by
   induction a with

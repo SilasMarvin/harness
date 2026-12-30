@@ -1,3 +1,4 @@
+import History.Theorems
 import Machine.Refine.Step
 
 /-!
@@ -10,6 +11,8 @@ from `State::new`. The other files of this directory hold the proofs; to know wh
 
 open Aeneas Aeneas.Std Result
 open harness_kernel
+open History (Legal legal_nil)
+open History.View (entry)
 
 namespace Machine
 
@@ -96,6 +99,13 @@ theorem _root_.Machine.Run.model {P : State → Prop} (r : Run keepParked run g)
     rw [h2]
     exact ⟨k.step (counted i), step _ _ k (counted i) p⟩
 
+theorem _root_.Machine.Run.kept (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    State.Kept (between (View.log run) g) :=
+  (r.model (P := fun _ => True) b trivial fun _ _ _ _ _ => trivial).1
+
+@[simp] theorem between_log (log : List Event) : (between log g).log = log := by
+  simp [between, View.state, View.effects]
+
 end Refine
 
 /-! ## 1. `step` always returns -/
@@ -111,8 +121,69 @@ theorem step_total (r : Run keepParked run g) (i : io.Input)
     ∃ out g', kernel.step g i = ok (out, g') := by
   have b1 : Bounded (View.log run) := by
     unfold Bounded at b ⊢; rw [size_append] at b; omega
-  obtain ⟨out, g', h, -⟩ := Refine.kept_step i (r.model (P := fun _ => True) b1 trivial
-    fun _ _ _ _ _ => trivial).1 (by simp [Refine.between, View.state, View.effects]) b
+  obtain ⟨out, g', h, -⟩ := Refine.kept_step i (r.kept b1) (Refine.between_log _) b
   exact ⟨out, g', h⟩
+
+/-! ## 2. Every write is legal -/
+
+/-- One journal `base` underlies a run, and `replay` accepts it: none for a new agent, that of the
+resume for a resumed one. Whatever is handed to the journal may follow `base` and what is durable by
+then, and at any time `State::history` is what `replay` gives for all of it. -/
+theorem writes_legal (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    ∃ base, Continues (View.log run) base ∧
+      (∀ journal : Slice rules.Entry, journal.val.map entry = base →
+        ∃ h, rules.replay journal = ok (.Ok h)) ∧
+      EachWrite (fun past items => Extends base (durable past ++ items.map (·.entry)))
+        (View.log run) ∧
+      Extends base (durable (View.log run)) ∧
+      ∀ journal : Slice rules.Entry,
+        journal.val.map entry = base ++ durable (View.log run) →
+        ∃ h, kernel.State.impl.history g = ok h ∧ rules.replay journal = ok (.Ok h) := by
+  obtain ⟨base, j⟩ := (r.kept b).good.journaled
+  refine ⟨base, by simpa using j.continues, ?_, ?_, by simpa [Extends] using j.legal, ?_⟩
+  · rintro journal rfl
+    obtain ⟨x, h1, h2⟩ := Refine.replay journal
+    obtain ⟨h, h3⟩ := j.bases.1
+    cases x with
+    | Ok h => exact ⟨h, h1⟩
+    | Err e => rw [h3] at h2; simp [History.Refine.replayed] at h2
+  · intro past items rest e
+    exact (j.writes past items rest (by simpa using e)).2
+  · intro journal h
+    obtain ⟨x, h1, h2⟩ := Refine.replay journal
+    have h3 := j.replays
+    simp only [Refine.between_log] at h3
+    rw [h, h3] at h2
+    refine ⟨g.history, rfl, ?_⟩
+    cases x with
+    | Ok h =>
+      simp only [History.Refine.replayed, Except.ok.injEq] at h2
+      rw [h1, History.history_ext h2]
+    | Err e => simp [History.Refine.replayed] at h2
+
+/-- So the journal of an agent that never resumed is legal, with each write as it is made. -/
+theorem spawned_legal (r : Run keepParked run g) (b : Bounded (View.log run))
+    (new : ∀ op journal seed, .input (.resume op journal seed) ∉ View.log run) :
+    Legal (durable (View.log run)) ∧
+      EachWrite (fun past items => Legal (durable past ++ items.map (·.entry)))
+        (View.log run) := by
+  obtain ⟨base, h1, -, h2, h3, -⟩ := writes_legal r b
+  cases h1 with
+  | spawned => exact ⟨h3, h2⟩
+  | resumed h => exact absurd h (new _ _ _)
+
+/-- And that of one that resumed a legal journal is legal, from the first entry to the last. -/
+theorem resumed_legal (r : Run keepParked run g) (b : Bounded (View.log run))
+    (legal : ∀ op journal seed, .input (.resume op journal seed) ∈ View.log run → Legal journal) :
+    ∃ base, Continues (View.log run) base ∧ Legal (base ++ durable (View.log run)) ∧
+      EachWrite (fun past items => Legal (base ++ durable past ++ items.map (·.entry)))
+        (View.log run) := by
+  obtain ⟨base, h1, -, h2, h3, -⟩ := writes_legal r b
+  have hb : Legal base := by
+    cases h1 with
+    | spawned => exact legal_nil
+    | resumed h => exact legal _ _ _ h
+  exact ⟨base, h1, h3.legal hb, fun past items rest e => by
+    simp only [List.append_assoc]; exact (h2 past items rest e).legal hb⟩
 
 end Machine

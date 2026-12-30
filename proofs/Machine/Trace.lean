@@ -26,6 +26,18 @@ def Book.after (b : Book) : Event → Book
 
 def book (log : List Event) : Book := log.foldl Book.after ⟨[], none⟩
 
+/-- The journal's entries that were acknowledged as durable. -/
+abbrev durable (log : List Event) : List Entry := (book log).durable
+
+/-- Every entry handed to the journal, whether or not it became durable. -/
+def handed (log : List Event) : List Entry := log.flatMap fun
+  | .effect (.write items) => items.map (·.entry)
+  | _ => []
+
+/-- `P past items` holds of each write, with `past` what happened before it. -/
+def EachWrite (P : List Event → List Item → Prop) (log : List Event) : Prop :=
+  ∀ past items rest, log = past ++ .effect (.write items) :: rest → P past items
+
 /-- The newest checkpoint, with what comes before and after it. -/
 def newest : List Entry → Option (List Entry × Ckpt × List Entry)
   | [] => none
@@ -46,5 +58,15 @@ def later (journal : List Entry) : List Entry :=
   match newest journal with
   | none => journal
   | some (_, _, after) => after
+
+/-- `es` may follow the journal `base`, as far as it shows: from its newest checkpoint on. -/
+def Extends (base es : List Entry) : Prop := LegalFrom (origin base) (later base ++ es)
+
+/-- `base` is the journal the agent continues: that of a resume, or none for a new agent. The
+`Spawned` that is written says which it is. -/
+inductive Continues (log : List Event) : List Entry → Prop
+  | spawned : .spawned true ∉ handed log → Continues log []
+  | resumed {op : Nat} {base : List Entry} {seed : List Msg} :
+    .input (.resume op base seed) ∈ log → .spawned false ∉ handed log → Continues log base
 
 end Machine
