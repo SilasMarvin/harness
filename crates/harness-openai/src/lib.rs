@@ -62,14 +62,15 @@ const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 /// Tool results with `is_error` set are sent prefixed `"Error: "`, since the API has no error
 /// flag. Reasoning streamed as `reasoning_content` or `reasoning`, which compatible servers send,
 /// becomes a [`Thinking`](Block::Thinking) block and is sent back as `reasoning_content`; signed or
-/// redacted thinking is unsupported. For a server that rejects `reasoning_content` in its input, drop `Thinking`
-/// blocks from requests with `harness_middleware::LowerBlocks`.
+/// redacted thinking is unsupported. For a server that rejects `reasoning_content` in its input,
+/// drop `Thinking` blocks from requests with `harness_middleware::LowerBlocks`.
 ///
 /// An assistant message is sent as its reasoning, its other content and its tool calls, in that
 /// order, which is the only order the API has; one with only reasoning is sent with empty content.
-/// An image in one is unsupported. A message with no blocks is left out, whatever its role. The text blocks of a tool result are
-/// sent as one string, joined with line feeds. The API takes no images in a tool result, so one
-/// is unsupported unless [`tool_result_images`](OpenAIBuilder::tool_result_images) is set.
+/// An image in one is unsupported. A message with no blocks is left out, whatever its role. The
+/// text blocks of a tool result are sent as one string, joined with line feeds. The API takes no
+/// images in a tool result, so one is unsupported unless
+/// [`tool_result_images`](OpenAIBuilder::tool_result_images) is set.
 ///
 /// A reply has [`ToolUse`](Block::ToolUse) blocks only if the model finished it: one that stopped
 /// for any reason but `EndTurn` or `ToolUse`, such as the output token limit, has none, since its

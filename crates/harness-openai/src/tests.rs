@@ -627,7 +627,8 @@ async fn reasoning_is_read_once_under_either_name() {
         };
         let done = chunk(json!({"content": "a"}), json!("stop"));
         let events = assemble(vec![chunk(delta.clone(), json!(null)), done, sse("[DONE]")]);
-        let Some(ProviderEvent::Done { content, .. }) = events.collect::<Vec<_>>().await.pop() else {
+        let Some(ProviderEvent::Done { content, .. }) = events.collect::<Vec<_>>().await.pop()
+        else {
             panic!("no reply for {delta}");
         };
         let thinking = Block::Thinking(Thinking { text: "hm".into(), signature: None });
