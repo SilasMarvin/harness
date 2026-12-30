@@ -281,7 +281,7 @@ pub(crate) async fn start(req: SpawnReq) -> Result<AgentHandle> {
         name: agent.name.clone(),
         lineage: lineage.clone(),
         lifetime,
-        usage: Arc::new(UsageMeter::new(parent_usage)),
+        usage: Arc::new(UsageMeter::new(parent_usage.as_ref())),
         tools,
         tool_chain: compose(&runtime.tool_mw, &agent.tool_mw, runtime.tool_terminal.clone()),
         calls: AtomicU64::new(0),

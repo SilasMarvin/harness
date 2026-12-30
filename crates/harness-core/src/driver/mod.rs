@@ -152,6 +152,19 @@ pub(crate) struct Live {
     pub(crate) interrupted: bool,
 }
 
+impl Live {
+    /// Whether a session showing this shows `other` too.
+    pub(crate) fn shows(&self, other: &Self) -> bool {
+        let reply = |live: &Self| {
+            let reply = live.last_reply.as_ref();
+            reply.map(|reply| (Arc::as_ptr(&reply.outcome.message), reply.measures_context))
+        };
+        Arc::ptr_eq(&self.history, &other.history)
+            && self.interrupted == other.interrupted
+            && reply(self) == reply(other)
+    }
+}
+
 /// What the pump has to do.
 enum Work {
     Write(batch::Batch),

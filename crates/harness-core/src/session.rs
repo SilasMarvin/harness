@@ -611,13 +611,34 @@ impl View {
         &at.live
     }
 
-    /// Show `now`, unless something later is shown.
+    /// Show `now`, unless it or something later is shown.
     fn show(&self, now: Live) {
         let version = now.version;
-        let mut now = Some(Box::new(View::of(now)));
+        let mut now = Some(now);
         let mut at = self;
         while at.live.version < version {
-            at = at.next.get_or_init(|| now.take().expect("it is as late, so it ends the search"));
+            if let Some(next) = at.next.get() {
+                at = next;
+                continue;
+            }
+            // Of writes that change nothing shown, there may be any number while the session is
+            // borrowed.
+            if now.as_ref().is_none_or(|now| at.live.shows(now)) {
+                return;
+            }
+            at = at.next.get_or_init(|| {
+                Box::new(View::of(now.take().expect("it is as late, so it ends the search")))
+            });
+        }
+    }
+}
+
+impl Drop for View {
+    /// In a loop, since dropping each in the last would take stack in their number.
+    fn drop(&mut self) {
+        let mut next = self.next.take();
+        while let Some(mut view) = next {
+            next = view.next.take();
         }
     }
 }
@@ -725,4 +746,30 @@ fn holds_history(request: &ModelRequest, history: &[Arc<Message>]) -> bool {
         }
     }
     remaining.peek().is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_view_shows_the_latest_change() {
+        let view = View::default();
+        for version in 1..=3 {
+            view.show(Live { version, interrupted: version % 2 == 1, ..Live::default() });
+        }
+        assert_eq!(view.latest().version, 3);
+        view.show(Live { version: 2, ..Live::default() });
+        view.show(Live { version: 4, ..view.latest().clone() });
+        assert_eq!(view.latest().version, 3, "nothing later, or nothing else to see");
+    }
+
+    #[test]
+    fn dropping_a_long_view_takes_no_stack() {
+        let mut view = View::default();
+        for _ in 0..200_000 {
+            view = View { live: Live::default(), next: OnceLock::from(Box::new(view)) };
+        }
+        drop(view);
+    }
 }
