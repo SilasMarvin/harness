@@ -981,7 +981,10 @@ impl Generator {
             // Beside whatever the policy does next.
             26 => {
                 let mut acts = self.many(1, |g| Act::Wait(g.time()));
-                acts.extend((0..1 + self.rng.below(3)).map(|_| Act::AwaitDelivery(5_000)));
+                for _ in 0..1 + self.rng.below(3) {
+                    acts.extend(self.maybe(4, |g| Act::Interrupt { to: To::Me, note: g.note() }));
+                    acts.push(Act::AwaitDelivery(5_000));
+                }
                 Move::Do(Act::Background(acts))
             }
             _ => Move::Do(self.tool_act()),

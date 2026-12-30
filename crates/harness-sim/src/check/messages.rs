@@ -716,6 +716,17 @@ impl Checker<'_> {
         {
             return wrong("outlasts", format!("its recipient finished at #{finished}"));
         }
+        // The `Cx` it is made through may outlive its agent.
+        if let Some(finish) = requester.and_then(|life| life.finish)
+            && let Some((finished, true)) = self.appends[&finish].done
+            && self.at(finished) < over
+            && begun <= self.at(finished)
+            && !self.shared.contains(&message.from)
+            && polled
+            && (message.ended.is_some() || good)
+        {
+            return wrong("outlasts-requester", format!("its sender finished at #{finished}"));
+        }
         let ended = message.ended?;
         let error = match request.result? {
             Outcome::Err(error) => error,
