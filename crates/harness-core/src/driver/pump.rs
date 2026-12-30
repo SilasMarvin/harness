@@ -267,7 +267,10 @@ impl Driver {
                     } else {
                         publish(after);
                     }
-                    inner.apply_changes();
+                    if inner.apply_changes() {
+                        // Before the next write takes what it holds from `given`.
+                        inner.forget_ids();
+                    }
                     Written::Durable
                 }
                 Err(error) => {

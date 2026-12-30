@@ -337,9 +337,10 @@ impl Inner {
         finished
     }
 
-    /// The write in progress is durable.
-    pub(super) fn apply_changes(&mut self) {
+    /// The write in progress is durable. Returns whether it replaced the history.
+    pub(super) fn apply_changes(&mut self) -> bool {
         self.live.version += 1;
+        let mut replaced = false;
         for change in std::mem::take(&mut self.changes) {
             match change {
                 Change::Append(message, reply) => {
@@ -349,6 +350,7 @@ impl Inner {
                     }
                 }
                 Change::Replace { messages, reply } => {
+                    replaced = true;
                     self.live.last_reply = self.live.last_reply.take().filter(|_| reply);
                     if let (Some(reply), Some(last)) = (&mut self.live.last_reply, messages.last())
                     {
@@ -364,6 +366,23 @@ impl Inner {
                 }
             }
         }
+        replaced
+    }
+
+    /// Forget the ids that neither the history nor anything in progress uses.
+    pub(super) fn forget_ids(&mut self) {
+        let mut messages: Vec<&Arc<Message>> = self.live.history.iter().collect();
+        for body in self.given.values().flatten() {
+            match body {
+                Body::Message(message) => messages.push(message),
+                Body::Context(context) => messages.extend(context),
+                Body::Reply { outcome, .. } | Body::Sample(outcome) => {
+                    messages.push(&outcome.message);
+                }
+                Body::Event(_) => {}
+            }
+        }
+        self.ids.keep(messages);
     }
 
     /// The write in progress failed with `error`.

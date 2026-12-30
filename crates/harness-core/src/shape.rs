@@ -1,20 +1,31 @@
 //! Messages as the kernel sees them, and its causes and rules as core reports them.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::sync::Arc;
 
 use harness_kernel::CallId;
 use harness_kernel::Cause;
 use harness_kernel::Rule;
 
+use crate::content::Block;
 use crate::content::Message;
 use crate::content::Role;
 use crate::error::CancelCause;
 
+/// The id of the tool use that `block` is or answers.
+fn call_id(block: &Block) -> Option<&str> {
+    let tool_use = block.as_tool_use().map(|tool_use| tool_use.id.as_str());
+    tool_use.or_else(|| block.as_tool_result().map(|result| result.id.as_str()))
+}
+
 /// The numbers one agent's tool-use ids go by in the kernel.
 #[derive(Default)]
 pub(crate) struct Ids {
-    numbers: HashMap<String, CallId>,
-    names: Vec<String>,
+    numbers: HashMap<Arc<str>, CallId>,
+    names: HashMap<CallId, Arc<str>>,
+    /// The number of the next id. None is given twice, so a number forgotten names nothing.
+    next: CallId,
 }
 
 impl Ids {
@@ -22,15 +33,27 @@ impl Ids {
         if let Some(number) = self.numbers.get(id) {
             return *number;
         }
-        let number = self.names.len() as CallId;
-        self.names.push(id.to_string());
-        self.numbers.insert(id.to_string(), number);
+        let (number, name) = (self.next, Arc::<str>::from(id));
+        self.next += 1;
+        self.names.insert(number, name.clone());
+        self.numbers.insert(name, number);
         number
     }
 
-    /// The id that goes by `number`, which [`number`](Self::number) gave.
+    /// The id that goes by `number`, which [`number`](Self::number) gave and
+    /// [`keep`](Self::keep) has not forgotten.
     pub(crate) fn name(&self, number: CallId) -> &str {
-        &self.names[number as usize]
+        &self.names[&number]
+    }
+
+    /// Forget every id but those that `messages` hold.
+    pub(crate) fn keep<'a>(&mut self, messages: impl IntoIterator<Item = &'a Arc<Message>>) {
+        let ids = messages.into_iter().flat_map(|message| &message.content).filter_map(call_id);
+        let kept: HashSet<CallId> = ids.filter_map(|id| self.numbers.get(id)).copied().collect();
+        self.names.retain(|number, _| kept.contains(number));
+        self.numbers.retain(|_, number| kept.contains(number));
+        self.names.shrink_to(2 * kept.len());
+        self.numbers.shrink_to(2 * kept.len());
     }
 
     pub(crate) fn names(&self, numbers: &[CallId]) -> Vec<String> {
@@ -57,7 +80,7 @@ impl Ids {
 
     pub(crate) fn shapes<'a>(
         &mut self,
-        messages: impl IntoIterator<Item = &'a std::sync::Arc<Message>>,
+        messages: impl IntoIterator<Item = &'a Arc<Message>>,
     ) -> Vec<harness_kernel::Message> {
         messages.into_iter().map(|message| self.shape(message)).collect()
     }
