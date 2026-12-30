@@ -1,12 +1,9 @@
-use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use futures::stream::BoxStream;
 use tokio::sync::watch;
-use tokio::task::JoinError;
-use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::content::Block;
@@ -31,6 +28,7 @@ use crate::event::ModelCallStarted;
 use crate::event::ToolCallCompleted;
 use crate::event::ToolCallOrigin;
 use crate::event::ToolCallStarted;
+use crate::executor::TaskSet;
 use crate::interrupt::Work;
 use crate::journal::Record;
 use crate::mailbox::Delivery;
@@ -710,8 +708,7 @@ impl Session {
         // finished keeps its result while its sub-agents close.
         let stop = work.token.child_token();
         let concurrency = max_concurrency.get();
-        let mut join_set: JoinSet<Result<ToolValue, ToolError>> = JoinSet::new();
-        let mut call_of_task: HashMap<tokio::task::Id, usize> = HashMap::new();
+        let mut tasks = TaskSet::new(self.cx.inner.rt.executor().clone());
         let mut answered = vec![false; calls.len()];
         let mut next_call = 0;
 
@@ -719,7 +716,7 @@ impl Session {
             if stop.is_cancelled() {
                 break None;
             }
-            while next_call < calls.len() && join_set.len() < concurrency {
+            while next_call < calls.len() && tasks.len() < concurrency {
                 let call = &calls[next_call];
                 self.cx.telemetry(ToolCallStarted {
                     agent: self.cx.agent_id(),
@@ -739,7 +736,7 @@ impl Session {
                     tools: tools.clone(),
                     cx,
                 };
-                let task = join_set.spawn(AGENT_TASK.scope(self.cx.agent_id(), async move {
+                let run = AGENT_TASK.scope(self.cx.agent_id(), async move {
                     let result = tokio::select! {
                         biased;
                         _ = call_stop.cancelled() => Err(Error::Cancelled.into()),
@@ -748,17 +745,17 @@ impl Session {
                     call_stop.cancel();
                     scope.close().await;
                     result
-                }));
-                call_of_task.insert(task.id(), next_call);
+                });
+                tasks.spawn(next_call, run);
                 next_call += 1;
             }
             let joined = tokio::select! {
                 biased;
                 _ = stop.cancelled() => break None,
-                joined = join_set.join_next_with_id() => joined,
+                joined = tasks.join_next() => joined,
             };
             let Some(joined) = joined else { return Ok(()) };
-            let recorded = self.record_result(&calls, &call_of_task, &mut answered, joined, &stop);
+            let recorded = self.record_result(&calls, &mut answered, joined, &stop);
             if let Err(e) = recorded.await {
                 break Some(e);
             }
@@ -766,10 +763,9 @@ impl Session {
 
         // Stop what is still running and wait for it, so no tool outlives this call.
         stop.cancel();
-        while let Some(joined) = join_set.join_next_with_id().await {
+        while let Some(joined) = tasks.join_next().await {
             if failure.is_none()
-                && let Err(e) =
-                    self.record_result(&calls, &call_of_task, &mut answered, joined, &stop).await
+                && let Err(e) = self.record_result(&calls, &mut answered, joined, &stop).await
             {
                 failure = Some(e);
             }
@@ -800,21 +796,16 @@ impl Session {
         Err(Error::Cancelled)
     }
 
-    /// Append the result of a finished tool task, which `stop` stops. A task that failed to join
-    /// yields an error result for its call.
+    /// Append the result of a finished tool task, which `stop` stops. A task that ended without
+    /// an output yields an error result for its call.
     async fn record_result(
         &mut self,
         calls: &[ToolUse],
-        call_of_task: &HashMap<tokio::task::Id, usize>,
         answered: &mut [bool],
-        joined: std::result::Result<(tokio::task::Id, Result<ToolValue, ToolError>), JoinError>,
+        (index, output): (usize, Option<Result<ToolValue, ToolError>>),
         stop: &CancellationToken,
     ) -> Result<()> {
-        let (task, result) = match joined {
-            Ok((task, result)) => (task, result),
-            Err(e) => (e.id(), Err(ToolError::message(format!("tool task failed: {e}")))),
-        };
-        let index = call_of_task[&task];
+        let result = output.unwrap_or_else(|| Err(ToolError::message("tool task failed")));
         let (content, is_error) = match result {
             // A tool that stopped because its call was stopped gets the result the stop writes.
             Err(ToolError::Cancelled(_)) if stop.is_cancelled() => {

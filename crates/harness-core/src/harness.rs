@@ -11,6 +11,8 @@ use crate::agent::Agent;
 use crate::cancel::CancelScope;
 use crate::error::Error;
 use crate::error::Result;
+use crate::executor::Executor;
+use crate::executor::TokioExecutor;
 use crate::id::AgentId;
 use crate::journal::Journal;
 use crate::journal::Record;
@@ -63,6 +65,11 @@ impl RuntimeShared {
             return Err(Error::ShutDown);
         }
         InboxReservation::adopt(self.router.clone(), id, Some(Arc::downgrade(&self.events)))
+    }
+
+    /// What the runtime's tasks run on.
+    pub(crate) fn executor(&self) -> &Arc<dyn Executor> {
+        &self.router.executor
     }
 
     pub(crate) fn journal(&self) -> Arc<dyn Journal> {
@@ -162,6 +169,7 @@ impl Harness {
     pub fn builder(journal: Arc<dyn Journal>) -> HarnessBuilder {
         HarnessBuilder {
             journal,
+            executor: Arc::new(TokioExecutor),
             spawn_mw: Vec::new(),
             model_mw: Vec::new(),
             context_mw: Vec::new(),
@@ -276,12 +284,12 @@ impl Harness {
 impl Drop for Harness {
     fn drop(&mut self) {
         self.stop_agents();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        if self.shared.executor().can_spawn() {
             let shared = self.shared.clone();
-            runtime.spawn(async move {
+            self.shared.executor().spawn(Box::pin(async move {
                 shared.tasks.wait().await;
                 shared.stopped();
-            });
+            }));
         }
     }
 }
@@ -289,6 +297,7 @@ impl Drop for Harness {
 /// Configures a [`Harness`].
 pub struct HarnessBuilder {
     journal: Arc<dyn Journal>,
+    executor: Arc<dyn Executor>,
     spawn_mw: Vec<Arc<dyn Middleware<Spawn>>>,
     model_mw: Vec<Arc<dyn Middleware<ModelCall>>>,
     context_mw: Vec<Arc<dyn Middleware<ContextUpdate>>>,
@@ -321,7 +330,14 @@ impl HarnessBuilder {
         self
     }
 
-    /// Start the runtime. Must be called within a Tokio runtime.
+    /// Run the runtime's tasks and timers on `executor` rather than on Tokio.
+    pub fn executor(mut self, executor: Arc<dyn Executor>) -> Self {
+        self.executor = executor;
+        self
+    }
+
+    /// Start the runtime. Must be called within a Tokio runtime, unless it has another
+    /// [`executor`](Self::executor).
     pub fn build(self) -> Harness {
         let model_mw = self.model_mw;
         let spawn_mw = self.spawn_mw;
@@ -341,7 +357,7 @@ impl HarnessBuilder {
             live_agents,
             root: CancelScope::new(),
             journal: parking_lot::RwLock::new(self.journal),
-            router: Arc::new(Router::default()),
+            router: Arc::new(Router::new(self.executor)),
             tasks: TaskTracker::new(),
             shutting_down: AtomicBool::new(false),
         });

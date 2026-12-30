@@ -10,6 +10,7 @@ use crate::content::Content;
 use crate::cx::AgentInfo;
 use crate::error::Error;
 use crate::error::Result;
+use crate::executor::Executor;
 use crate::harness::LiveAgent;
 use crate::id::AgentId;
 use crate::interrupt::Interrupts;
@@ -25,11 +26,12 @@ tokio::task_local! {
 
 /// The runtime's map from id to inbox, and to the controls of the agent behind it. An inbox is
 /// registered when its id is reserved and unregistered when its owner stops.
-#[derive(Default)]
 pub(crate) struct Router {
     routes: RwLock<HashMap<AgentId, Registered>>,
     /// For each agent with requests pending, the agents they wait on, once per request.
     waits: Mutex<HashMap<AgentId, Vec<AgentId>>>,
+    /// Runs the runtime's tasks and times its requests.
+    pub(crate) executor: Arc<dyn Executor>,
 }
 
 struct Registered {
@@ -57,6 +59,10 @@ pub(crate) struct Control {
 }
 
 impl Router {
+    pub(crate) fn new(executor: Arc<dyn Executor>) -> Self {
+        Self { routes: RwLock::default(), waits: Mutex::default(), executor }
+    }
+
     /// Route deliveries for `id` to `route`, as a reserved inbox. Fails with
     /// [`Error::DuplicateAgent`] when `id` is already registered.
     pub(crate) fn register(&self, id: AgentId, route: Route) -> Result<()> {
@@ -215,7 +221,7 @@ mod tests {
 
     #[test]
     fn a_wait_that_closes_a_cycle_fails_and_names_it() {
-        let router = Router::default();
+        let router = Router::new(Arc::new(crate::TokioExecutor));
         let [a, b, c] = [AgentId::new(), AgentId::new(), AgentId::new()];
         let ab = router.wait(a, b).unwrap();
         let _bc = router.wait(b, c).unwrap();

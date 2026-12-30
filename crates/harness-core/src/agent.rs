@@ -451,7 +451,7 @@ impl AgentHandle {
         };
 
         let (finished_tx, finished) = watch::channel(None);
-        shared.tasks.spawn({
+        let run = {
             let shared = shared.clone();
             async move {
                 let result = AssertUnwindSafe(AGENT_TASK.scope(child_id, policy.run(&mut session)))
@@ -489,7 +489,8 @@ impl AgentHandle {
                 drop(scopes);
                 finished_tx.send_replace(Some(result));
             }
-        });
+        };
+        shared.executor().spawn(Box::pin(shared.tasks.track_future(run)));
 
         Ok(AgentHandle {
             info,
