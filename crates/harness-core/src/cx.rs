@@ -410,7 +410,8 @@ impl Cx {
     }
 
     /// Answer `to` with `error`: the requester's `request` fails with [`Error::ErrorReply`]
-    /// holding it. Fails as [`reply`](Self::reply) does.
+    /// holding it, or with `error` itself if that is an `ErrorReply`. Fails as
+    /// [`reply`](Self::reply) does.
     ///
     /// Replying with the error of work that [`Error::Cancelled`] or [`Error::ShutDown`] stopped
     /// gives the requester an `ErrorReply` holding it; without the reply it fails with
