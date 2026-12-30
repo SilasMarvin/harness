@@ -274,6 +274,7 @@ impl Driver {
                     if inner.finishing {
                         let route = self.rt.router.retire(self, || publish(&mut *after));
                         after.release(route);
+                        inner.silent = true;
                     } else {
                         publish(after);
                     }

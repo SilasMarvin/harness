@@ -13,6 +13,7 @@ use harness_kernel::Ticket;
 use super::Answer;
 use super::Failure;
 use super::Inner;
+use super::dropped_call;
 use super::ended_without_result;
 use crate::after::After;
 use crate::content::Message;
@@ -148,6 +149,8 @@ impl Inner {
                 },
                 Entry::Finished { cause } => {
                     self.finishing = true;
+                    // Nothing is written after it, so none of them completes.
+                    self.fail_model_calls(&dropped_call(), after);
                     batch.add(self.finished(cause, after));
                 }
             }

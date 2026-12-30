@@ -439,10 +439,10 @@ impl Cx {
 
     /// Send `event` to subscribers as telemetry: a [`Custom`] event of this agent, never
     /// journaled. Fails with [`Error::Serde`] if `event` cannot be represented as JSON, or its JSON
-    /// nests more than 127 levels deep.
+    /// nests more than 127 levels deep, and with [`Error::Closed`] once the agent has finished.
     pub fn emit<E: CustomEvent>(&self, event: &E) -> Result<()> {
-        self.telemetry(self.custom(event, false)?);
-        Ok(())
+        let event = self.custom(event, false)?;
+        if self.driver().publish(event) { Ok(()) } else { Err(Error::Closed) }
     }
 
     /// Journal `event` as a durable [`Custom`] event of this agent, then send it to subscribers.
@@ -508,9 +508,9 @@ impl Cx {
         Ok(Custom { agent: self.agent_id(), kind: E::KIND.to_string(), data, durable })
     }
 
-    /// Send an event the runtime built for this agent.
+    /// Send an event the runtime built for this agent, unless the agent has finished.
     pub(crate) fn telemetry(&self, event: impl Into<Event>) {
-        self.runtime().events.emit(Arc::new(event.into()));
+        self.driver().publish(event);
     }
 
     /// Call the tool `name` from `tools` with `input` through this agent's tool chain, as a tool
@@ -569,7 +569,7 @@ impl Cx {
             origin: origin.clone(),
         });
         let mut completed = InvokeCompletion {
-            rt: self.runtime().clone(),
+            driver: driver.clone(),
             event: Some(ToolCallCompleted {
                 agent: self.agent_id(),
                 tool_use: id.clone(),
@@ -663,7 +663,7 @@ impl<F: FnOnce(Ticket) -> Input> Drop for Unpark<'_, F> {
 /// Sends an invoked call's [`ToolCallCompleted`] once: from its result, or as `cancelled` if the
 /// call is dropped first.
 struct InvokeCompletion {
-    rt: Arc<RuntimeShared>,
+    driver: Arc<Driver>,
     event: Option<ToolCallCompleted>,
 }
 
@@ -671,14 +671,14 @@ impl InvokeCompletion {
     fn finish(&mut self, result: &Result<ToolValue, ToolError>) {
         let Some(mut event) = self.event.take() else { return };
         (event.content, event.is_error) = answer(result.clone());
-        self.rt.events.emit(Arc::new(event.into()));
+        self.driver.publish(event);
     }
 }
 
 impl Drop for InvokeCompletion {
     fn drop(&mut self) {
         if let Some(event) = self.event.take() {
-            self.rt.events.emit(Arc::new(event.into()));
+            self.driver.publish(event);
         }
     }
 }

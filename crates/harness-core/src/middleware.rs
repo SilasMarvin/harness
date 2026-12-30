@@ -65,6 +65,7 @@ use crate::spawn::Lifetime;
 use crate::spawn::Resume;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
+use crate::watched::Signal;
 
 /// An intercepted operation, naming its input, its output, and how it fails.
 pub trait Operation: Send + Sync + 'static {
@@ -170,6 +171,8 @@ pub struct SpawnReq {
     pub(crate) under: Option<Under>,
     pub(crate) runtime: Arc<RuntimeShared>,
     pub(crate) live: LiveReservation,
+    /// Fires once nobody waits for the spawn.
+    pub(crate) over: Arc<Signal>,
     /// The kind of error the start itself fails with.
     pub(crate) failed: Arc<OnceLock<Discriminant<Error>>>,
 }

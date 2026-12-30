@@ -313,6 +313,8 @@ struct Inner {
     over: bool,
     /// Those who wait for its end have been told.
     ended: bool,
+    /// Nothing more of it is published: its finish was, or it ended without one.
+    silent: bool,
 }
 
 impl Driver {
@@ -373,6 +375,7 @@ impl Driver {
                 failure: None,
                 over: false,
                 ended: false,
+                silent: false,
             };
             Self {
                 id,
@@ -390,7 +393,13 @@ impl Driver {
     /// Change the agent under its lock, then do what that leaves to do.
     fn with<T>(&self, change: impl FnOnce(&mut Inner, &mut After) -> T) -> T {
         let mut after = After::default();
-        let result = change(&mut self.inner.lock(), &mut after);
+        let mut inner = self.inner.lock();
+        let result = change(&mut inner, &mut after);
+        // Nothing waits to be written.
+        if !inner.writing {
+            inner.forget_before(Ticket::MAX, &mut after);
+        }
+        drop(inner);
         after.run();
         result
     }
@@ -619,6 +628,30 @@ impl Driver {
         });
     }
 
+    /// Send subscribers `event`, which is of this agent. False, sending nothing, once it is
+    /// silent.
+    pub(crate) fn publish(&self, event: impl Into<Event>) -> bool {
+        self.with(|inner, after| {
+            inner.emit(event, after);
+            !inner.silent
+        })
+    }
+
+    /// Start something in `scope`, which publishes the event that `start` returns. Fails, starting
+    /// nothing, if the scope is stopped.
+    pub(crate) fn start_in<T>(
+        &self,
+        scope: ScopeId,
+        start: impl FnOnce() -> (T, Event),
+    ) -> Result<T, Cause> {
+        self.with(|inner, after| {
+            inner.check_open(scope, after)?;
+            let (started, event) = start();
+            inner.emit(event, after);
+            Ok(started)
+        })
+    }
+
     /// The policy returned `result`, or panicked.
     fn returned(&self, result: Result<Arc<Message>>) {
         let result = result.map_err(Failure::new);
@@ -679,9 +712,8 @@ impl Driver {
         inner.over = true;
         inner.listed = false;
         inner.state_closed(after);
-        for (_, (call, turn)) in std::mem::take(&mut inner.model_calls) {
-            inner.model_call_failed(call, turn, &dropped_call(), after);
-        }
+        inner.fail_model_calls(&dropped_call(), after);
+        inner.silent = true;
         let result = inner.result.clone().unwrap_or_else(|| Err(ended_without_result()));
         let (held, untaken) = (inner.held.take(), std::mem::take(&mut inner.untaken));
         // Before anyone learns of the end, as is its id below.
@@ -1066,7 +1098,19 @@ impl Inner {
     }
 
     fn emit(&mut self, event: impl Into<Event>, after: &mut After) {
+        if self.silent {
+            return;
+        }
         self.rt.events.queue(Arc::new(event.into()), after);
+    }
+
+    /// The model calls that have not completed failed with `error`.
+    fn fail_model_calls(&mut self, error: &Failure, after: &mut After) {
+        let mut calls: Vec<_> = self.model_calls.drain().map(|(_, call)| call).collect();
+        calls.sort_unstable();
+        for (call, turn) in calls {
+            self.model_call_failed(call, turn, error, after);
+        }
     }
 
     fn model_call_failed(

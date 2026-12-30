@@ -886,6 +886,31 @@ async fn a_resume_dropped_before_its_write_can_be_made_again() {
     assert!(!refused, "the dropped resume still holds the id");
 }
 
+/// Spawn middleware that runs the rest of its chain on a task of its own.
+struct Detaches;
+
+#[async_trait]
+impl Middleware<Spawn> for Detaches {
+    async fn handle(&self, req: SpawnReq, next: Next<Spawn>) -> harness_core::Result<AgentHandle> {
+        tokio::spawn(next.run(req)).await.expect("it does not panic")
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_resume_is_given_up_though_a_middleware_goes_on_with_it() {
+    let (journal, id) = crashed().await;
+    let harness = Harness::builder(journal.clone()).layer_spawn(Arc::new(Detaches)).build();
+    let agent = || looping([Step::text("done")]).tool(Arc::new(HangingRecovery::default()));
+    assert!(drop_after(8, harness.resume(id, agent()).execute()).await.is_none());
+    // The task hears of it.
+    yields().await;
+    let next = harness.resume(id, Agent::new(provider([]), common::waiting())).execute();
+    let handle = tokio::time::timeout(SOON, next).await.unwrap().unwrap();
+    handle.cancel();
+    assert!(matches!(handle.join().await, Err(Error::Cancelled)));
+    check_settled_after(1, &harness, &journal).await;
+}
+
 /// The start that was given up is still being cleared away when the next asks for its id. The next
 /// waits, whether it resumes the agent or abandons it.
 #[tokio::test]
