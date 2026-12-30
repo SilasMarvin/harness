@@ -97,34 +97,48 @@ impl Checker<'_> {
                 Event::AgentSpawned(_) => _ = finished.remove(&of),
                 event => {
                     if let Some(finish) = finished.get(&of) {
-                        // What was sent to a resume or an abandon of it is dropped as that ends:
-                        // before the finish that an abandon journals, or else of no run.
-                        let asked = |what: &What| {
-                            matches!(what, What::Resuming { agent: a, .. }
-                                | What::Abandoning { agent: a, .. } if *a == agent)
-                        };
                         let dropped = matches!(event, Event::DeliveryDropped(_));
-                        let ends = self.between(0, i).filter(|(_, what)| dropped && asked(what));
-                        let ends = ends.map(|(at, what)| {
-                            let returned = matches!(self.returned(at), Some((_, "returned")));
-                            (matches!(what, What::Abandoning { .. }), returned)
-                        });
-                        let ends: Vec<_> = ends.collect();
-                        if ends.contains(&(true, true)) {
+                        if dropped && self.drops_for_a_start(of, *finish, i) {
                             continue;
                         }
-                        let failed = ends.iter().any(|(_, returned)| !returned);
-                        let tag = if failed { "unspawned" } else { "after-finish" };
                         let detail = format!(
                             "{}: `{}` was yielded at #{i}, and its finish at #{finish}",
                             self.name(agent),
                             event.tag()
                         );
-                        found.push(("emitted", tag.into(), detail));
+                        found.push(("emitted", "after-finish".into(), detail));
                     }
                 }
             }
         }
+    }
+
+    /// Whether a delivery dropped at `at`, after the finish seen at `finish`, may have been sent to
+    /// a start of the agent that failed, which is no run of it, or to an abandon whose own finish
+    /// was still to come.
+    fn drops_for_a_start(
+        &self,
+        (phase, runtime, agent): (usize, usize, AgentId),
+        finish: usize,
+        at: usize,
+    ) -> bool {
+        self.between(0, at).any(|(asked, what)| {
+            let abandons = match what {
+                What::Resuming { runtime: r, agent: a, .. } if (*r, *a) == (runtime, agent) => {
+                    false
+                }
+                What::Abandoning { runtime: r, agent: a, .. } if (*r, *a) == (runtime, agent) => {
+                    true
+                }
+                _ => return false,
+            };
+            let returned = self.returned(asked);
+            let over_before = returned.is_some_and(|(r, _)| self.at(r) < self.at(finish));
+            let failed = !matches!(returned, Some((_, "returned")));
+            self.w.seen[asked].phase == phase
+                && !over_before
+                && (failed || abandons && asked > finish)
+        })
     }
 
     /// A write that was asked for is made, whoever dropped the `Cx::record` that asked for it.

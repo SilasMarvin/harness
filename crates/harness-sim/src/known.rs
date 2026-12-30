@@ -44,11 +44,6 @@ pub const KNOWN: &[Known] = known! {
     "A resume that waits for the end of an earlier start of its agent, which failed or was given \
      up, does not fail when the harness shuts down, but once that end is journaled."
     ["start/claim-outlasts-stop"]
-
-    "failed-resume-after-finish"
-    "A resume or abandon that fails publishes `DeliveryDropped` for what was sent to it, after the \
-     `AgentFinished` of the run before and with no `AgentSpawned` between them."
-    ["emitted/unspawned"]
 };
 
 impl Known {
