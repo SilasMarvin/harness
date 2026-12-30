@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
@@ -159,6 +160,29 @@ async fn cancelled_or_dropped_follow_releases_wait_and_receiver() {
     tokio::time::timeout(Duration::from_secs(2), async { while head.changed().await.is_ok() {} })
         .await
         .unwrap();
+}
+
+/// Nothing lands after an agent's `AgentFinished`, and a read finds every append polled before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn appends_land_in_the_order_they_are_first_polled_also_when_dropped() {
+    // Appends that race for the connection can happen to land in order once.
+    for _ in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.db");
+        let db = open(&path).await;
+        // Keeps every append waiting until all have been polled.
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let agents: Vec<_> = (0..100).map(|_| AgentId::new()).collect();
+        for agent in &agents {
+            assert!(db.append(&[event(*agent)]).now_or_never().is_none());
+        }
+        assert!(db.append(&[finished(agents[0])]).now_or_never().is_none());
+        other.execute_batch("COMMIT").unwrap();
+        let records: Vec<_> = db.scan(0).try_collect().await.unwrap();
+        let landed: Vec<_> = records.iter().filter_map(|record| record.event.agent()).collect();
+        assert_eq!(landed, [&agents[..], &agents[..1]].concat());
+    }
 }
 
 #[tokio::test]
