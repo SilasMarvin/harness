@@ -31,6 +31,7 @@ impl Checker<'_> {
     pub(super) fn reports(&mut self) {
         let mut found = Found::new();
         self.emissions(&mut found);
+        self.after_finish(&mut found);
         self.marks(&mut found);
         self.lags(&mut found);
         for life in self.sound() {
@@ -79,6 +80,69 @@ impl Checker<'_> {
         }
     }
 
+    /// Nothing of an agent is published after its finish, until it is resumed.
+    fn after_finish(&self, found: &mut Found) {
+        let mut finished = BTreeMap::new();
+        for (i, seen) in self.w.seen.iter().enumerate() {
+            let (What::Received { runtime, event } | What::Telemetry { runtime, event }) =
+                &seen.what
+            else {
+                continue;
+            };
+            let Some(agent) = event.agent() else { continue };
+            let of = (seen.phase, *runtime, agent);
+            match &**event {
+                Event::AgentFinished(_) => _ = finished.insert(of, i),
+                Event::AgentSpawned(_) => _ = finished.remove(&of),
+                // Whoever has its `Cx` may emit for longer.
+                Event::Custom(_) => {}
+                // It was still queued when the agent stopped.
+                Event::DeliveryDropped(dropped) if dropped.reason == DropReason::Finished => {}
+                event => {
+                    if let Some(finish) = finished.get(&of) {
+                        let detail = format!(
+                            "{}: `{}` was yielded at #{i}, and its finish at #{finish}",
+                            self.name(agent),
+                            event.tag()
+                        );
+                        found.push(("emitted", "after-finish".into(), detail));
+                    }
+                }
+            }
+        }
+    }
+
+    /// A write that was asked for is made, whoever dropped the `Cx::record` that asked for it.
+    fn asked_records(
+        &self,
+        agent: AgentId,
+        number: u64,
+        i: usize,
+        written: bool,
+        found: &mut Found,
+    ) {
+        let phase = self.w.seen[i].phase;
+        let returned = || {
+            self.w.seen[i..]
+                .iter()
+                .any(|seen| matches!(seen.what, What::Recorded { number: n, .. } if n == number))
+        };
+        let failed = || self.appends.values().any(|a| a.agent == agent && a.failed());
+        let sound = |life: &Life| {
+            life.agent != agent
+                || life.phase != phase
+                || self.is_sound(life) && life.finish.is_some()
+        };
+        if !written && self.done(phase) && !returned() && !failed() && self.lives.iter().all(sound)
+        {
+            let detail = format!(
+                "{}: mark {number}, asked to be recorded at #{i}, is not in the journal",
+                self.name(agent)
+            );
+            found.push(("record", "lost".into(), detail));
+        }
+    }
+
     /// An event `Cx::record` recorded is in the journal when it returns, and one `Cx::emit` sent
     /// reaches the subscription and no journal.
     fn marks(&self, found: &mut Found) {
@@ -99,6 +163,9 @@ impl Checker<'_> {
         let telemetry: BTreeSet<u64> = telemetry.collect();
         for (i, seen) in self.w.seen.iter().enumerate() {
             match &seen.what {
+                What::Recording { agent, number } => {
+                    self.asked_records(*agent, *number, i, journaled.contains_key(number), found);
+                }
                 What::Recorded { agent, number, ok } => {
                     let written = journaled.get(number).copied().flatten();
                     let failed = || {
@@ -294,7 +361,8 @@ impl Checker<'_> {
         }
         let name = self.name(life.agent);
         // A run of a call that stops while it is parked and stays open is not reported to end.
-        // Another run of it starts once that it is parked is journaled, or none does.
+        // Another run of it starts once that it is parked is journaled, or none does. It stays
+        // parked for that run too, which is left in the same way.
         let mut parked = BTreeSet::new();
         let mut left: BTreeMap<&str, usize> = BTreeMap::new();
         let stays = life.finish.map(|finish| self.kept_parked(life.agent, finish));
@@ -308,7 +376,7 @@ impl Checker<'_> {
                 Event::ToolCallParked(event) => _ = parked.insert(&*event.tool_use),
                 Event::ToolCallUnparked(event) => _ = parked.remove(&*event.tool_use),
                 Event::ToolCallStarted(started) => {
-                    if parked.remove(&*started.tool_use) {
+                    if parked.contains(&*started.tool_use) {
                         *left.entry(&started.tool_use).or_default() += 1;
                     }
                     let tool = tools.entry(&started.tool_use).or_default();
@@ -316,6 +384,7 @@ impl Checker<'_> {
                     tool.2 |= started.origin != ToolCallOrigin::Model;
                 }
                 Event::ToolCallCompleted(ended) => {
+                    parked.remove(&*ended.tool_use);
                     let tool = tools.entry(&ended.tool_use).or_default();
                     tool.1 += 1;
                 }

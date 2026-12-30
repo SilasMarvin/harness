@@ -26,6 +26,9 @@ pub struct Plan {
     pub clients: Vec<Vec<Act>>,
     #[serde(default)]
     pub faults: Faults,
+    /// How long every append takes, whether or not it then fails.
+    #[serde(default)]
+    pub append_takes: Micros,
     #[serde(default)]
     pub recovery: Recovery,
     /// What dropping its journal does.
@@ -337,6 +340,28 @@ pub enum Act {
     },
     /// Does these acts with the `Cx` of a test agent, and drops that.
     TestAgent(Vec<Act>),
+    /// Does each of these lists of acts at the same time as the others, and drops what is left of
+    /// them after `give_up`.
+    Together {
+        each: Vec<Vec<Act>>,
+        #[serde(default)]
+        give_up: Option<Micros>,
+    },
+}
+
+/// An operation of a session, given a request that is built before if it takes one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Operation {
+    BuildRequest,
+    Step,
+    /// A call, whose tool uses the next operation finds open.
+    Call,
+    Sample,
+    Dispatch,
+    /// As [`Move::AppendReply`] does, without the dispatch.
+    AppendReply(Reply),
+    Push,
+    Checkpoint,
 }
 
 /// One step of a [`PolicyPlan::Moves`] policy.
@@ -354,6 +379,20 @@ pub enum Move {
     Sample(usize),
     /// Step, and at the same time wait this long for a delivery.
     StepAndWatch(Micros),
+    /// Run one operation of the session, dropped after `give_up`, and at the same time each of
+    /// these lists of acts with the agent's `Cx`.
+    Beside {
+        op: Operation,
+        #[serde(default)]
+        give_up: Option<Micros>,
+        each: Vec<Vec<Act>>,
+        /// Whether the acts are polled before the operation, rather than after it.
+        #[serde(default)]
+        first: bool,
+        /// Whether the acts are waited for, rather than dropped, once the operation is over.
+        #[serde(default)]
+        stays: bool,
+    },
     /// Take a delivery if one comes in time, and append it.
     Receive(Micros),
     /// Take a delivery if one comes in time, and discard it.
@@ -587,6 +626,12 @@ impl Plan {
                     Move::AppendReply(reply) => {
                         acts.extend(reply.calls.iter().flat_map(|call| &call.acts));
                     }
+                    Move::Beside { op, each, .. } => {
+                        acts.extend(each.iter().flatten());
+                        if let Operation::AppendReply(reply) = op {
+                            acts.extend(reply.calls.iter().flat_map(|call| &call.acts));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -635,6 +680,7 @@ impl Act {
             | Act::TestAgent(acts) => acts.iter().collect(),
             Act::Neglect { act, then, .. } => std::iter::once(&**act).chain(then).collect(),
             Act::Guarded { acts, dropped } => acts.iter().chain(dropped).collect(),
+            Act::Together { each, .. } => each.iter().flatten().collect(),
             Act::Hostile { act, woken, dropped, .. } => {
                 std::iter::once(&**act).chain(woken).chain(dropped).collect()
             }
@@ -674,6 +720,9 @@ const SLOTS: usize = 2;
 /// Times come from a short list, so that events meant to be unrelated often coincide.
 const TIMES: [Micros; 9] = [0, 0, 10, 10, 20, 50, 100, 1_000, 5_000];
 
+/// For what runs beside an operation, so that they often meet.
+const SHORT: [Micros; 6] = [0, 0, 10, 15, 30, 60];
+
 struct Generator {
     rng: Rng,
     agents: usize,
@@ -685,6 +734,10 @@ struct Generator {
 impl Generator {
     fn time(&mut self) -> Micros {
         *self.rng.pick(&TIMES)
+    }
+
+    fn short(&mut self) -> Micros {
+        *self.rng.pick(&SHORT)
     }
 
     fn many<T>(&mut self, most: usize, mut one: impl FnMut(&mut Self) -> T) -> Vec<T> {
@@ -723,6 +776,7 @@ impl Generator {
             agents,
             clients,
             faults: Faults::Drawn { seed, rates: self.rates() },
+            append_takes: self.maybe(3, |g| *g.rng.pick(&[5, 20, 50, 100])).unwrap_or_default(),
             recovery: Recovery {
                 abandon: self.rng.one_in(8),
                 instructions: self.maybe(3, |g| g.rng.below(3) as u8),
@@ -900,7 +954,8 @@ impl Generator {
     }
 
     fn a_move(&mut self) -> Move {
-        match self.rng.below(27) {
+        match self.rng.below(31) {
+            27..=30 => self.beside(),
             0..=6 => Move::Step,
             7 | 8 => Move::StepFor(self.time()),
             9 => Move::CallThenDispatch(self.time()),
@@ -931,6 +986,44 @@ impl Generator {
             }
             _ => Move::Do(self.tool_act()),
         }
+    }
+
+    fn together(&mut self) -> Act {
+        let each = (0..2).map(|_| self.own_acts()).collect();
+        Act::Together { each, give_up: self.maybe(2, Self::short) }
+    }
+
+    fn beside(&mut self) -> Move {
+        let op = match self.rng.below(16) {
+            0..=4 => Operation::Step,
+            5..=7 => Operation::Call,
+            8 | 9 => Operation::Sample,
+            10 | 11 => Operation::Dispatch,
+            12 => Operation::BuildRequest,
+            13 => Operation::AppendReply(self.reply()),
+            14 => Operation::Push,
+            _ => Operation::Checkpoint,
+        };
+        let each = (0..1 + self.rng.below(3)).map(|_| self.own_acts()).collect();
+        let (first, stays) = (self.rng.one_in(4), self.rng.one_in(2));
+        Move::Beside { op, give_up: self.maybe(2, Self::short), each, first, stays }
+    }
+
+    /// What a policy does with its own `Cx` beside something else.
+    fn own_acts(&mut self) -> Vec<Act> {
+        let mut acts = self.maybe(2, |g| Act::Wait(g.short())).into_iter().collect::<Vec<_>>();
+        acts.push(match self.rng.below(10) {
+            0..=2 => Act::AwaitDelivery(5_000),
+            3 | 4 => Act::Record,
+            5 | 6 => Act::Interrupt { to: To::Me, note: self.note() },
+            7 => {
+                let back = self.rng.below(2);
+                Act::InterruptDelivery { to: To::Me, back, note: self.note(), of: None }
+            }
+            8 => Act::CloseInbox(To::Me),
+            _ => self.tool_act(),
+        });
+        acts
     }
 
     fn spawn(&mut self, lifetime: Lifetime) -> Act {
@@ -1011,6 +1104,7 @@ impl Generator {
             29 => self.interrupt_delivery(),
             30 => Act::AwaitDelivery(self.time()),
             31 => Act::Sleep(self.time()),
+            32 if self.rng.one_in(3) => self.together(),
             32 if self.rng.one_in(4) => Act::RecordTooDeep,
             32 if self.rng.one_in(4) => Act::SendTooDeep(self.to()),
             32 if self.rng.one_in(4) => Act::AwaitToken(self.time()),

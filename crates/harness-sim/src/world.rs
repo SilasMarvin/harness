@@ -184,6 +184,11 @@ pub enum What {
         stopped: bool,
         result: Result<String, String>,
     },
+    /// The write of the mark `number` was asked for with `Cx::record`.
+    Recording {
+        agent: AgentId,
+        number: u64,
+    },
     /// `Cx::record` of the mark `number` returned.
     Recorded {
         agent: AgentId,
@@ -1323,6 +1328,9 @@ impl What {
             }
             What::Replied { token, ok } => {
                 format!("reply to {token} {}", if *ok { "accepted" } else { "refused" })
+            }
+            What::Recording { agent, number } => {
+                format!("record  mark {number} by {} is asked for", name(agent))
             }
             What::Recorded { agent, ok: true, .. } => format!("record  by {}", name(agent)),
             What::Recorded { agent, .. } => format!("record  by {} failed", name(agent)),

@@ -283,8 +283,13 @@ impl Checker<'_> {
                 continue;
             }
             let phase = self.w.seen[asked].phase;
-            let stops = parent.and_then(|parent| self.life_of(parent, asked));
-            let stops = stops.map_or_else(Vec::new, |life| self.stops(life, returned));
+            // It may run in the other runtime too.
+            let parent = self.lives.iter().rfind(|life| {
+                Some(life.agent) == parent
+                    && (life.runtime, life.phase) == (runtime, phase)
+                    && life.from < asked
+            });
+            let stops = parent.map_or_else(Vec::new, |life| self.stops(life, returned));
             let stop = stops
                 .iter()
                 .filter_map(|(_, done, _)| *done)
@@ -351,8 +356,16 @@ impl Checker<'_> {
             let Some(from) = asked.iter().find(is_open).copied() else { continue };
             let may_live = |asked: &&usize| {
                 let life = self.lives.iter().find(|life| life.asked == **asked);
-                // One that fails once its agent is journaled leaves that to end.
+                // One that fails once its agent is to be journaled leaves that to end.
+                let label = match &self.w.seen[**asked].what {
+                    What::Spawning { label, .. } => Some(label),
+                    _ => None,
+                };
+                let ends = self.appends.range(from..).any(|(_, append)| {
+                    label.is_some_and(|label| *label == self.name(append.agent))
+                });
                 let failed = life.is_none()
+                    && !ends
                     && matches!(self.returned(**asked), Some((at, "failed")) if at < from);
                 let noticed = life.and_then(|life| self.noticed(life));
                 !failed && noticed.is_none_or(|noticed| noticed > from)
@@ -515,7 +528,10 @@ impl Checker<'_> {
                 let stopped = self.cause_of(life).is_some_and(|(_, cause, _)| {
                     cause.is_some_and(|cause| cause != CancelCause::ShutDown)
                 });
-                let mine = life.parent == Some(*agent) && life.lifetime != Lifetime::Detached;
+                let mine = life.parent == Some(*agent)
+                    && life.lifetime != Lifetime::Detached
+                    && life.asked < dropped
+                    && life.finish.is_some();
                 let down = self.is_going_down(life.runtime, life.phase, dropped);
                 mine && ran_on && !stopped && !down
             });
@@ -865,7 +881,9 @@ impl Checker<'_> {
                     "append #{at} of {} ends after the shutdown that returned at #{returned}",
                     self.name(append.agent)
                 );
-                found.push(("shutdown", "append", detail));
+                // A client's test agent, which no life is of.
+                let test = self.lives.iter().all(|life| life.agent != append.agent);
+                found.push(("shutdown", if test { "test-append" } else { "append" }, detail));
             }
         }
     }

@@ -11,6 +11,7 @@ use harness_core::Error;
 use harness_core::Event;
 use harness_core::Lifetime;
 use harness_core::Message;
+use harness_core::Record;
 use harness_core::Role;
 use harness_core::StopReason;
 use serde::Deserialize;
@@ -849,15 +850,20 @@ impl Checker<'_> {
                 let (records, latest) =
                     (self.records_at(life.agent, shown), self.records_at(life.agent, at));
                 let told = self.told_of(&records, shown);
-                // A receive journals nothing, and may be suspended once it has its outcome, while
-                // what an operation before it left is journaled.
-                let received = self.received_from(shown).map(|from| self.told_of(&records, from));
                 let name = self.name(life.agent);
                 let excused = life.failure.is_some_and(|failure| failure < at);
                 let excused = excused || self.waited_through_cx(life, at);
+                // A receive waits for no write, so what an operation before it left may be
+                // journaled as it returns and not show yet.
+                let agrees = |told: &[&Stored]| differs(state, told, &latest, excused).is_none();
+                let received = self.received_from(shown).is_some_and(|from| {
+                    let before = (0..from).rfind(|seen| self.at(*seen) < self.at(from));
+                    (before.map_or(0, |before| before + 1)..=from)
+                        .any(|told| agrees(&self.told_of(&records, told)))
+                });
                 if let Some(difference) = differs(state, &records, &latest, excused)
-                    && differs(state, &told, &latest, excused).is_some()
-                    && received.is_none_or(|told| differs(state, &told, &latest, excused).is_some())
+                    && !agrees(&told)
+                    && !received
                 {
                     let detail = format!("{name} at #{at}: {difference}");
                     found.push(("live-state", String::new(), detail));
@@ -1081,8 +1087,16 @@ impl Checker<'_> {
                             found.push(("model-call-after-failure", detail));
                         }
                         let at = |at| texts(&replay(self.records_at(life.agent, at)).history);
-                        // An interrupt's note may have followed the request that it samples.
-                        let sampled = samples.then_some(built).flatten();
+                        // An interrupt's note may have followed the request that it samples, or
+                        // sends though something else had the report of that interrupt.
+                        let noted = |built: usize| {
+                            self.appends_of(life).any(|(at, append)| {
+                                let is_it =
+                                    |e: &Arc<Event>| matches!(&**e, Event::AgentInterrupted(_));
+                                (built..i).contains(&at) && append.events.iter().any(is_it)
+                            })
+                        };
+                        let sampled = built.filter(|built| samples || noted(*built));
                         let request = texts(messages);
                         // A policy may send a request again.
                         let again =
@@ -1442,6 +1456,20 @@ impl Checker<'_> {
                 (!interrupted && !self.resumes_interrupted(life))
                     .then(|| "interrupted-by-nobody".into())
             }
+            Error::UnansweredToolUses(_)
+                if self.is_moves(agent) && {
+                    // They may have been answered since.
+                    let failed = self.w.seen[..at].iter().rposition(|seen| {
+                        matches!(&seen.what, What::SessionEnded {
+                            agent: a, error: Some(Error::UnansweredToolUses(_)), ..
+                        } if *a == agent)
+                    });
+                    let history = replay(self.records_at(agent, failed.unwrap_or(at))).history;
+                    rules::check(&history).1 > 0
+                } =>
+            {
+                None
+            }
             Error::Provider(_)
                 if fired(
                     Io::Reply,
@@ -1769,11 +1797,23 @@ impl Checker<'_> {
                      journaled {journaled:?}",
                     self.name(agent)
                 );
-                found.push(detail);
+                found.push(("", detail));
+            }
+            let events = self.appends_of(life).flat_map(|(_, append)| &append.events);
+            let record = |event: &Arc<Event>| Record { seq: 0, ts_millis: 0, event: event.clone() };
+            let read = harness_core::usage(events.map(record));
+            let read_so = (read.model_calls, read.tokens.input_tokens);
+            if life.failure.is_none() && read_so != (model_calls, input_tokens) {
+                let detail = format!(
+                    "{} reports {model_calls} model calls and {input_tokens} tokens, and its \
+                     records say {read:?}",
+                    self.name(agent)
+                );
+                found.push(("of-records", detail));
             }
         }
-        for detail in found {
-            self.broke("usage", "", detail);
+        for (tag, detail) in found {
+            self.broke("usage", tag, detail);
         }
     }
 

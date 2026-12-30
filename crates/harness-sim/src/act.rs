@@ -271,7 +271,14 @@ impl Actor {
                         self.world.saw(What::Emitted { agent, number });
                         return Ok(());
                     }
-                    let ok = cx.record(&mark).await.is_ok();
+                    let mut recording = std::pin::pin!(cx.record(&mark));
+                    let ok = match futures::poll!(&mut recording) {
+                        Poll::Ready(recorded) => recorded.is_ok(),
+                        Poll::Pending => {
+                            self.world.saw(What::Recording { agent, number });
+                            recording.await.is_ok()
+                        }
+                    };
                     self.world.saw(What::Recorded { agent, number, ok });
                 }
                 Act::RecordTooDeep => {
@@ -455,6 +462,10 @@ impl Actor {
                     }
                 }
                 Act::Shutdown | Act::DropHarness | Act::DropHarnessOutside => {}
+                Act::Together { each, give_up } => {
+                    let each = each.iter().map(|acts| self.all(acts));
+                    self.world.until(*give_up, futures::future::join_all(each)).await;
+                }
                 Act::Neglect { act, after, then } => {
                     let begun = self.world.with(|w| w.seen.len());
                     let patience = self.world.sim().wait(*after);

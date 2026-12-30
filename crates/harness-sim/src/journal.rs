@@ -55,6 +55,9 @@ impl Journal for SimJournal {
         let agent = events[0].agent().expect("a journaled event belongs to an agent");
         let append = world.with(|w| w.begin_append(runtime, events));
         let fault = world.start(Io::Append, runtime, &world.name(agent), Some(agent)).await;
+        if world.plan.append_takes > 0 {
+            world.wait(world.plan.append_takes).await;
+        }
         let fault = match fault {
             Some(Fault::Down) => {
                 world.with(|w| w.take_down(runtime));

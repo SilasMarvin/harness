@@ -44,6 +44,30 @@ pub const KNOWN: &[Known] = known! {
     "A resume that waits for the end of an earlier start of its agent, which failed or was given \
      up, does not fail when the harness shuts down, but once that end is journaled."
     ["start/claim-outlasts-stop"]
+
+    "dropped-call-keeps-no-text"
+    "An interrupted call that is dropped while the report waits behind another write is journaled \
+     without the text it had streamed."
+    ["interrupt/empty-reply" "interrupt/streamed"]
+
+    "step-beside-a-wait"
+    "A step does not end with an interrupt that comes between its model call and its dispatch while \
+     the policy also waits for input, or with one of the delivery it serves."
+    ["interrupt/goes-on" "interrupt/later-note"]
+
+    "usage-after-append-reply"
+    "`usage` of an agent's records leaves out a sample that follows an appended reply."
+    ["usage/of-records"]
+
+    "failed-after-finish"
+    "The failure of a dropped sample is published after its agent has finished, when the write \
+     before the sample's fails."
+    ["emitted/after-finish"]
+
+    "test-agent-record-lost"
+    "A record that a test agent asked for is not written, or not waited for by a shutdown, when the \
+     last of its `Cx`s is dropped."
+    ["record/lost" "shutdown/test-append"]
 };
 
 impl Known {

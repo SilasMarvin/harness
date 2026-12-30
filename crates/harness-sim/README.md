@@ -20,6 +20,9 @@ a debug and a release build of one commit can differ.
 - A plan (`src/plan.rs`) has agents, each with a policy (those of harness-policies, or moves made
   one by one), a scripted model, tools and middleware; clients that spawn, message, interrupt,
   cancel, resume and shut down; faults; and a schedule. A seed generates one.
+- A policy of moves can do other things while an operation of its session runs, such as wait for a
+  delivery, record an event or interrupt itself, and drop the operation part way. A journal that
+  takes its time over every append makes such writes wait for each other.
 - It can also misuse core as a caller may: start something and stop polling it, poll it with
   another waker, panic or call back into the harness where core wakes a waker or drops a value,
   spawn into a reservation twice or from another harness, and drop a harness where nothing can be

@@ -396,7 +396,7 @@ impl Checker<'_> {
                     {
                         continue;
                     }
-                    // What a `recv` returned is seen to be taken a little later.
+                    // What a `recv` took is seen to be taken a little later.
                     let taking = |message: &Message<'_>| {
                         message.taken.is_some_and(|taken| {
                             let ends = |what: &What| {
@@ -406,7 +406,9 @@ impl Checker<'_> {
                             let returned =
                                 self.between(life.from, taken).filter(|(_, what)| ends(what));
                             returned.last().is_some_and(|(returned, _)| {
-                                returned < i && self.at(returned) == self.at(taken)
+                                self.at(returned) == self.at(taken)
+                                    && self.at(returned) <= self.at(i)
+                                    && self.received_from(returned).is_some_and(|from| from < i)
                             })
                         })
                     };

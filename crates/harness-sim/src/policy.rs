@@ -6,6 +6,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::task::Poll;
 
 use async_trait::async_trait;
 use futures::FutureExt;
@@ -13,6 +14,7 @@ use harness_core::AgentId;
 use harness_core::Block;
 use harness_core::Error;
 use harness_core::Message;
+use harness_core::ModelRequest;
 use harness_core::Outcome;
 use harness_core::Policy;
 use harness_core::Result;
@@ -33,6 +35,7 @@ use crate::agent::user;
 use crate::plan::Act;
 use crate::plan::Micros;
 use crate::plan::Move;
+use crate::plan::Operation;
 use crate::plan::Reply;
 use crate::rules;
 use crate::world::Live;
@@ -158,18 +161,24 @@ impl Moves {
         result
     }
 
-    /// A step, once the calls that an earlier one, dropped, left parked are dispatched again.
+    /// A step, once the calls that an earlier one left open are dispatched.
     async fn step(&self, session: &mut Session) -> Result<()> {
         let agent = session.cx().agent_id();
-        let request = match self.call(agent, "build_request", session.build_request()).await {
-            Err(Error::UnansweredToolUses(_)) => {
-                self.call(agent, "dispatch", session.dispatch(self.at_once)).await?;
-                self.call(agent, "build_request", session.build_request()).await?
-            }
-            request => request?,
-        };
+        let request = self.request(session).await?;
         self.call(agent, "step", session.step(request, self.at_once)).await?;
         Ok(())
+    }
+
+    /// A request, once the tool uses that are still open are dispatched.
+    async fn request(&self, session: &mut Session) -> Result<ModelRequest> {
+        let agent = session.cx().agent_id();
+        match self.call(agent, "build_request", session.build_request()).await {
+            Err(Error::UnansweredToolUses(_)) => {
+                self.call(agent, "dispatch", session.dispatch(self.at_once)).await?;
+                self.call(agent, "build_request", session.build_request()).await
+            }
+            request => request,
+        }
     }
 
     async fn push(&self, session: &mut Session, message: Message) -> Result<()> {
@@ -209,14 +218,18 @@ impl Moves {
         self.push(session, user(token)).await
     }
 
-    /// Append `reply` as that of a call made elsewhere, then dispatch its tool uses.
-    async fn append_reply(&self, session: &mut Session, reply: &Reply) -> Result<()> {
-        let agent = session.cx().agent_id();
+    /// `reply` as that of a call made elsewhere.
+    fn elsewhere(&self, reply: &Reply) -> Outcome {
         let number = self.world.number();
         let (mut content, stop, usage) = answered(reply, number, |i| format!("e{number}.{i}"));
         content[0] = Block::text(format!("{ELSEWHERE}{number}"));
-        let message = Arc::new(Message::new(Role::Assistant, content));
-        let outcome = Outcome::new(message, stop, usage);
+        Outcome::new(Arc::new(Message::new(Role::Assistant, content)), stop, usage)
+    }
+
+    /// Append `reply` as that of a call made elsewhere, then dispatch its tool uses.
+    async fn append_reply(&self, session: &mut Session, reply: &Reply) -> Result<()> {
+        let agent = session.cx().agent_id();
+        let outcome = self.elsewhere(reply);
         self.call(agent, "append_reply", session.append_reply(outcome)).await?;
         self.call(agent, "dispatch", session.dispatch(self.at_once)).await
     }
@@ -263,6 +276,35 @@ impl Moves {
                     race(await_delivery(world, &cx, world.run_of(agent), true), world.wait(*wait));
                 let step = self.call(agent, "step", session.step(request, self.at_once));
                 futures::join!(step, watch).0?;
+            }
+            Move::Beside { op, give_up, each, first, stays } => {
+                let request = match op {
+                    Operation::Step | Operation::Call | Operation::Sample => {
+                        Some(self.request(session).await?)
+                    }
+                    _ => None,
+                };
+                let actor = Actor::holding(world.clone(), self.runtime, session.cx().clone());
+                let beside = futures::future::join_all(each.iter().map(|acts| actor.all(acts)));
+                let mut beside = std::pin::pin!(beside);
+                let operation = world.until(*give_up, self.operate(session, op, request));
+                let mut operation = std::pin::pin!(operation);
+                let (mut ended, mut over) = (None, false);
+                let made = std::future::poll_fn(|cx| {
+                    over = over || *first && beside.as_mut().poll(cx).is_ready();
+                    if ended.is_none()
+                        && let Poll::Ready(made) = operation.as_mut().poll(cx)
+                    {
+                        ended = Some(made);
+                    }
+                    let last = !first && (*stays || ended.is_none());
+                    over = over || last && beside.as_mut().poll(cx).is_ready();
+                    match over || !stays {
+                        true => ended.take().map_or(Poll::Pending, Poll::Ready),
+                        false => Poll::Pending,
+                    }
+                });
+                made.await.transpose()?;
             }
             Move::Receive(patience) => self.receive(session, *patience).await?,
             Move::Discard(patience) => {
@@ -322,6 +364,40 @@ impl Moves {
             Move::Panic => panic!("sim: the policy panicked"),
         }
         Ok(())
+    }
+
+    /// Runs `op` with `request`, which it is given if it takes one.
+    async fn operate(
+        &self,
+        session: &mut Session,
+        op: &Operation,
+        request: Option<ModelRequest>,
+    ) -> Result<()> {
+        let agent = session.cx().agent_id();
+        match (op, request) {
+            (Operation::Step, Some(request)) => {
+                self.call(agent, "step", session.step(request, self.at_once)).await.map(drop)
+            }
+            (Operation::Call, Some(request)) => {
+                self.call(agent, "call", session.call(request)).await.map(drop)
+            }
+            (Operation::Sample, Some(request)) => {
+                self.call(agent, "sample", session.sample(request)).await.map(drop)
+            }
+            (Operation::Dispatch, _) => {
+                self.call(agent, "dispatch", session.dispatch(self.at_once)).await
+            }
+            (Operation::AppendReply(reply), _) => {
+                let outcome = self.elsewhere(reply);
+                self.call(agent, "append_reply", session.append_reply(outcome)).await
+            }
+            (Operation::Push, _) => {
+                let text = format!("prompt {}", self.world.number());
+                self.push(session, user(text)).await
+            }
+            (Operation::Checkpoint, _) => self.compact(session).await,
+            _ => self.call(agent, "build_request", session.build_request()).await.map(drop),
+        }
     }
 
     /// Checkpoint the latest part of the history. If that is refused, as the session did not show

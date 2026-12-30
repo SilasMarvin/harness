@@ -1,0 +1,26 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "AppendReply": {}
+          },
+          {
+            "Sample": 1
+          }
+        ]
+      }
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ]
+}

@@ -79,7 +79,10 @@ impl Checker<'_> {
             let returned = matches!(tool.result, Some(Ok(text) | Err(text)) if text != "panicked");
             let Some(life) = self.life_of(tool.agent, tool.begun) else { continue };
             let ended = tool.ended.unwrap_or(self.w.seen.len());
-            let stopped = self.may_stop(life, ended) || tool.invoked && self.call_over(life, ended);
+            // What the policy still runs through a `Cx` stops as it returns.
+            let over =
+                || self.call_over(life, ended) || life.ended.is_some_and(|over| over < ended);
+            let stopped = self.may_stop(life, ended) || tool.invoked && over();
             if tool.stopped && returned && self.is_sound(life) && !stopped {
                 let detail = format!(
                     "{}: nothing stopped call {call}, whose token is",
@@ -369,12 +372,27 @@ impl Checker<'_> {
             },
             _ => false,
         });
-        let asked = asked.last().map_or(life.from, |(asked, _)| asked);
-        self.between(asked, at).any(|(_, what)| {
-            matches!(what, What::SessionDropped {
-                agent,
-                call: "call" | "append_reply" | "step" | "dispatch", .. } if *agent == life.agent)
-        })
+        let drops = |from: usize, to: usize| {
+            self.between(from, to).any(|(_, what)| {
+                matches!(what, What::SessionDropped {
+                    agent,
+                    call: "call" | "append_reply" | "step" | "dispatch", .. } if *agent == life.agent)
+            })
+        };
+        let replies = |from: usize, to: usize| {
+            self.appends_of(life).any(|(i, append)| {
+                (from..to).contains(&i)
+                    && append.events.iter().any(
+                        |event| matches!(&**event, Event::MessageAppended(m) if m.stop.is_some()),
+                    )
+            })
+        };
+        // It may be that of a call dropped before the last, which waited for it.
+        let asked: Vec<usize> = asked.map(|(asked, _)| asked).collect();
+        let asked = asked.into_iter().rev().reduce(|next, before| {
+            if drops(before, next) && !replies(before, made) { before } else { next }
+        });
+        drops(asked.unwrap_or(life.from), at)
     }
 
     /// A reply is journaled with its completion, which says what the call used, why it stopped and
@@ -436,7 +454,18 @@ impl Checker<'_> {
                     }
                     _ => None,
                 });
-                if last_call.last() == Some("checkpoint") {
+                // One that was dropped may be journaled by the start of the next call.
+                let dropped = self.between(life.from, at).filter(|(_, what)| {
+                    matches!(what, What::SessionDropped { agent, call: "checkpoint", .. }
+                        if *agent == life.agent)
+                });
+                let left = dropped.last().is_some_and(|(dropped, _)| {
+                    let checkpoints = |e: &Arc<Event>| matches!(&**e, Event::ContextCheckpoint(_));
+                    !self.appends_of(life).any(|(i, append)| {
+                        (dropped..at).contains(&i) && append.events.iter().any(checkpoints)
+                    })
+                });
+                if last_call.last() == Some("checkpoint") || left {
                     continue;
                 }
                 let before = replay(self.records_at(life.agent, at)).history;
