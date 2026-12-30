@@ -49,8 +49,9 @@ inputs given and the effects returned, which [`Machine/Io.lean`](Machine/Io.lean
 [`Machine/Trace.lean`](Machine/Trace.lean) describe over plain lists and numbers, and what the
 kernel asks of the driver, which is in [`Machine/Asks.lean`](Machine/Asks.lean), what of that was
 answered, which is in [`Machine/Outstanding.lean`](Machine/Outstanding.lean), of interrupts, which
-is in [`Machine/Interrupts.lean`](Machine/Interrupts.lean), and of dropped dispatches and calls to
-the model, which is in [`Machine/Drops.lean`](Machine/Drops.lean).
+is in [`Machine/Interrupts.lean`](Machine/Interrupts.lean), of dropped dispatches and calls to the
+model, which is in [`Machine/Drops.lean`](Machine/Drops.lean), and when an operation begins and what
+it does, which is in [`Machine/Turns.lean`](Machine/Turns.lean).
 
 | | Theorems |
 |---|---|
@@ -78,6 +79,7 @@ the model, which is in [`Machine/Drops.lean`](Machine/Drops.lean).
 | After a stop or a failed write every chain and call that runs has been told to stop, and so has every call of a dropped dispatch and of a policy that has returned. The same holds while an accepted interrupt has no answer. Each is told once, while it runs, with the cause that is recorded if one is | `told_to_stop`, `interrupt_stops`, `dropped_told`, `told_once` |
 | After a stop the kernel asks for a bounded number of things: at most 26 for each input before it, one for each call that runs, and one for each operation or record that is requested later | `asks_bounded` |
 | A stopped agent ends. While something it asked for is outstanding, some input answers it. The driver can give no more such answers than it was asked for things before the stop and `asks_bounded` allows after it. Once nothing is outstanding and the policy has returned or never ran, an agent that wrote anything is over | `stopped_ends` |
+| Operations run one at a time, in the order in which the policy began them, but for samples, which may run together. Once an operation shows that it has begun, by its chain, a call, a write of its messages or its reply, each one before it was answered, and nothing more is done for that one. Only the usage of a sample may be recorded later | `one_at_a_time` |
 
 The hypotheses of `stopped_ends` are the driver's part: that it goes on answering, and that the
 policy returns. The kernel cannot make either happen. An answer to a write is `Written`, to a chain
@@ -122,7 +124,7 @@ reaches it.
 | `History/Examples.lean` | Small legal and illegal journals, to check the rules by |
 | `History/Model.lean`, `History/Exact.lean` | The kernel's history over plain lists, and the proof that it keeps the rules |
 | `History/Loops.lean`, `History/Refine.lean`, `History/Replay.lean` | The proof that each translated function returns what the model does |
-| `Machine/Io.lean`, `Machine/Trace.lean`, `Machine/Asks.lean`, `Machine/Outstanding.lean`, `Machine/Interrupts.lean`, `Machine/Drops.lean` | The inputs and effects of a run, and what a log of them says |
+| `Machine/Io.lean`, `Machine/Trace.lean`, `Machine/Asks.lean`, `Machine/Outstanding.lean`, `Machine/Interrupts.lean`, `Machine/Drops.lean`, `Machine/Turns.lean` | The inputs and effects of a run, and what a log of them says |
 | `Machine/View.lean` | How a value of the translated types reads as one of the model's |
 | `Machine/Theorems.lean` | The theorems about the code |
 | `Machine/Model.lean` | The state machine over plain lists, with a log of what passed |
@@ -154,6 +156,9 @@ reaches it.
 | `Machine/Wakes.lean` | Why a wait has no answer yet |
 | `Machine/Coming.lean`, `Machine/Abandoned.lean`, `Machine/Cleared.lean` | What is durable or will be, and why it answers the calls of a dropped dispatch |
 | `Machine/Stages.lean`, `Machine/Replied.lean`, `Machine/Carried.lean` | What becomes of the calls that a reply asks for, and why they are answered if the call to the model was dropped |
+| `Machine/Samples.lean`, `Machine/Concerns.lean` | Which operations the state and the effects are about |
+| `Machine/Activates.lean`, `Machine/Drives.lean` | When the turn of an operation comes, and what each action does to those there are |
+| `Machine/Sequence.lean` | Why operations run one after the other |
 | `Machine/Refine/` | The proof that each translated function returns what the model does |
 | `Check.lean` | The exported theorems, and the check of what they rest on |
 

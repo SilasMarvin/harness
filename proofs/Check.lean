@@ -53,7 +53,9 @@ def exported : List Name := [
   -- 9. Progress.
   ``Machine.nothing_stalls, ``Machine.no_lost_wakeup, ``Machine.nothing_starts,
   ``Machine.asks_bounded, ``Machine.stopped_ends, ``Machine.told_to_stop,
-  ``Machine.interrupt_stops, ``Machine.dropped_told, ``Machine.told_once]
+  ``Machine.interrupt_stops, ``Machine.dropped_told, ``Machine.told_once,
+  -- 11. Operations.
+  ``Machine.one_at_a_time]
 
 def standard : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 

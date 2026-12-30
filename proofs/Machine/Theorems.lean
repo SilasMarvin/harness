@@ -12,6 +12,7 @@ import Machine.Prompt
 import Machine.Refine.Step
 import Machine.Reports
 import Machine.Rests
+import Machine.Sequence
 import Machine.Starts
 import Machine.Unreported
 import Machine.Wakes
@@ -22,7 +23,7 @@ import Machine.Window
 
 The theorems about the translated `step`, for every run: any inputs whatsoever, one after the other,
 from `State::new`. The other files of this directory hold the proofs; to know what is proved, read
-`Io`, `Trace`, `Asks`, `Outstanding`, `Interrupts`, `Drops`, `View` and this file.
+`Io`, `Trace`, `Asks`, `Outstanding`, `Interrupts`, `Drops`, `Turns`, `View` and this file.
 -/
 
 open Aeneas Aeneas.Std Result
@@ -723,5 +724,28 @@ theorem told_once (r : Run keepParked run g) (b : Bounded (View.log run)) :
   have k := (Refine.telling r b).2.2.1.once.right
   simp only [Refine.between_log] at k
   exact ⟨fun past _ _ rest e => k past _ rest e, fun past _ _ _ rest e => k past _ rest e⟩
+
+/-! ## 11. Operations -/
+
+/-- Operations run one at a time, in the order in which the policy began them, but for samples. When
+an operation shows that it has begun, each one before it was answered, and nothing more is done for
+that one: no chain or call of it is started or told to stop, nothing is written for it, and it gets
+no second reply. Two samples may run together: there the earlier one was started at least, or
+answered. The usage of a sample, a record in the journal, may be written later. -/
+theorem one_at_a_time (r : Run keepParked run g) (b : Bounded (View.log run))
+    {past rest : List Event} {e : Event} (h : View.log run = past ++ e :: rest)
+    {first next : Nat} {request request' : Request} (h1 : Operation (View.log run) first request)
+    (h2 : Operation (View.log run) next request') (hlt : first < next) (hb : e.Begins next) :
+    first ∈ replies past ∧ (∀ later ∈ e :: rest, ¬ later.IsOf first) ∨
+      (request = .sample ∧ request' = .sample) ∧
+        (first ∈ replies past ∨ .effect (.run first) ∈ past) := by
+  obtain ⟨-, k⟩ := r.model (P := State.Turning) b (.new _) fun _ _ k c p => p.step k.good c
+  have k := k.turns.log
+  rw [Refine.between_log] at k
+  refine (k past e rest h next ⟨_, h2⟩ hb first hlt ⟨_, h1⟩).imp id fun ⟨h3, h4, h5⟩ => ?_
+  have h6 := h1.1.symm.trans h3.1
+  have h7 := h2.1.symm.trans h4.1
+  simp only [Option.some.injEq, Input.begin.injEq, true_and] at h6 h7
+  exact ⟨⟨h6, h7⟩, h5⟩
 
 end Machine
