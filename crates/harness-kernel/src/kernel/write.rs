@@ -242,8 +242,9 @@ impl State {
         for sample in drain(&mut self.samples) {
             tell(out, sample.op, Err(Error::Dropped));
         }
+        // A wait may outlive the policy, as no other of these does.
         for op in drain(&mut self.telling) {
-            tell(out, op, Err(Error::Dropped));
+            tell(out, op, Err(Error::Closed));
         }
         match self.op {
             Op::Context { op, .. }

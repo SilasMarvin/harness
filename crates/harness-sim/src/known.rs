@@ -30,11 +30,6 @@ macro_rules! known {
 
 /// Every known bug.
 pub const KNOWN: &[Known] = known! {
-    "wait-dropped-by-nobody"
-    "A wait for input through the policy's own `Cx` fails as a dropped call would, when the policy \
-     returns while the interrupt the wait is to report is being journaled."
-    ["error/wait-dropped-by-nobody"]
-
     "cancel-late"
     "`cancel` can return before the tokens of a descendant are cancelled, when another task was \
      passing the same stop on to it."

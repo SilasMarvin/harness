@@ -25,7 +25,7 @@ const SCENARIOS: &[(&str, &str)] = scenarios![
     "token-at-cancel" "interrupt-twice" "interrupt-delivery-twice" "interrupt-once-closed"
     "interrupt-after-dropped-step" "stream-left-open" "spawn-on-finish" "tools-drop-panic"
     "errors-of-others" "too-deep" "resume-twice-at-once" "compact-in-two-runtimes" "dropped-call" "step-beside-wait"
-    "append-then-sample" "dropped-sample" "test-record" "dropped-parked" "failed-spawn" "failed-resume"
+    "append-then-sample" "dropped-sample" "test-record" "dropped-parked" "failed-spawn" "failed-resume" "return-as-a-wait-reports"
 ];
 
 /// Each scenario and its name.

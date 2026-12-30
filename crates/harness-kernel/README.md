@@ -101,7 +101,8 @@ Stops and interrupts:
   not, as it belongs to the work that follows.
 - A sample learns of the interrupt that cut it, and of no other.
 - A stop, a failed write or the return of the policy answers at once every interrupt whose report is
-  not already queued.
+  not already queued. The return also ends every wait with `Closed`, one that was to be told of an
+  interrupt included.
 - Cancels and interrupts answer parked calls, and so does a dropped dispatch. A shutdown and the
   return of the policy leave open those not answered by then, if the agent keeps parked calls.
 

@@ -484,6 +484,35 @@ async fn a_wait_during_a_step_does_not_take_the_steps_interrupt() {
     check_settled(&harness, &journal).await;
 }
 
+/// The wait runs in a task of its own, and the interrupt it is to report is being journaled.
+#[tokio::test]
+async fn a_wait_that_outlives_the_policy_says_that_the_inbox_is_closed() {
+    let gate = Gate::new();
+    let hold = gate.clone();
+    let (harness, journal) =
+        faulty(move |append, _| (append == 2).then(|| Fault::Hold(hold.clone())));
+    let (reached, (tell, mut waited)) = (gate.clone(), tokio::sync::mpsc::unbounded_channel());
+    let policy = policy(move |session| {
+        let (cx, reached, tell) = (session.cx().clone(), reached.clone(), tell.clone());
+        async move {
+            cx.interrupt(cx.agent_id(), None)?;
+            cx.close_inbox(cx.agent_id())?;
+            tokio::spawn(async move { tell.send(cx.wait_for_delivery().await) });
+            reached.reached().await;
+            done()
+        }
+        .boxed()
+    });
+    let handle = harness.spawn(Agent::new(provider([]), policy)).execute().await.unwrap();
+    let ended = waited.recv().await.unwrap();
+    gate.open();
+    handle.join().await.unwrap();
+    assert!(matches!(ended, Err(Error::Closed)), "{ended:?}");
+    let events = brief(&journal.events_of(handle.id()));
+    assert_eq!(events, ["agent_spawned", "interrupted", "finished"]);
+    check_settled(&harness, &journal).await;
+}
+
 /// The report of the interrupt waits behind another write as the call is dropped.
 #[tokio::test]
 async fn an_interrupted_call_dropped_before_its_report_is_written_keeps_its_text() {

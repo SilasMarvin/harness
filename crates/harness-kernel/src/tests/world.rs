@@ -869,6 +869,10 @@ impl World {
             (_, Err(Error::Journal)) => {
                 ensure!(self.failed && !self.refused, "a journal error without one: {asked:?}");
             }
+            // A wait may outlive the policy, and nobody dropped that one.
+            (Want::Receive(how), Err(Error::Dropped)) => {
+                ensure!(!self.returned, "{how:?} dropped by the return of the policy");
+            }
             (_, Err(Error::Dropped)) => {}
             // The policy has dropped what it waited for.
             (Want::Op(_), Err(Error::Closed)) if self.returned => {}
