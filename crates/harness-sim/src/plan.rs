@@ -310,8 +310,8 @@ pub enum Act {
         #[serde(default)]
         dropped: Vec<Act>,
     },
-    /// Polls `act` once, with a waker that does `woken` when it is woken and `dropped` when it is
-    /// dropped, and goes on with `act` after this long.
+    /// Polls `act` once, with a waker that does `woken` when it is woken and `dropped` whenever a
+    /// clone of it is dropped, and goes on with `act` after this long.
     Hostile {
         act: Box<Act>,
         #[serde(default)]
