@@ -336,7 +336,7 @@ impl CallGuard {
     fn ended(&self, result: Result<ToolValue, ToolError>) {
         let result = checked_value(result);
         self.driver.with(|inner, after| {
-            // First, since hearing of it forgets what no write is to use.
+            // First and once, since hearing of it forgets what no write is to use.
             inner.shut_down(after);
             let Some(run) = inner.calls.remove(&(self.dispatch, self.call)) else { return };
             let end = match result {
@@ -347,7 +347,7 @@ impl CallGuard {
                 }
             };
             let (dispatch, call) = (self.dispatch, self.call);
-            inner.input(Input::CallEnded { dispatch, call, end }, after);
+            inner.step(Input::CallEnded { dispatch, call, end }, after);
         });
     }
 }

@@ -483,7 +483,7 @@ impl Driver {
         input: impl FnOnce(&mut Ids) -> Input,
     ) {
         self.with(|inner, after| {
-            // First, since hearing of it forgets what no write is to use.
+            // First and once, since hearing of it forgets what no write is to use.
             inner.shut_down(after);
             match ended {
                 Ok(bodies) => _ = inner.given.insert(op, bodies.into()),
@@ -491,7 +491,7 @@ impl Driver {
             }
             inner.cut.insert(op, text);
             let input = input(&mut inner.ids);
-            inner.input(input, after);
+            inner.step(input, after);
         });
     }
 
