@@ -361,6 +361,13 @@ impl State {
             holds!(!none_open, "a landed reply left calls open");
         }
 
+        if self.stepping {
+            let begun = !matches!(self.phase, Phase::New | Phase::Starting);
+            holds!(begun, "a step began while the policy ran");
+            let other = matches!(self.op, Op::Context { .. }) || !self.samples.is_empty();
+            holds!(!other, "a step began last");
+        }
+
         let halted = self.stop.is_some() || self.failed || self.interrupt.is_some();
         let samples = self.samples.iter().all(|s| s.cut || s.ended);
         holds!(implies(halted, chain != Some(false) && samples), "a halt reaches every chain");
@@ -389,7 +396,10 @@ impl State {
             let writes = self.count(|t| matches!(t, Then::Call { call, .. } if *call == id));
             holds!(call.writes == writes, "the writes of a call are counted");
             holds!(implies(call.ended, writes > 0), "an ended call waits for its writes");
-            holds!(implies(call.waiting, call.parked && self.keep_parked), "a parked call waits");
+            holds!(
+                implies(call.waiting, call.parked && self.keep_parked),
+                "a call that waits is parked"
+            );
             if after.open().contains(&id) {
                 let parked = after.parked().contains(&id);
                 holds!(self.failed || call.parked == parked, "a call is parked once durable");
@@ -473,6 +483,8 @@ impl State {
             Op::Writing { .. } | Op::Reporting { .. } => writes,
         };
         holds!(due, "the operation in progress ends");
+        let recovers = self.resume.as_ref().is_some_and(|resume| !resume.recovering.is_empty());
+        holds!(implies(self.phase == Phase::Starting, writes || recovers), "the start ends");
         Ok(())
     }
 }

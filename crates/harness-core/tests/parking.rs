@@ -24,6 +24,7 @@ use harness_core::DynTool;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::Message;
 use harness_core::Policy;
 use harness_core::ToolValue;
 use harness_testing::MemoryJournal;
@@ -203,6 +204,37 @@ async fn a_call_whose_park_or_unpark_is_not_journaled_does_not_act() {
         assert!(matches!(handle.join().await, Err(Error::Journal(_))), "{lost}");
         assert!(!state.acted.load(SeqCst), "{lost}");
     }
+}
+
+#[tokio::test]
+async fn a_parked_call_whose_dispatch_is_dropped_is_answered_before_the_next_operation() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let gives_up = policy(|session| {
+        async move {
+            let request = session.build_request().await?;
+            session.call(request).await?;
+            assert!(common::drop_after(20, session.dispatch(ONE)).await.is_none());
+            session.push(Message::user("it took too long")).await?;
+            let request = session.build_request().await?;
+            Ok(session.call(request).await?.message)
+        }
+        .boxed()
+    });
+    let steps = [calls("guarded", &["a"]), Step::text("done")];
+    let state = Arc::default();
+    let agent = Agent::new(provider(steps), gives_up)
+        .tool(guarded(&state, &Arc::new(Semaphore::new(0))))
+        .keep_parked_calls();
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "done");
+    let events = brief(&journal.events_of(handle.id()));
+    assert!(events.contains(&"tool_call_parked".to_string()), "{events:?}");
+    let answer = events.iter().position(|event| event == r#"tool a="cancelled""#);
+    let pushed = events.iter().position(|event| event == r#"user "it took too long""#);
+    assert!(answer.is_some() && answer < pushed, "{events:?}");
+    assert!(!state.acted.load(SeqCst));
+    check_settled(&harness, &journal).await;
 }
 
 #[tokio::test]

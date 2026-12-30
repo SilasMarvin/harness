@@ -195,6 +195,30 @@ impl World {
         self.in_op() || self.between.is_some()
     }
 
+    /// The calls a dropped dispatch left are answered, but for a parked one that a shutdown leaves
+    /// open.
+    fn answered_abandoned(&self) -> bool {
+        let (calls, at, _) = &self.abandoned;
+        let since = &self.journal[*at..];
+        calls.iter().all(|c| self.shut_parked(*c) || since.iter().any(|e| answered(e).contains(c)))
+    }
+
+    fn shut_parked(&self, call: u64) -> bool {
+        let shut = self.keep && self.stop == Some(Cause::ShutDown);
+        shut && view(&self.journal).parked.contains(&call)
+    }
+
+    /// Operation `op` has begun, or ended.
+    fn check_abandoned(&self, op: u64) -> Check {
+        let answered = op <= self.abandoned.2 || !self.running() || self.failed;
+        ensure!(
+            answered || self.answered_abandoned(),
+            "{op} began before the calls of a dropped dispatch, {:?}, were answered",
+            self.abandoned
+        );
+        Ok(())
+    }
+
     fn waits(&self) -> bool {
         self.asked.values().any(|a| a.want == Want::Receive(Receive::Ready))
     }
@@ -665,6 +689,7 @@ impl World {
                     self.chains.is_empty() || sample && self.chains.keys().all(shares),
                     "{request:?} beside another operation"
                 );
+                self.check_abandoned(*op)?;
                 self.chains.insert(*op, false);
             }
             Effect::Abort { op, cause } => {
@@ -684,6 +709,7 @@ impl World {
                 ensure!(view(&self.journal).open.contains(call), "{call} is not open");
                 ensure!(self.calls.iter().all(|c| c.call != *call), "{call} started twice");
                 ensure!(self.owed.iter().all(|o| o.1 != *call), "{call} started again");
+                self.check_abandoned(*dispatch)?;
                 let (dispatch, call) = (*dispatch, *call);
                 let parked = view(&self.journal).parked.contains(&call);
                 self.calls.push(Running { dispatch, call, aborted: false, parked, waiting: false });
@@ -782,6 +808,11 @@ impl World {
                 Source::Given(_) | Source::Agent => {
                     let interrupt = matches!(entry, Entry::Interrupted { .. });
                     ensure!(!interrupt, "an interrupt of no request");
+                    if let Source::Given(op) = item.source
+                        && *entry != Entry::Record
+                    {
+                        self.check_abandoned(op)?;
+                    }
                 }
             }
             if let Entry::Finished { cause } = entry {
@@ -797,6 +828,13 @@ impl World {
                     let cancelled =
                         matches!(self.stop, Some(Cause::Cancelled | Cause::ParentFinished));
                     ensure!(now.open.is_empty() || !cancelled, "a cancel left calls open");
+                    let was = view(&self.journal).parked;
+                    let mut given = items[..at].iter().flat_map(|item| answered(&item.entry));
+                    let kept = self.keep && !cancelled;
+                    ensure!(
+                        !kept || given.all(|c| !was.contains(&c)),
+                        "the finish answered a parked call"
+                    );
                 }
             }
             if matches!(entry, Entry::Parked(_)) {
@@ -823,6 +861,9 @@ impl World {
             self.between = (last && left && self.abandoned.2 < op).then_some(op);
         }
         self.rest_if_idle();
+        if matches!(asked.want, Want::Op(_)) && reply != Err(Error::Dropped) {
+            self.check_abandoned(op)?;
+        }
         let durable = !self.failed;
         match (&asked.want, reply) {
             (_, Err(Error::Journal)) => {
@@ -1102,17 +1143,17 @@ impl World {
         let started = world.state.phase() != Phase::New && !world.over;
         if world.running() && !world.failed {
             let now = view(&world.journal);
-            let kept = |c: &u64| world.keep && now.parked.contains(c);
-            let (calls, at, _) = &world.abandoned;
-            let since = &world.journal[*at..];
-            let answered = |c: &u64| kept(c) || since.iter().any(|e| answered(e).contains(c));
-
             ensure!(
-                !(world.unseen && world.replied) || now.open.iter().all(kept),
+                !(world.unseen && world.replied) || now.open.is_empty(),
                 "a dropped model call left {:?} open",
                 now.open
             );
-            ensure!(calls.iter().all(answered), "a dropped dispatch left {:?} open", now.open);
+            ensure!(
+                world.answered_abandoned(),
+                "a dropped dispatch, {:?}, left {:?} open",
+                world.abandoned,
+                now.open
+            );
         }
         for stop in [None, Some(Cause::Cancelled), Some(Cause::ShutDown)] {
             let mut ending = self.clone();

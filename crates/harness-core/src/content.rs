@@ -342,7 +342,8 @@ impl Custom {
 
     /// The block as `B`; `None` when it has another tag.
     pub fn parse<B: CustomBlock>(&self) -> Option<serde_json::Result<B>> {
-        (self.tag == B::TAG).then(|| B::deserialize(&self.data))
+        // A `Map` deserializes only as a map, which a newtype or an `Option` around one is not.
+        (self.tag == B::TAG).then(|| B::deserialize(Value::Object(self.data.clone())))
     }
 }
 
@@ -483,6 +484,38 @@ mod tests {
         assert!(custom.parse::<Other>().is_none());
         let malformed = Custom::new("score", json!({"points": "three"})).unwrap();
         assert!(malformed.parse::<Score>().unwrap().is_err());
+    }
+
+    #[test]
+    fn a_custom_block_parses_whatever_wraps_its_fields() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Newtype(Score);
+        impl CustomBlock for Newtype {
+            const TAG: &'static str = "newtype";
+        }
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        #[serde(transparent)]
+        struct Optional {
+            score: Option<Score>,
+        }
+        impl CustomBlock for Optional {
+            const TAG: &'static str = "optional";
+        }
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        enum Variant {
+            Scored(Score),
+        }
+        impl CustomBlock for Variant {
+            const TAG: &'static str = "variant";
+        }
+        fn reads_back<B: CustomBlock + PartialEq + std::fmt::Debug>(block: B) {
+            let custom = Block::custom(&block).unwrap();
+            let read = custom.as_custom().unwrap().parse::<B>().unwrap();
+            assert_eq!(read.map_err(|e| e.to_string()), Ok(block));
+        }
+        reads_back(Newtype(Score { points: 3 }));
+        reads_back(Optional { score: Some(Score { points: 3 }) });
+        reads_back(Variant::Scored(Score { points: 3 }));
     }
 
     #[test]

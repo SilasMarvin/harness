@@ -482,8 +482,13 @@ impl Cx {
     /// Fails with [`Error::Failed`] if the agent does not keep parked calls, if the call is parked
     /// already, or if this `Cx` was not handed to a call that answers the model, as one made with
     /// [`invoke_tool`](Self::invoke_tool) does not; with [`Error::Cancelled`] if the call was
-    /// stopped; and with [`Error::Journal`] for a failed write. Dropping this future ends the wait
-    /// and unparks the call.
+    /// stopped; and with [`Error::Journal`] for a failed write.
+    ///
+    /// Dropping this future ends the wait and unparks the call, but the tool then goes on before
+    /// the `ToolCallUnparked` is journaled: if the process stops in between, a resumed agent runs
+    /// again a call that may have acted. So put a timeout inside the wait, as in
+    /// `cx.parked(timeout(limit, approval))`, whose output is returned only once the event is
+    /// journaled, and not around this future.
     pub async fn parked<T>(&self, wait: impl Future<Output = T>) -> Result<T> {
         let Some((dispatch, call)) = self.answers else {
             return Err(Error::Failed("only a tool call that answers the model can park".into()));
@@ -530,7 +535,10 @@ impl Cx {
     /// As for any tool call, a panic fails the call and sub-agents the tool spawns end with the
     /// call. Fails with [`CancelCause::Cancelled`](crate::CancelCause::Cancelled) as soon as the
     /// agent is cancelled or the call this `Cx` belongs to ends, and that call waits for the
-    /// returned future to finish or be dropped, even when it runs on a task of its own. A tool that
+    /// returned future to finish or be dropped, even when it runs on a task of its own. The agent
+    /// waits likewise for one made through its own `Cx`, and a
+    /// [`shutdown`](crate::Harness::shutdown) for the agent: do not keep the future without
+    /// polling it. A tool that
     /// fails with [`ToolError::Cancelled`] while neither has happened, as with the shutdown of
     /// another harness, fails the call with [`ToolError::Failed`].
     pub async fn invoke_tool(
