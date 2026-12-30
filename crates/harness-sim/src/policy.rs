@@ -11,7 +11,6 @@ use async_trait::async_trait;
 use futures::FutureExt;
 use harness_core::AgentId;
 use harness_core::Block;
-use harness_core::Delivery;
 use harness_core::Error;
 use harness_core::Message;
 use harness_core::Outcome;
@@ -24,6 +23,7 @@ use harness_core::text_content;
 
 use crate::act::Actor;
 use crate::act::OnDrop;
+use crate::act::Taken;
 use crate::act::await_delivery;
 use crate::act::took;
 use crate::agent::answered;
@@ -184,21 +184,26 @@ impl Moves {
     }
 
     /// The next delivery, if one comes in time.
-    async fn delivery(&self, session: &mut Session, patience: Micros) -> Result<Option<Delivery>> {
+    async fn delivery(&self, session: &mut Session, patience: Micros) -> Result<Option<Taken>> {
         let agent = session.cx().agent_id();
         let received = self.call(agent, "recv", session.recv());
         let delivery = race(received, self.world.sim().wait(patience)).await.transpose()?;
-        if let Some(delivery) = &delivery {
-            took(&self.world, agent, delivery);
-        }
-        Ok(delivery)
+        Ok(delivery.map(|delivery| {
+            took(&self.world, agent, &delivery);
+            Taken::new(self.world.clone(), delivery)
+        }))
     }
 
     async fn receive(&self, session: &mut Session, patience: Micros) -> Result<()> {
-        let Some(delivery) = self.delivery(session, patience).await? else { return Ok(()) };
-        let token = delivery.text();
-        if delivery.is_request() && !crate::rng::hash_str(&token).is_multiple_of(3) {
-            let ok = session.cx().reply(&delivery, text_content(format!("re {token}"))).is_ok();
+        let Some(mut delivery) = self.delivery(session, patience).await? else { return Ok(()) };
+        let token = delivery.get().text();
+        if delivery.get().is_request() && !crate::rng::hash_str(&token).is_multiple_of(3) {
+            let (cx, answer) = (session.cx(), text_content(format!("re {token}")));
+            // Refused, and the request stays to be answered.
+            let refused = cx.reply(delivery.get(), deep_message().content);
+            let (agent, error) = (cx.agent_id(), refused.err());
+            self.world.saw(What::TookTooDeep { agent, content: true, error });
+            let ok = delivery.answer(|delivery| cx.reply(delivery, answer));
             self.world.saw(What::Replied { token: token.clone(), ok });
         }
         self.push(session, user(token)).await
@@ -262,8 +267,8 @@ impl Moves {
             Move::Receive(patience) => self.receive(session, *patience).await?,
             Move::Discard(patience) => {
                 if let Some(delivery) = self.delivery(session, *patience).await? {
-                    let token = delivery.text();
-                    session.discard(delivery);
+                    let token = delivery.get().text();
+                    session.discard(delivery.give());
                     world.saw(What::Discarded { agent, token });
                 }
             }
@@ -282,7 +287,8 @@ impl Moves {
                     world.saw(What::SessionEnded { agent, call: TRY, op, error });
                     let Some(delivery) = tried? else { break };
                     took(world, agent, &delivery);
-                    self.push(session, user(delivery.text())).await?;
+                    let delivery = Taken::new(world.clone(), delivery);
+                    self.push(session, user(delivery.get().text())).await?;
                 }
             }
             Move::AppendReply(reply) => self.append_reply(session, reply).await?,

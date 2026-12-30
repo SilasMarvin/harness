@@ -272,14 +272,16 @@ impl Checker<'_> {
             let Some((later, _)) = later else { continue };
             let ends = |(_, what): (usize, &What)| {
                 matches!(what, What::LayerEnded { call, .. }
-                    if self.between(life.from, i).any(|(_, what)| {
-                        matches!(what, What::LayerStarted { agent, call: c }
-                            if (*agent, c) == (life.agent, call))
-                    }))
+                if self.between(life.from, i).any(|(_, what)| {
+                    matches!(what, What::LayerStarted { agent, call: c }
+                        if (*agent, c) == (life.agent, call))
+                }))
             };
             if self.w.seen[later].phase == life.phase && !self.between(i, later).any(ends) {
-                let detail =
-                    format!("{}: its stream failed at #{i}, and its call goes on", self.name(life.agent));
+                let detail = format!(
+                    "{}: its stream failed at #{i}, and its call goes on",
+                    self.name(life.agent)
+                );
                 found.push(("model-call-ends", "late".into(), detail));
             }
         }
@@ -351,7 +353,7 @@ impl Checker<'_> {
             |(_, what)| matches!(what, What::ModelCall { agent, .. } if *agent == life.agent),
         );
         let asked = asked.count();
-        let faults = [Fault::Error, Fault::CutOff, Fault::NoReply];
+        let faults = [Fault::Error, Fault::CutOff, Fault::LeftOpen, Fault::NoReply];
         let failing = self.count_of(life.agent, Io::Reply, &faults, life.from..end);
         let (mut started, mut failed) = (0, 0);
         for (_, event) in self.yielded(life) {

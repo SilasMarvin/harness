@@ -57,12 +57,13 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::act::Actor;
-use crate::act::OnDrop;
 use crate::act::Halt;
+use crate::act::OnDrop;
 use crate::act::took;
 use crate::plan::Act;
 use crate::plan::AgentPlan;
 use crate::plan::Call;
+use crate::plan::Ending;
 use crate::plan::Fault;
 use crate::plan::Io;
 use crate::plan::Micros;
@@ -101,6 +102,7 @@ pub fn agent(
         .name(label)
         .tool(Arc::new(tool("act")))
         .tool(Arc::new(tool("finish")))
+        .layer_spawn(Arc::new(FailsAs(plan.spawn_fails)))
         .layer_context(layer.clone())
         .layer_model(layer);
     if plan.keeps_parked {
@@ -424,6 +426,19 @@ impl Middleware<ModelCall> for Layer {
     }
 }
 
+/// Fails a spawn with the error of another agent.
+struct FailsAs(Option<Ending>);
+
+#[async_trait]
+impl Middleware<Spawn> for FailsAs {
+    async fn handle(&self, input: SpawnReq, next: Next<Spawn>) -> Result<AgentHandle> {
+        match self.0 {
+            Some(ending) => Err(ending.error()),
+            None => next.run(input).await,
+        }
+    }
+}
+
 /// Notes how many agents a spawn is told are live.
 pub struct Counting {
     pub world: Arc<World>,
@@ -502,7 +517,15 @@ impl DynTool for SimTool {
             Some(Fault::Panic) => panic!("sim: the tool panicked"),
             Some(Fault::Hang) => std::future::pending().await,
             Some(Fault::Error) => false,
-            _ => actor.all(&acts).await.is_ok(),
+            _ => match actor.all(&acts).await {
+                Ok(()) => true,
+                Err(Halt::With(Error::Failed(_)) | Halt::Failed) => false,
+                Err(Halt::With(error)) => {
+                    let error = ToolError::from(error);
+                    calling.result = Some(Err(error.to_string()));
+                    return Err(error);
+                }
+            },
         };
         world.end(fault, runtime, Some(agent)).await;
         if let Some(Fault::TooDeep) = fault {

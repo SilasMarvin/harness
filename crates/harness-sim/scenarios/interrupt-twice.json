@@ -1,0 +1,61 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          "IgnoreInterrupts",
+          "Step",
+          "Step",
+          "Step"
+        ]
+      },
+      "replies": [
+        {
+          "wait": 1000
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Wait": 10
+      },
+      {
+        "Interrupt": {
+          "to": {
+            "Agent": 0
+          },
+          "note": "Text"
+        }
+      },
+      {
+        "Wait": 10
+      },
+      {
+        "Interrupt": {
+          "to": {
+            "Agent": 0
+          },
+          "note": "Text"
+        }
+      }
+    ]
+  ],
+  "faults": {
+    "Listed": {
+      "append a0 1": {
+        "Slow": [
+          100,
+          0
+        ]
+      }
+    }
+  }
+}

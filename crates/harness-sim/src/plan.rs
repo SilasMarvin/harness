@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use harness_core::Error;
 use harness_core::Lifetime;
 use serde::Deserialize;
 use serde::Serialize;
@@ -73,6 +74,9 @@ pub struct AgentPlan {
     /// Its calls may park, and the parked ones stay open when it stops.
     #[serde(default)]
     pub keeps_parked: bool,
+    /// Its spawn middleware fails with the error of another agent that ended so.
+    #[serde(default)]
+    pub spawn_fails: Option<Ending>,
     /// What dropping its policy does, once that has run.
     #[serde(default)]
     pub dropped: Vec<Act>,
@@ -168,6 +172,19 @@ pub enum Ending {
     Cancelled,
     Interrupted,
     ShutDown,
+    Journal,
+}
+
+impl Ending {
+    /// What an agent that ended so fails with.
+    pub fn error(self) -> Error {
+        match self {
+            Ending::Cancelled => Error::Cancelled,
+            Ending::Interrupted => Error::Interrupted,
+            Ending::ShutDown => Error::ShutDown,
+            Ending::Journal => Error::Journal("sim: another agent's".into()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +322,8 @@ pub enum Act {
     FailHolding(Vec<Act>),
     /// Fails with the error of another agent that ended so.
     FailAs(Ending),
+    /// Sends it content that nests too deep to be kept, and requests an answer to such.
+    SendTooDeep(To),
     /// Reads the snapshot and the usage of this agent, and the turn of the one it acts for.
     Look(usize),
     /// Receives events from a subscription of its own for this long.
@@ -486,7 +505,7 @@ impl Io {
             Io::Load => vec![Fail(Kept::None), Slow(100, 0), Slow(0, 100)],
             Io::Reply => {
                 vec![Error, CutOff, LeftOpen, NoReply, SameIds, TooDeep, Hang, Slow(100, 0)]
-            },
+            }
             Io::Model => vec![OtherRole, Slow(20, 0)],
             Io::Tool => vec![Panic, Error, TooDeep, Hang, Slow(100, 0)],
             Io::Recover => vec![Panic, Hang, Slow(100, 0)],
@@ -550,12 +569,6 @@ impl Plan {
     pub fn is_valid(&self) -> bool {
         let agents = self.agents.len();
         self.acts().into_iter().all(|act| act.is_valid(agents))
-    }
-
-    /// Whether a task is polled by whoever wakes it; see [`Act::Inline`].
-    pub fn polls_in_wakers(&self) -> bool {
-        let is = |act: &Act| matches!(act, Act::Inline(_));
-        self.acts().into_iter().any(|act| act.any(&is))
     }
 
     /// Everything it does, but for the acts inside others.
@@ -637,6 +650,7 @@ impl Act {
     fn is_valid(&self, agents: usize) -> bool {
         let names_nobody = |act: &Act| match act {
             Act::Send(to)
+            | Act::SendTooDeep(to)
             | Act::Request { to, .. }
             | Act::Interrupt { to, .. }
             | Act::InterruptDelivery { to, .. }
@@ -829,6 +843,7 @@ impl Generator {
             in_context: self.maybe(12, |g| g.many(2, Self::tool_act)).unwrap_or_default(),
             in_model: self.maybe(12, Self::in_model).unwrap_or_default(),
             keeps_parked,
+            spawn_fails: self.maybe(60, Self::ending),
             dropped: self.maybe(20, Self::callback).unwrap_or_default(),
             tools_dropped: self.maybe(30, Self::callback).unwrap_or_default(),
         }
@@ -990,12 +1005,14 @@ impl Generator {
                 self.depth -= 1;
                 if self.rng.one_in(2) { Act::Invoke(acts) } else { Act::Background(acts) }
             }
+            27 if self.rng.one_in(3) => Act::FailAs(self.ending()),
             27 => Act::Fail,
             28 => Act::Panic,
             29 => self.interrupt_delivery(),
             30 => Act::AwaitDelivery(self.time()),
             31 => Act::Sleep(self.time()),
             32 if self.rng.one_in(4) => Act::RecordTooDeep,
+            32 if self.rng.one_in(4) => Act::SendTooDeep(self.to()),
             32 if self.rng.one_in(4) => Act::AwaitToken(self.time()),
             32 if self.rng.one_in(4) => Act::Inline(vec![Act::AwaitToken(5_000)]),
             // Refused, as the agent does not let its calls park.
@@ -1005,7 +1022,8 @@ impl Generator {
     }
 
     fn ending(&mut self) -> Ending {
-        [Ending::Cancelled, Ending::Interrupted, Ending::ShutDown][self.rng.below(3)]
+        use Ending::*;
+        *self.rng.pick(&[Cancelled, Interrupted, ShutDown, Journal])
     }
 
     fn interrupt_delivery(&mut self) -> Act {

@@ -327,7 +327,8 @@ impl Checker<'_> {
                             });
                         // The policy dropped its work, or returned with the call open.
                         let left = append.finishes() || self.drops_since_reply(life, at);
-                        result.is_error && (interrupted || by_other || left)
+                        result.is_error
+                            && (interrupted || by_other || left || ran("cancelled", false))
                     }
                     text if text.starts_with("unknown outcome: ") => {
                         result.is_error && !interrupted && stopped().0
@@ -488,11 +489,12 @@ impl Checker<'_> {
     /// call have finished.
     fn invocations(&self, tools: &Tools<'_>, found: &mut Found) {
         for (i, seen) in self.w.seen.iter().enumerate() {
-            let What::Invoked { agent, run, result } = &seen.what else { continue };
+            let What::Invoked { agent, run, stopped, result } = &seen.what else { continue };
             let (Ok(text) | Err(text)) = result;
             let name = self.name(*agent);
             let number = text.strip_prefix("result ").and_then(|n| n.parse::<u64>().ok());
             let invoked = |tool: &&Tool<'_>| tool.agent == *agent && tool.invoked && tool.begun < i;
+            let did = || tools.values().filter(invoked).any(|tool| tool.result == Some(result));
             let good = match number.and_then(|number| tools.get(&number)) {
                 Some(tool) => {
                     invoked(&tool) && tool.result.is_some_and(|did| did.is_ok() == result.is_ok())
@@ -500,16 +502,15 @@ impl Checker<'_> {
                 None if text.starts_with("tool panicked: sim: ") => {
                     tools.values().filter(invoked).any(|tool| matches!(tool.result, Some(Err(_))))
                 }
-                None if text.ends_with(" levels deep") => {
-                    tools.values().filter(invoked).any(|tool| tool.result == Some(result))
-                }
+                // Nothing stopped the call, whatever its tool heard elsewhere.
+                None if !stopped => did(),
                 None => {
                     let life = self.life_of(*agent, i);
                     // What a policy leaves in the background is stopped once the policy ends.
                     let over = |life: &Life| {
                         life.started != Some(*run) || life.ended.is_some_and(|ended| ended < i)
                     };
-                    text == "cancelled"
+                    (text == "cancelled" || did())
                         && life.is_none_or(|life| {
                             !self.is_sound(life)
                                 || over(life)

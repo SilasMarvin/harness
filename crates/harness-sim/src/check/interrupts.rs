@@ -435,8 +435,12 @@ impl Checker<'_> {
             let (first, second) = (pair[0], pair[1]);
             let reported = reported(ops, first).filter(|reported| *reported < second);
             let Some(reported) = reported else { continue };
+            // That it was told of is seen a little later.
+            let told = self.appends[&first].done.map_or(reported, |(done, _)| done);
             let since = |it: &Interrupt| {
-                it.begun < second && !it.late && (it.ended > reported || !it.sure)
+                let after = it.ended > reported
+                    || it.ended > told && self.at(it.ended) == self.at(reported);
+                it.begun < second && !it.late && (after || !it.sure)
             };
             if !interrupts.iter().any(since) {
                 let detail = format!(

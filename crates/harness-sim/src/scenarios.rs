@@ -22,7 +22,9 @@ const SCENARIOS: &[(&str, &str)] = scenarios![
     "resume-on-finish" "test-agent" "spawn-after-call" "reservation-of-stopped" "repolled"
     "closed-reservation" "to-clients" "resume-after-failure" "abandon-and-resume"
     "abandon-dropped" "shutdown-during-load" "shutdown-during-spawn" "cancel-and-shutdown"
-    "token-at-cancel"
+    "token-at-cancel" "interrupt-twice" "interrupt-delivery-twice" "interrupt-once-closed"
+    "interrupt-after-dropped-step" "stream-left-open" "spawn-on-finish" "tools-drop-panic"
+    "errors-of-others" "too-deep"
 ];
 
 /// Each scenario and its name.

@@ -80,7 +80,7 @@ impl Checker<'_> {
         let found = found.into_iter().map(|(tag, detail)| ("message", tag, detail));
         let mut found: Vec<_> = found.collect();
         for (token, message) in messages.iter().filter(|(_, message)| message.request.is_some()) {
-            if let Some((tag, detail)) = self.outcome(message) {
+            if let Some((tag, detail)) = self.outcome(token, message) {
                 found.push(("requester", tag, format!("{token}: {detail}")));
             }
         }
@@ -654,7 +654,7 @@ impl Checker<'_> {
     }
 
     /// A request ends as its outcome says, and no later than its timeout and its recipient do.
-    fn outcome(&self, message: &Message<'_>) -> Option<(String, String)> {
+    fn outcome(&self, token: &str, message: &Message<'_>) -> Option<(String, String)> {
         let request = message.request.as_ref()?;
         let wrong = |tag: &str, detail: String| Some((tag.to_string(), detail));
         let begun = self.at(message.begun);
@@ -711,10 +711,23 @@ impl Checker<'_> {
                 false => over >= begun + wait,
             }),
             Error::NoReply(to) => {
+                // Only the policies of the simulator show when they drop what they received.
+                let dropped = match self.is_moves(message.to) {
+                    true => self.let_go(token).is_some_and(|dropped| dropped < ended),
+                    // One that ends drops what it took and had not begun to serve.
+                    false => {
+                        message.taken.is_some_and(|taken| taken < ended)
+                            || life.and_then(|life| life.ended).is_some_and(|policy_ended| {
+                                // It is seen to end once it has dropped that.
+                                self.at(policy_ended) <= self.at(ended)
+                            })
+                    }
+                };
                 *to == message.to
-                    && life.is_none_or(|life| {
-                        life.finish.is_some_and(|finish| finish < ended) || life.ended.is_none()
-                    })
+                    && (dropped
+                        || life.is_none_or(|life| {
+                            life.finish.is_some_and(|finish| finish < ended) || life.ended.is_none()
+                        }))
             }
             Error::Cancelled => {
                 self.is_test_agent(message.from)
@@ -815,7 +828,8 @@ impl Checker<'_> {
         for (i, seen) in self.w.seen.iter().enumerate() {
             let (token, agent) = match &seen.what {
                 What::Replied { token, ok: false } => (token, None),
-                What::Discarded { token, agent } => (token, Some(agent)),
+                What::Discarded { token, agent } => (token, Some(self.name(*agent))),
+                What::LetGo { token } => (token, Some("whoever received it".into())),
                 _ => continue,
             };
             let Some(message) = messages.get(token.as_str()) else { continue };
@@ -831,14 +845,21 @@ impl Checker<'_> {
                 }
                 Some(agent) => {
                     let detail = format!(
-                        "{} discarded {token} at #{i}, and its sender got {:?}",
-                        self.name(*agent),
+                        "{agent} dropped {token} at #{i}, and its sender got {:?}",
                         request.result
                     );
-                    found.push(("requester", "discarded".into(), detail));
+                    let discarded = matches!(seen.what, What::Discarded { .. });
+                    let tag = if discarded { "discarded" } else { "let-go" };
+                    found.push(("requester", tag.into(), detail));
                 }
             }
         }
+    }
+
+    /// Where whoever received the request `token` dropped it, unanswered.
+    fn let_go(&self, token: &str) -> Option<usize> {
+        let mut seen = self.w.seen.iter();
+        seen.position(|seen| matches!(&seen.what, What::LetGo { token: t } if t == token))
     }
 
     /// Whether time passes after `at` before its process ends.

@@ -14,6 +14,7 @@ use harness_core::Role;
 use super::Append;
 use super::Checker;
 use super::Life;
+use super::elsewhere;
 use super::of;
 use super::replay;
 use super::rules;
@@ -292,7 +293,18 @@ impl Checker<'_> {
             if let Some(stop) = stop {
                 let detail =
                     format!("#{asked} returned at #{returned}, and was stopped at #{stop}");
-                found.push(("start", "outlasts-stop", detail));
+                let agent = match what {
+                    What::Resuming { agent, .. } => Some(*agent),
+                    _ => None,
+                };
+                // Whether it waited for the end of an earlier start of its agent that failed.
+                let waited = self.appends.range(..asked).any(|(_, append)| {
+                    Some(append.agent) == agent
+                        && append.finishes()
+                        && append.done.is_some_and(|(done, _)| done > stop && done < returned)
+                });
+                let tag = if waited { "claim-outlasts-stop" } else { "outlasts-stop" };
+                found.push(("start", tag, detail));
             }
         }
         for life in &self.lives {
@@ -338,8 +350,10 @@ impl Checker<'_> {
             // It was told that by the time the first of these was asked for.
             let Some(from) = asked.iter().find(is_open).copied() else { continue };
             let may_live = |asked: &&usize| {
-                let failed = matches!(self.returned(**asked), Some((at, "failed")) if at < from);
                 let life = self.lives.iter().find(|life| life.asked == **asked);
+                // One that fails once its agent is journaled leaves that to end.
+                let failed = life.is_none()
+                    && matches!(self.returned(**asked), Some((at, "failed")) if at < from);
                 let noticed = life.and_then(|life| self.noticed(life));
                 !failed && noticed.is_none_or(|noticed| noticed > from)
             };
@@ -426,6 +440,14 @@ impl Checker<'_> {
                     };
                     Some(*finished) == agent
                         && (self.shared.contains(finished) || !is_open(asked) || !is_open(i))
+                }
+                Error::Failed(why) => {
+                    let label = match &self.w.seen[asked].what {
+                        What::Spawning { label, .. } => Some(label.clone()),
+                        _ => agent.map(|agent| self.name(agent)),
+                    };
+                    let plan = label.and_then(|label| self.entry_of(&label));
+                    plan.and_then(|plan| plan.spawn_fails).is_some_and(|e| *why == elsewhere(e))
                 }
                 Error::Journal(_) => {
                     journal() || agent.is_some_and(|agent| self.shared.contains(&agent))

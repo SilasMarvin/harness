@@ -253,6 +253,11 @@ struct Life {
     started_by: Option<(usize, &'static str)>,
 }
 
+/// What a chain fails with that failed with the error of another agent, which ended so.
+fn elsewhere(ending: Ending) -> String {
+    format!("the call failed with the error of another agent or harness: {}", ending.error())
+}
+
 struct Checker<'a> {
     plan: &'a Plan,
     w: &'a State,
@@ -415,8 +420,12 @@ impl Checker<'_> {
     }
 
     fn entry(&self, agent: AgentId) -> Option<&AgentPlan> {
-        let name = self.w.name(agent);
-        let entry: usize = name.strip_prefix('a')?.split('.').next()?.parse().ok()?;
+        self.entry_of(&self.w.name(agent))
+    }
+
+    /// The entry of the plan an agent named `label` is of.
+    fn entry_of(&self, label: &str) -> Option<&AgentPlan> {
+        let entry: usize = label.strip_prefix('a')?.split('.').next()?.parse().ok()?;
         self.plan.agents.get(entry)
     }
 
@@ -1425,17 +1434,7 @@ impl Checker<'_> {
             || fired(Io::Model, &[Fault::OtherRole]);
         match error {
             Error::Cancelled | Error::ShutDown if stopped => None,
-            Error::ShutDown if self.fails_as(agent, Ending::ShutDown) => {
-                Some("shut-down-by-nobody".into())
-            }
-            Error::Failed(why)
-                if why.contains("not by a cancel or an interrupt of its agent")
-                    && self.fails_as(agent, Ending::Cancelled)
-                    || why.contains("another agent's interrupt")
-                        && self.fails_as(agent, Ending::Interrupted) =>
-            {
-                None
-            }
+            Error::Failed(why) if self.fails_elsewhere(agent, why) => None,
             Error::Interrupted => {
                 let interrupted = self.between(life.asked, at).any(|(_, what)| {
                     matches!(what, What::Stopping { stop: Stopping::Interrupt(a, ..), .. } if *a == agent)
@@ -1498,11 +1497,14 @@ impl Checker<'_> {
         }
     }
 
-    /// Whether middleware of `agent` fails with the error of another that ended so.
-    fn fails_as(&self, agent: AgentId, ending: Ending) -> bool {
+    /// Whether `why` says that middleware of `agent` failed with the error of another.
+    fn fails_elsewhere(&self, agent: AgentId, why: &str) -> bool {
         self.entry(agent).is_some_and(|plan| {
-            let fails = |act: &Act| act.any(&|act| *act == Act::FailAs(ending));
-            plan.in_model.iter().chain(&plan.in_context).any(fails)
+            let says = |act: &Act| match act {
+                Act::FailAs(ending) => why == elsewhere(*ending),
+                _ => false,
+            };
+            plan.in_model.iter().chain(&plan.in_context).any(|act| act.any(&says))
         })
     }
 
@@ -1587,8 +1589,11 @@ impl Checker<'_> {
                 }
                 What::ToolEnded { agent, call, result: Some(Ok(text) | Err(text)), .. } => {
                     let id = calls.get(call).and_then(|(_, id)| *id);
+                    // One that fails as its stopped agent does has the answer of that stop.
+                    let stopped = [Error::Cancelled, Error::ShutDown].map(|e| e.to_string());
                     if let Some(answer) = id.and_then(|id| self.answer(*agent, id, i))
                         && !nested.contains(call)
+                        && !stopped.contains(text)
                         && !answer.starts_with("result ")
                         && text != "panicked"
                         && answer != *text
@@ -1790,12 +1795,11 @@ impl Checker<'_> {
                     self.broke("livelock", "", "it runs on without end".into());
                 }
                 End::Deadlock { alone } => {
-                    let (lock, what) = match alone {
+                    let (tag, what) = match alone {
                         true => ("own-lock", "a poll waits for a lock it holds itself"),
                         false => ("cycle", "polls wait for each other's locks"),
                     };
-                    let inline = if self.plan.polls_in_wakers() { "/inline" } else { "" };
-                    self.broke("deadlock", format!("{lock}{inline}"), what.into());
+                    self.broke("deadlock", tag, what.into());
                 }
             }
         }

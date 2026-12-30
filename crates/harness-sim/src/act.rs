@@ -3,9 +3,9 @@
 use std::cell::Cell;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
-use std::sync::Mutex;
 use std::task::Wake;
 use std::task::Waker;
 use std::time::Duration;
@@ -22,6 +22,7 @@ use harness_core::Event;
 use harness_core::InboxReservation;
 use harness_core::Lifetime;
 use harness_core::Result;
+use harness_core::ToolError;
 use harness_core::ToolSet;
 use harness_core::event::CustomEvent;
 use harness_core::text_content;
@@ -30,9 +31,9 @@ use serde::Serialize;
 
 use crate::agent;
 use crate::agent::SimTool;
+use crate::agent::deep_message;
 use crate::agent::race;
 use crate::plan::Act;
-use crate::plan::Ending;
 use crate::plan::Call;
 use crate::plan::Micros;
 use crate::plan::To;
@@ -195,7 +196,8 @@ impl Wake for Inline {
         let Some(mut acting) = self.acting.lock().unwrap().take() else { return };
         let waker = Waker::from(self.clone());
         let mut cx = std::task::Context::from_waker(&waker);
-        let polled = std::panic::AssertUnwindSafe(|| self.sim.hostile(|| acting.poll_unpin(&mut cx)));
+        let polled =
+            std::panic::AssertUnwindSafe(|| self.sim.hostile(|| acting.poll_unpin(&mut cx)));
         if let Ok(Poll::Pending) = std::panic::catch_unwind(polled) {
             *self.acting.lock().unwrap() = Some(acting);
         }
@@ -276,9 +278,9 @@ impl Actor {
                     let Some(cx) = &self.cx else { return Ok(()) };
                     let agent = cx.agent_id();
                     let error = cx.emit(&TooDeep(rules::too_deep())).err();
-                    self.world.saw(What::TookTooDeep { agent, error });
+                    self.world.saw(What::TookTooDeep { agent, content: false, error });
                     let error = cx.record(&TooDeep(rules::too_deep())).await.err();
-                    self.world.saw(What::TookTooDeep { agent, error });
+                    self.world.saw(What::TookTooDeep { agent, content: false, error });
                 }
                 Act::Sleep(micros) => {
                     let Some(cx) = &self.cx else { return Ok(()) };
@@ -297,6 +299,22 @@ impl Actor {
                 }
                 Act::Park { acts, give_up } => self.park(acts, *give_up).await,
                 Act::Send(to) => self.send(*to),
+                Act::SendTooDeep(to) => {
+                    let Some(to) = self.agent(*to) else { return Ok(()) };
+                    let (agent, endpoint) = (self.id(), self.endpoint());
+                    let deep = || deep_message().content;
+                    let requested = match &self.cx {
+                        Some(cx) => cx.request(to, deep(), Duration::ZERO).await,
+                        None => endpoint.request(to, deep(), Duration::ZERO).await,
+                    };
+                    let sent = match &self.cx {
+                        Some(cx) => cx.send(to, deep()),
+                        None => endpoint.send(to, deep()),
+                    };
+                    for error in [requested.err(), sent.err()] {
+                        self.world.saw(What::TookTooDeep { agent, content: true, error });
+                    }
+                }
                 Act::Request { to, wait } => self.request(*to, *wait).await,
                 Act::Interrupt { to, note } => {
                     if let Some(id) = self.agent(*to) {
@@ -378,19 +396,22 @@ impl Actor {
                     let input = serde_json::to_value(call).expect("a call is JSON");
                     let invoked = cx.invoke_tool(tools, "act", input);
                     if let Some(result) = self.world.until(None, invoked).await {
+                        let (agent, run) = (cx.agent_id(), self.run);
+                        let stopped = matches!(result, Err(ToolError::Cancelled(_)));
                         let result = result.map(|v| v.to_string()).map_err(|e| e.to_string());
-                        self.world.saw(What::Invoked {
-                            agent: cx.agent_id(),
-                            run: self.run,
-                            result,
-                        });
+                        self.world.saw(What::Invoked { agent, run, stopped, result });
                     }
                 }
                 Act::HoldToken => self.hold_token(),
                 Act::AwaitToken(patience) => {
                     let Some(cx) = &self.cx else { return Ok(()) };
-                    let (_helper, token) = (cx.cancel_token(), cx.cancel_token());
+                    let token = cx.cancel_token();
                     race(token.cancelled(), self.world.sim().wait(*patience)).await;
+                    // One given out once the first is cancelled is so too.
+                    if let Some(call) = self.call.filter(|_| token.is_cancelled()) {
+                        let cancelled = cx.cancel_token().is_cancelled();
+                        self.world.saw(What::Token { agent: cx.agent_id(), call, cancelled });
+                    }
                 }
                 Act::Background(acts) => {
                     let (actor, acts) = (Actor { apart: true, ..self.clone() }, acts.clone());
@@ -478,11 +499,7 @@ impl Actor {
                     return Err(Halt::With(std::io::Error::other(holding).into()));
                 }
                 Act::FailAs(ending) => {
-                    return Err(Halt::With(match ending {
-                        Ending::Cancelled => Error::Cancelled,
-                        Ending::Interrupted => Error::Interrupted,
-                        Ending::ShutDown => Error::ShutDown,
-                    }));
+                    return Err(Halt::With(ending.error()));
                 }
                 Act::Listen(patience) => {
                     let Some(harness) = self.world.harness(self.runtime) else { return Ok(()) };
@@ -508,6 +525,7 @@ impl Actor {
                     let finish = race(finish, self.world.sim().wait(*wait)).await.flatten();
                     if let Some(event) = finish {
                         self.world.saw(What::Noticed { event });
+                        self.act(&Act::Look(*agent)).await?;
                         self.all(acts).await?;
                     }
                 }
@@ -874,6 +892,42 @@ pub fn took(world: &World, agent: AgentId, delivery: &Delivery) {
     });
 }
 
+/// A delivery that was received. That it is dropped is noted if it is a request nobody answered.
+pub struct Taken {
+    world: Arc<World>,
+    /// There until it is given away.
+    delivery: Option<Delivery>,
+    answered: bool,
+}
+
+impl Taken {
+    pub fn new(world: Arc<World>, delivery: Delivery) -> Self {
+        Self { world, delivery: Some(delivery), answered: false }
+    }
+
+    pub fn get(&self) -> &Delivery {
+        self.delivery.as_ref().expect("it is still here")
+    }
+
+    /// Whether `reply` answers it.
+    pub fn answer(&mut self, reply: impl FnOnce(&Delivery) -> Result<()>) -> bool {
+        self.answered = true;
+        reply(self.get()).is_ok()
+    }
+
+    pub fn give(mut self) -> Delivery {
+        self.delivery.take().expect("it is still here")
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        if let Some(delivery) = self.delivery.take_if(|d| d.is_request() && !self.answered) {
+            self.world.saw(What::LetGo { token: delivery.text() });
+        }
+    }
+}
+
 /// Answers the requests that come to `endpoint` until its inbox closes: some at once, some after
 /// a time a request may also give up after, and some never.
 pub async fn answer_requests(world: Arc<World>, runtime: usize, endpoint: Arc<Endpoint>) {
@@ -891,7 +945,8 @@ pub async fn answer_requests(world: Arc<World>, runtime: usize, endpoint: Arc<En
         };
         let token = delivery.text();
         took(&world, endpoint.id(), &delivery);
-        if !delivery.is_request() {
+        let mut delivery = Taken::new(world.clone(), delivery);
+        if !delivery.get().is_request() {
             continue;
         }
         let wait = match crate::rng::hash_str(&token) % 5 {
@@ -904,7 +959,8 @@ pub async fn answer_requests(world: Arc<World>, runtime: usize, endpoint: Arc<En
         world.clone().sim().spawn_task(async move {
             world.wait(wait).await;
             let answer = text_content(format!("re {token}"));
-            let ok = world.sim().hot(|| endpoint.reply(&delivery, answer)).is_ok();
+            let sim = world.sim();
+            let ok = delivery.answer(|delivery| sim.hot(|| endpoint.reply(delivery, answer)));
             world.saw(What::Replied { token, ok });
         });
     }

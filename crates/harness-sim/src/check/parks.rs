@@ -56,11 +56,15 @@ impl Checker<'_> {
         }
         self.sleeps(&mut found);
         for (i, seen) in self.w.seen.iter().enumerate() {
-            if let What::TookTooDeep { agent, error } = &seen.what
-                && !matches!(error, Some(Error::Serde(_)))
-            {
+            let What::TookTooDeep { agent, content, error } = &seen.what else { continue };
+            let refused = match error {
+                Some(Error::Serde(_)) => !content,
+                Some(Error::Failed(why)) => *content && why.contains("levels deep"),
+                _ => false,
+            };
+            if !refused {
                 let detail = format!("{} at #{i}: {error:?}", self.name(*agent));
-                found.push(("record", "too-deep", detail));
+                found.push((if *content { "message" } else { "record" }, "too-deep", detail));
             }
         }
         for (check, tag, detail) in found {

@@ -180,6 +180,8 @@ pub enum What {
         agent: AgentId,
         /// The run of the agent that made it: where its policy was seen to start.
         run: usize,
+        /// Whether it failed as one whose call was stopped.
+        stopped: bool,
         result: Result<String, String>,
     },
     /// `Cx::record` of the mark `number` returned.
@@ -240,9 +242,11 @@ pub enum What {
         park: u64,
         result: Outcome<()>,
     },
-    /// Something that nests too deep was to be journaled or sent with `Cx::record` or `Cx::emit`.
+    /// Something that nests too deep was to be journaled or sent with `Cx::record` or `Cx::emit`,
+    /// or was the `content` of a message.
     TookTooDeep {
         agent: AgentId,
+        content: bool,
         error: Option<Error>,
     },
     Recovering {
@@ -369,6 +373,10 @@ pub enum What {
         request: bool,
         withdrawn: bool,
         id: DeliveryId,
+    },
+    /// Whoever received this request drops it, and nobody answered it.
+    LetGo {
+        token: String,
     },
     /// The policy dropped a delivery it received with `Session::discard`.
     Discarded {
@@ -1257,7 +1265,8 @@ impl What {
             What::ParkEnded { park, result } => {
                 format!("park    {park} ended: {}", result.line(|()| "ok".into()))
             }
-            What::TookTooDeep { agent, error } => {
+            What::LetGo { token } => format!("let go  {token}, unanswered"),
+            What::TookTooDeep { agent, error, .. } => {
                 let error = error.as_ref().map(ToString::to_string);
                 format!("a value too deep by {}: {error:?}", name(agent))
             }

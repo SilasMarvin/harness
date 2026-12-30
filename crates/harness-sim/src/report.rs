@@ -47,11 +47,8 @@ pub fn report_here(plan: &Plan, trace: bool) -> Report {
 /// nothing a program does through core's public API may do that.
 pub fn report(plan: &Plan, trace: bool) -> Report {
     isolated(LIMIT, || report_here(plan, trace)).unwrap_or_else(|died| {
-        let drops = plan.agents.iter().any(|agent| !agent.tools_dropped.is_empty());
         let kind = match died {
-            Died::Hung if plan.polls_in_wakers() => "hung/inline",
             Died::Hung => "hung",
-            Died::Ended(_) if drops => "died/tools-dropped",
             Died::Ended(_) => "died",
         };
         let detail = format!("the simulated process: {died:?}");

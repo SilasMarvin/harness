@@ -1,0 +1,58 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Receive": 5000
+          },
+          "Step"
+        ]
+      },
+      "replies": [
+        {
+          "calls": [
+            {
+              "acts": [
+                {
+                  "SendTooDeep": {
+                    "Agent": 0
+                  }
+                },
+                "RecordTooDeep"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "SendTooDeep": {
+          "Agent": 0
+        }
+      },
+      {
+        "Request": {
+          "to": {
+            "Agent": 0
+          },
+          "wait": 1000
+        }
+      },
+      {
+        "SendTooDeep": {
+          "Agent": 0
+        }
+      }
+    ]
+  ]
+}

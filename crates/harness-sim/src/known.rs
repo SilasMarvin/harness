@@ -39,6 +39,11 @@ pub const KNOWN: &[Known] = known! {
     "`cancel` can return before the tokens of a descendant are cancelled, when another task was \
      passing the same stop on to it."
     ["cancel/late"]
+
+    "resume-outlasts-shutdown"
+    "A resume that waits for the end of an earlier start of its agent, which failed or was given \
+     up, does not fail when the harness shuts down, but once that end is journaled."
+    ["start/claim-outlasts-stop"]
 };
 
 impl Known {
