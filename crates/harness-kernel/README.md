@@ -70,9 +70,16 @@ Writes:
 
 Operations:
 
-- One runs at a time, in the order they began, but for samples, which run together.
-- When several things end an operation, its reply names the first of these that applies: the failed
-  journal, the stop, the interrupt, its own result.
+- One runs at a time, in the order of their `Begin`, but for samples, which run together.
+- When several things end an operation, its reply names the first of these that applied when its
+  end was decided: the stop, the interrupt, its own result. That is when its chain has ended, when
+  its calls have and what they returned is durable, or, if it had started neither, when its turn
+  comes. What comes after does not change the reply, though its last write still waits or is in
+  flight, except for a failed journal: an operation that is not answered by then names that.
+- Neither a stop nor an interrupt ends a push, a checkpoint, or a dispatch that finds no call open.
+- An operation that the policy drops is answered `Dropped` at once, whatever else ended it. The
+  return of the policy does the same, but answers `Closed` to one that waits for the report of an
+  interrupt.
 - When a dispatch is dropped, its calls are stopped and every open call, parked or not, is answered
   before the next operation begins. The same follows a dropped call to the model whose reply held
   tool uses. The return of the policy drops every operation not yet answered, those that have not

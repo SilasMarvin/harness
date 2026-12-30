@@ -65,9 +65,10 @@ use crate::watched::Stop;
 /// may still have committed, every later operation fails with its [`Error::Journal`] rather than
 /// let the history and the journal diverge; resume the agent to continue from its journal.
 ///
-/// An operation the agent's cancel stops fails with [`Error::Cancelled`], one an interrupt stops
-/// with [`Error::Interrupted`] once the interrupt is journaled, and what came first is what is
-/// reported.
+/// An operation the agent's cancel stops fails with [`Error::Cancelled`], and one an interrupt
+/// stops with [`Error::Interrupted`] once the interrupt is journaled. If the agent is cancelled
+/// while an interrupted operation is still stopping its work, the operation fails with
+/// [`Error::Cancelled`] and the interrupt is not journaled.
 pub struct Session {
     cx: Cx,
     provider: Shared<dyn Provider>,

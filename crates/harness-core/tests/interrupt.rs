@@ -165,6 +165,27 @@ async fn an_interrupted_tool_call_is_answered_cancelled_and_the_agent_goes_on() 
     harness.shutdown().await;
 }
 
+// On one thread, so the call cannot end between the interrupt and the cancel.
+#[tokio::test]
+async fn a_cancel_while_an_interrupted_call_still_stops_is_what_the_call_reports() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let hang = Arc::new(Hang::default());
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_use("c1", "hang", json!({}))]));
+    let policy = Arc::new(Persist::new(NonZeroUsize::MIN));
+    let agent = Agent::new(provider, policy.clone()).tool(hang.clone());
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    hang.started.notified().await;
+    handle.interrupt(None).unwrap();
+    handle.cancel();
+
+    assert!(matches!(handle.join().await, Err(Error::Cancelled)));
+    assert_eq!(policy.interrupts.load(Ordering::SeqCst), 0, "the policy heard of the cancel only");
+    assert_eq!(interrupts(&journal), 0, "the interrupt is not journaled");
+    check_tool_pairing(&handle.snapshot().history).unwrap();
+    harness.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_model_call_appends_nothing() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();

@@ -76,7 +76,7 @@ theorem _root_.Machine.Act.tellings (a : Act i n m s h s' h') (g : Sound s)
   case reported op _ _ hw =>
     refine .report (g1 op (by simp [thens, hw])) ?_ rfl rfl rfl rfl rfl
     simp [tell, say, endReport, sayAll, landWrite]
-  case done op r l _ _ hw =>
+  case done op r l _ _ _ hw =>
     have := isTold_reply (op := op) (d op r l (by simp [thens, hw]))
     refine .none (es := _) rfl ?_
     show ∀ e ∈ (if s.dropped then _ else _), _

@@ -204,7 +204,8 @@ theorem answers_uses {x : Item} (h : x ∈ s.answers) : entryUses x.entry = [] :
   obtain ⟨c, -, rfl⟩ := h
   rfl
 
-theorem checked_uses {h : Held} {items : List Item} {landed : Bool} (c : Checked s h items landed) :
+theorem checked_uses {h : Held} {items : List Item} {landed : Bool}
+    (c : Checked i s h items landed) :
     ∀ x ∈ items, ∀ id ∈ entryUses x.entry, ∃ m ∈ h.messages, id ∈ m.uses := by
   intro x hx id hid
   cases c with
@@ -212,7 +213,7 @@ theorem checked_uses {h : Held} {items : List Item} {landed : Bool} (c : Checked
   | checkpoint =>
     simp only [List.mem_singleton] at hx; subst hx
     simpa [carryOn, entryUses] using hid
-  | reply hm =>
+  | reply _ hm =>
     simp only [List.mem_singleton] at hx; subst hx
     exact ⟨_, hm, hid⟩
 
