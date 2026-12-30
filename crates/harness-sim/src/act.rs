@@ -433,7 +433,9 @@ impl Actor {
                 }
                 Act::Invoke(acts) => {
                     let Some(cx) = &self.cx else { return Ok(()) };
-                    let tool = Arc::new(SimTool::new(self.world.clone(), self.runtime, "act"));
+                    let tool = Arc::new(
+                        SimTool::new(self.world.clone(), self.runtime, "act").apart(self.apart),
+                    );
                     let tools = Arc::new(ToolSet::new(vec![tool]).expect("one tool"));
                     let call = Call { acts: acts.clone(), ..Call::default() };
                     let input = serde_json::to_value(call).expect("a call is JSON");

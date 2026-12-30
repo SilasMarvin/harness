@@ -514,12 +514,19 @@ pub struct SimTool {
     world: Arc<World>,
     runtime: usize,
     name: &'static str,
+    /// See [`Actor::apart`]: a call through `Cx::invoke_tool` runs on its caller's task.
+    apart: bool,
     _dropped: Option<OnDrop>,
 }
 
 impl SimTool {
     pub fn new(world: Arc<World>, runtime: usize, name: &'static str) -> Self {
-        Self { world, runtime, name, _dropped: None }
+        Self { world, runtime, name, apart: false, _dropped: None }
+    }
+
+    /// The same tool, for calls that whoever makes them makes `apart` or not.
+    pub fn apart(self, apart: bool) -> Self {
+        Self { apart, ..self }
     }
 }
 
@@ -567,7 +574,8 @@ impl DynTool for SimTool {
         let mut calling = Calling { world, agent, call, cx: cx.clone(), result: None };
         let fault = world.start(Io::Tool, runtime, &world.name(agent), Some(agent)).await;
         let acts = serde_json::from_value::<Call>(input).unwrap_or_default().acts;
-        let actor = Actor { call: Some(call), ..Actor::holding(world.clone(), runtime, cx) };
+        let actor = Actor::holding(world.clone(), runtime, cx);
+        let actor = Actor { call: Some(call), apart: self.apart, ..actor };
         let done = match fault {
             Some(Fault::Panic) => panic!("sim: the tool panicked"),
             Some(Fault::Hang) => std::future::pending().await,
