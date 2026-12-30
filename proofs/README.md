@@ -47,8 +47,9 @@ What the theorems do not say:
 `State::new` and gives `step` any inputs whatsoever, one after the other. The theorems name only the
 inputs given and the effects returned, which [`Machine/Io.lean`](Machine/Io.lean) and
 [`Machine/Trace.lean`](Machine/Trace.lean) describe over plain lists and numbers, and what the
-kernel asks of the driver, which is in [`Machine/Asks.lean`](Machine/Asks.lean), and of interrupts,
-which is in [`Machine/Interrupts.lean`](Machine/Interrupts.lean).
+kernel asks of the driver, which is in [`Machine/Asks.lean`](Machine/Asks.lean), of interrupts, which
+is in [`Machine/Interrupts.lean`](Machine/Interrupts.lean), and of dropped dispatches, which is in
+[`Machine/Drops.lean`](Machine/Drops.lean).
 
 | | Theorems |
 |---|---|
@@ -66,6 +67,7 @@ which is in [`Machine/Interrupts.lean`](Machine/Interrupts.lean).
 | A call is started when the durable journal leaves it open, and while it does not run | `call_starts` |
 | A result written for a call is what it returned after `StartCall`, or the kernel's own, or in a message the agent pushed or was seeded with, and the call does not run then. The journal holds at most one for each tool use | `call_results` |
 | The calls that run at any time are of one dispatch, and no more than its `max`, or one if that is 0. Parked calls count. They start in the order of their tool uses, with none left out and none twice | `calls_limited`, `calls_in_order` |
+| Each call that is open when an unanswered dispatch is dropped, or the policy returns from one, is answered by an entry that follows: by the time the agent finishes, and once the driver has answered all it was asked for. A failed write and a shutdown are the exceptions | `dropped_answers` |
 | Deliveries are numbered from 1 as they are queued and are taken in that order, each once. `Ready` is said only while one is there to take | `deliveries_in_order` |
 | Once the driver has answered all it was asked for and the policy has returned, the agent never wrote anything or is over. While the policy runs, only one that waits for input and interrupts not yet reported lack an answer, and after a stop none | `nothing_stalls` |
 | No wakeup is lost. A `Receive` without an answer waits on an open inbox, and all that was queued was taken, or it is a `Ready` that is to be told of an accepted interrupt, and the driver still owes something | `no_lost_wakeup` |
@@ -117,7 +119,7 @@ reaches it.
 | `History/Examples.lean` | Small legal and illegal journals, to check the rules by |
 | `History/Model.lean`, `History/Exact.lean` | The kernel's history over plain lists, and the proof that it keeps the rules |
 | `History/Loops.lean`, `History/Refine.lean`, `History/Replay.lean` | The proof that each translated function returns what the model does |
-| `Machine/Io.lean`, `Machine/Trace.lean`, `Machine/Asks.lean`, `Machine/Interrupts.lean` | The inputs and effects of a run, and what a log of them says |
+| `Machine/Io.lean`, `Machine/Trace.lean`, `Machine/Asks.lean`, `Machine/Interrupts.lean`, `Machine/Drops.lean` | The inputs and effects of a run, and what a log of them says |
 | `Machine/View.lean` | How a value of the translated types reads as one of the model's |
 | `Machine/Theorems.lean` | The theorems about the code |
 | `Machine/Model.lean` | The state machine over plain lists, with a log of what passed |
@@ -145,6 +147,7 @@ reaches it.
 | `Machine/Placed.lean`, `Machine/Excused.lean`, `Machine/Ignored.lean` | Which input brought each ticket that the state holds, and why an accepted interrupt is answered `Ignored` |
 | `Machine/Landed.lean`, `Machine/Unreported.lean` | Why the policy is between the two operations of a step, and what a wait for input is told while an interrupt is accepted |
 | `Machine/Wakes.lean` | Why a wait has no answer yet |
+| `Machine/Coming.lean`, `Machine/Abandoned.lean`, `Machine/Cleared.lean` | What is durable or will be, and why it answers the calls of a dropped dispatch |
 | `Machine/Refine/` | The proof that each translated function returns what the model does |
 | `Check.lean` | The exported theorems, and the check of what they rest on |
 

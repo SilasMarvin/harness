@@ -112,6 +112,12 @@ theorem Placing.arrive (k : Placing .deliver s) (i : Input) (ticket : Nat) :
 theorem Placing.new (keepParked : Bool) : Placing .deliver (.new keepParked) := by
   constructor <;> simp [State.new, recorded, Ends]
 
+theorem _root_.Machine.book_unanswered {log : List Event} (h : (book log).flight = none)
+    (i : Input) : (book (log ++ [.input i])).flight = none := by
+  rw [book_snoc]
+  unfold Book.after
+  split <;> first | rfl | exact h | simp_all
+
 /-- What holds from one action to the next, with the ticket in hand. -/
 structure Within (i : Input) (s : State) (h : Option Held) : Prop where
   sound : Sound s
@@ -123,17 +129,19 @@ structure Within (i : Input) (s : State) (h : Option Held) : Prop where
   known : Vouched s
   failure : s.failed = true → Failed s.log
   fails : i.fails = true → s.writing.isSome → Failed s.log
+  idle : s.writing = none → (book s.log).flight = none
   drained : i.fails = false → Drained s
   quiet : (∃ op how, i = .receive op how) → Quieted s
 
 theorem Within.act (k : Within i s h) (hi : i.isInterrupt = false) (g' : Fair s')
-    (hd : s'.failed = true → Failed s'.log) (a : Act i n m s h s' h') : Within i s' h' := by
+    (hd : s'.failed = true → Failed s'.log) (hw : s'.writing = none → (book s'.log).flight = none)
+    (a : Act i n m s h s' h') : Within i s' h' := by
   obtain ⟨es, hl, he⟩ := a.returns
   have hd' : s'.failed = true → Failed s.log := fun h => by
     have := hd h; rwa [hl, failed_effects he] at this
   refine ⟨g'.sound, g'.queued, g'.apart, k.ledger.act k.sound k.apart hi a,
     k.placed.next k.sound hi a, k.placing.act k.sound hd' k.fails a,
-    k.known.act k.ledger.answers k.ledger.posted k.ledger.numbered a hi, hd, fun h1 h2 => ?_,
+    k.known.act k.ledger.answers k.ledger.posted k.ledger.numbered a hi, hd, fun h1 h2 => ?_, hw,
     fun h => (k.drained h).act k.queued k.sound a h, ?_⟩
   · rw [hl, failed_effects he]
     refine k.fails h1 ?_
@@ -166,7 +174,8 @@ theorem Outside.arrive (k : Outside s) (g : Good s) (hs : ¬ s.Stale i)
     k.ledger.arrive g hs hi, k.placed.arrive k.ledger.posted hs, k.placing.arrive i _,
     fun a h => (k.known a h).input i,
     fun h => failed_append (k.ordered.disciplined.failure h) _, fun h1 h2 => ?_,
-    fun _ => k.ordered.drained, fun _ => k.quieted⟩
+    fun hw => book_unanswered (k.ordered.disciplined.idle hw) i, fun _ => k.ordered.drained,
+    fun _ => k.quieted⟩
   obtain ⟨w, hw⟩ := Option.isSome_iff_exists.mp h2
   obtain ⟨es, h3, -⟩ := k.ordered.disciplined.aloft w hw
   unfold Input.fails at h1
@@ -181,7 +190,7 @@ theorem Within.turn (k : Within i s none) (o : Drained s) (p : Posted .deliver s
     { k.ledger.ran with brings := by simp [Input.ticket], held := by simp },
     { k.ledger.linked with held := by simp }, k.ledger.spread⟩, k.placed.input rfl,
     { k.placing with returned := by simp, shut := fun h => .inl (hc h) }, k.known, k.failure,
-    by simp [Input.fails], fun _ => o, by simp⟩
+    by simp [Input.fails], k.idle, fun _ => o, by simp⟩
 
 theorem Within.outside (k : Within .deliver s none) (o : Ordered s) (q : Quieted s) :
     Outside s := ⟨k.ledger, k.placed, k.placing, k.known, o, q⟩
@@ -200,11 +209,11 @@ theorem Outside.take_ind {P : State → Option Held → Prop} (k : Outside s) (g
   · intro d w n m t h hd hw a ht
     subst hd
     have hd := k.ordered.disciplined.answer g hw a ht
-    have ha := ka.act hi (g.first c hs a ht) hd.failure a
+    have ha := ka.act hi (g.first c hs a ht) hd.failure hd.idle a
     exact ⟨hd, ha, act ka ha (fun h => (h d rfl).elim) arrive a⟩
   · intro n m t t' h h' g hw p a
     have hd := p.1.act p.2.1.drained g hw a
-    have ha := p.2.1.act hi (g.act a) hd.failure a
+    have ha := p.2.1.act hi (g.act a) hd.failure hd.idle a
     exact ⟨hd, ha, act p.2.1 ha (fun _ => g) p.2.2 a⟩
 
 /-- The same of the state after the step. -/
@@ -216,7 +225,7 @@ theorem Within.settle_ind {P : State → Option Held → Prop} (k : Within .deli
   refine (g.settle_held (P := fun t h => Disciplined t ∧ Within .deliver t h ∧ P t h)
     ⟨o.disciplined, k, p⟩ fun g p a => ?_).2
   have hd := p.1.act p.2.1.drained g (by simp) a
-  have ha := p.2.1.act rfl (g.act a) hd.failure a
+  have ha := p.2.1.act rfl (g.act a) hd.failure hd.idle a
   exact ⟨hd, ha, act p.2.1 ha p.2.2 a⟩
 
 /-- An interrupt that comes stops nothing for good. -/
@@ -260,7 +269,7 @@ theorem Outside.take (k : Outside s) (g : Good s) (c : i.Counted) (hs : ¬ s.Sta
     obtain ⟨h1, h2⟩ := k.placing.meet hi (take_met (s.arrive i) hi)
     refine ⟨gt.sound, gt.queued, gt.apart, k.ledger.take g c hs,
       k.placed.take k.ledger.posted g c hs, h1, k.known.take k.ledger g c hs, fun h => ?_,
-      by simp [Input.fails], fun _ => o, by simp⟩
+      by simp [Input.fails], (k.ordered.take g c hs).disciplined.idle, fun _ => o, by simp⟩
     obtain ⟨n, m, a⟩ := take_acts g hs
     obtain ⟨es, hl, -⟩ := a.returns
     rw [hl]

@@ -1,8 +1,8 @@
 import History.Theorems
 import Machine.Answers
 import Machine.Calls
+import Machine.Cleared
 import Machine.Deliveries
-import Machine.Dropped
 import Machine.Ends
 import Machine.Finishes
 import Machine.Limit
@@ -19,7 +19,7 @@ import Machine.Window
 
 The theorems about the translated `step`, for every run: any inputs whatsoever, one after the other,
 from `State::new`. The other files of this directory hold the proofs; to know what is proved, read
-`Io`, `Trace`, `Asks`, `Interrupts`, `View` and this file.
+`Io`, `Trace`, `Asks`, `Interrupts`, `Drops`, `View` and this file.
 -/
 
 open Aeneas Aeneas.Std Result
@@ -416,6 +416,36 @@ theorem calls_in_order (r : Run keepParked run g) (b : Bounded (View.log run)) :
   · obtain ⟨calls, ⟨before, call, rest, h1, h2, rfl, h4⟩, h3⟩ := l.lists d (by simpa using h)
     exact .inr ⟨before, call, rest, by simpa using h1, h2, by simpa using h3.sublist.nodup h4,
       by simpa using h3⟩
+
+/-- A dispatch that is dropped before it was answered leaves none of its calls open: each call that
+was open when the driver dropped it, or when the policy returned, is answered by an entry that
+follows. That entry is durable, or in the write itself, once
+
+- a write finishes the agent, or
+- the driver has answered all it was asked for,
+
+unless a write failed or a shutdown was recorded before. An agent that keeps parked calls leaves
+those open when it is shut down. -/
+theorem dropped_answers (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    ∃ base, Continues (View.log run) base ∧ ∀ before i more op,
+      View.log run = before ++ .input i :: more → Abandons before op i →
+        ∀ call ∈ History.openCalls (origin base) (later base ++ durable before),
+          EachWrite (fun past items => before.length < past.length →
+            (∃ cause, .finished cause ∈ items.map (·.entry)) → ¬ Failed past →
+              recorded past ≠ some .shutDown →
+                AnsweredSince (durable before) call (durable past ++ items.map (·.entry)))
+            (View.log run) ∧
+          (Answered.All (View.log run) → ¬ Failed (View.log run) →
+            recorded (View.log run) ≠ some .shutDown →
+              AnsweredSince (durable before) call (durable (View.log run))) := by
+  obtain ⟨k, o, c⟩ := r.model (P := fun s => s.Owing ∧ s.Clearing) b
+    ⟨.new _, .new _⟩ fun _ _ k c p => ⟨p.1.step k.good c, p.2.step k.good c⟩
+  obtain ⟨base, j, d⟩ := c.drops
+  refine ⟨base, by simpa using j.continues, fun before i more op e h call hc => ?_⟩
+  have f := (d before i more op (by simpa using e) h).2 call hc
+  refine ⟨fun past items rest e => f.writes past items rest (by simpa using e), fun a h1 h2 => ?_⟩
+  simpa using f.rests (o.rests k.good (by simpa using a)) c.outside (by simpa using h1)
+    (by simpa using h2)
 
 /-! ## 8. Deliveries -/
 
