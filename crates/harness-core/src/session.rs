@@ -8,7 +8,6 @@ use harness_kernel::ContextEnd;
 use harness_kernel::Input;
 use harness_kernel::Receive;
 use harness_kernel::Request;
-use tokio_util::sync::CancellationToken;
 
 use crate::ask::reply;
 use crate::content::Block;
@@ -44,6 +43,7 @@ use crate::provider::StopReason;
 use crate::provider::ToolChoice;
 use crate::provider::Usage;
 use crate::tool::ToolSet;
+use crate::watched::Stop;
 
 /// An agent's running state, driven by its [`Policy`](crate::Policy): its history, model and tool
 /// chains, and inbox.
@@ -646,13 +646,10 @@ impl Drop for View {
 /// Runs `chain` until `stop` is cancelled. A cancel or an interrupt that `chain` fails with is not
 /// this agent's, which the kernel reports itself, so it is an [`Error::Failed`]: it comes from a
 /// sub-agent the chain joined, or from a token the chain cancelled.
-async fn until_stopped<T>(
-    stop: &CancellationToken,
-    chain: impl Future<Output = Result<T>>,
-) -> Result<T> {
+async fn until_stopped<T>(stop: &Stop, chain: impl Future<Output = Result<T>>) -> Result<T> {
     let result = tokio::select! {
         biased;
-        () = stop.cancelled() => Err(Error::Cancelled),
+        () = stop.signal().wait() => Err(Error::Cancelled),
         result = chain => result,
     };
     match result {

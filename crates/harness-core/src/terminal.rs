@@ -1,10 +1,7 @@
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::FutureExt;
 use futures::StreamExt;
-use tokio_util::sync::CancellationToken;
 
 use crate::agent::AgentHandle;
 use crate::content::Content;
@@ -23,7 +20,7 @@ use crate::event::ModelAttemptStarted;
 use crate::event::TextDelta;
 use crate::event::ThinkingDelta;
 use crate::event::ToolInputDelta;
-use crate::harness::panic_message;
+use crate::foreign;
 use crate::middleware::ContextUpdate;
 use crate::middleware::ContextUpdateReq;
 use crate::middleware::ModelCall;
@@ -44,6 +41,7 @@ use crate::session::Outcome;
 use crate::subscription::Event;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
+use crate::watched::Stop;
 
 pub(crate) struct SpawnTerminal;
 
@@ -66,7 +64,7 @@ impl Terminal<ModelCall> for ModelCallTerminal {
         cx.telemetry(ModelAttemptStarted { agent, call, attempt, model });
         let rt = cx.runtime().clone();
         let state = cx.call_state().cloned();
-        let stop = cx.cancel_token();
+        let stop = cx.stop().clone();
         let failed = FailedAttempt { state: state.clone(), attempt, stop: Some(stop.clone()) };
         let on_delta = move |delta: Delta| {
             let event = match delta {
@@ -84,7 +82,7 @@ impl Terminal<ModelCall> for ModelCallTerminal {
             rt.events.emit(Arc::new(event));
         };
 
-        let streamed = run_provider_stream(provider, request, stop, on_delta).await;
+        let streamed = run_provider_stream(provider, request, &stop, on_delta).await;
         let (content, stop, usage) = match streamed {
             Err(e) if !matches!(e, Error::Cancelled) => {
                 let error = e.to_string();
@@ -108,7 +106,7 @@ struct FailedAttempt {
     state: Option<Arc<CallState>>,
     attempt: u32,
     /// Stops the call. `None` once the attempt has its reply.
-    stop: Option<CancellationToken>,
+    stop: Option<Arc<Stop>>,
 }
 
 impl FailedAttempt {
@@ -120,7 +118,7 @@ impl FailedAttempt {
 impl Drop for FailedAttempt {
     fn drop(&mut self) {
         if let (Some(state), Some(stop)) = (&self.state, &self.stop)
-            && !stop.is_cancelled()
+            && !stop.signal().is_fired()
         {
             state.forget(self.attempt);
         }
@@ -130,7 +128,7 @@ impl Drop for FailedAttempt {
 async fn run_provider_stream(
     provider: Arc<dyn Provider>,
     request: ModelRequest,
-    cancel: CancellationToken,
+    stop: &Stop,
     mut on_delta: impl FnMut(Delta) + Send,
 ) -> Result<(Content, StopReason, crate::provider::Usage)> {
     let mut stream = provider.complete(request);
@@ -142,7 +140,7 @@ async fn run_provider_stream(
     loop {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            () = stop.signal().wait() => return Err(Error::Cancelled),
             next = stream.next() => {
                 let Some(ev) = next else { break };
                 match ev {
@@ -166,14 +164,16 @@ async fn run_provider_stream(
     Ok((content, stop, final_usage))
 }
 
-/// Run a tool call through `chain`, turning a panic into a failed call.
+/// Run a tool call through `chain` until `stop`, turning a panic into a failed call.
 pub(crate) async fn run_tool_chain(
+    stop: &Stop,
     chain: Next<ToolCall>,
     req: ToolCallReq,
 ) -> Result<ToolValue, ToolError> {
-    match AssertUnwindSafe(chain.run(req)).catch_unwind().await {
-        Ok(result) => result,
-        Err(panic) => Err(ToolError::message(format!("tool panicked: {}", panic_message(&panic)))),
+    match foreign::run_until(stop.signal(), || chain.run(req)).await {
+        None => Err(Error::Cancelled.into()),
+        Some(Ok(result)) => result,
+        Some(Err(panic)) => Err(ToolError::message(format!("tool panicked: {panic}"))),
     }
 }
 

@@ -1,9 +1,7 @@
 use std::collections::HashMap;
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::FutureExt;
 use futures::stream::BoxStream;
 use harness_kernel::Entry;
 use serde::Deserialize;
@@ -14,7 +12,7 @@ use crate::content::Message;
 use crate::event::ContextCheckpoint;
 use crate::event::CustomEvent;
 use crate::event::MessageAppended;
-use crate::harness::panic_message;
+use crate::foreign;
 use crate::id::AgentId;
 use crate::provider::AgentUsage;
 use crate::provider::StopReason;
@@ -339,14 +337,12 @@ pub(crate) async fn append(
     journal: Arc<dyn Journal>,
     events: Vec<Arc<Event>>,
 ) -> Result<(), Error> {
-    let append = async { journal.append(&events).await };
-    match AssertUnwindSafe(append).catch_unwind().await {
+    let appended = foreign::run(|| journal.append(&events)).await;
+    match appended {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e @ (Error::AlreadyJournaled(_) | Error::StaleResume(_)))) => Err(e),
         Ok(Err(e)) => Err(journal_error(e)),
-        Err(panic) => {
-            Err(Error::Journal(format!("journal write panicked: {}", panic_message(&panic))))
-        }
+        Err(panic) => Err(Error::Journal(format!("journal write panicked: {panic}"))),
     }
 }
 
@@ -354,7 +350,11 @@ pub(crate) async fn append(
 pub(crate) fn journal_error(error: Error) -> Error {
     match error {
         Error::Journal(_) => error,
-        other => Error::Journal(other.to_string()),
+        other => {
+            let text = foreign::text(&other);
+            foreign::discard(other);
+            Error::Journal(text)
+        }
     }
 }
 

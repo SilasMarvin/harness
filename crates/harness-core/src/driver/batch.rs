@@ -11,6 +11,7 @@ use harness_kernel::Source;
 use harness_kernel::Ticket;
 
 use super::Answer;
+use super::Failure;
 use super::Inner;
 use super::ended_without_result;
 use crate::after::After;
@@ -82,7 +83,7 @@ pub(super) enum Change {
 
 impl Inner {
     /// The events of `items`. What they change is left in `changes`.
-    pub(super) fn batch(&mut self, items: Vec<Item>) -> Batch {
+    pub(super) fn batch(&mut self, items: Vec<Item>, after: &mut After) -> Batch {
         let mut batch = Batch::default();
         let mut items = items.into_iter().peekable();
         while let Some(Item { entry, source }) = items.next() {
@@ -134,7 +135,7 @@ impl Inner {
                 }
                 Entry::Finished { cause } => {
                     self.finishing = true;
-                    batch.add(self.finished(cause));
+                    batch.add(self.finished(cause, after));
                 }
             }
         }
@@ -176,7 +177,7 @@ impl Inner {
             Source::Returned { dispatch, call } => {
                 let answer = self.returned.remove(&(dispatch, call));
                 let lost = || (text_content("cancelled"), true);
-                self.append_result(call, answer.unwrap_or_else(lost), batch);
+                self.append_result(call, answer.map_or_else(lost, |(answer, _)| answer), batch);
             }
             Source::Cancelled => {
                 for call in results {
@@ -300,25 +301,36 @@ impl Inner {
     }
 
     /// The agent's result, now final unless this fails to be written, and its event.
-    fn finished(&mut self, cause: Option<Cause>) -> AgentFinished {
+    fn finished(&mut self, cause: Option<Cause>, after: &mut After) -> AgentFinished {
+        let shut_down = cause == Some(Cause::ShutDown);
         let result = match self.result.take() {
-            Some(Err(Error::Cancelled)) if cause == Some(Cause::ShutDown) => Err(Error::ShutDown),
+            Some(Err(Failure { error: Error::Cancelled, .. })) if shut_down => {
+                Err(Failure::of_core(Error::ShutDown))
+            }
             Some(result) => result,
             None => Err(self.failure.clone().unwrap_or_else(ended_without_result)),
         };
         // After a failed write the agent's journal is incomplete, so it cannot finish successfully.
         // A journal error the policy returns follows from that failure.
         let result = match (&self.failure, result) {
-            (Some(failure), Err(error)) if !matches!(error, Error::Journal(_)) => {
-                Err(Error::Journal(format!("{failure} (the agent had failed: {error})")))
+            (Some(failure), result) => {
+                let failed = match &result {
+                    Err(agent) if !matches!(agent.error, Error::Journal(_)) => {
+                        let both =
+                            format!("{} (the agent had failed: {})", failure.text, agent.text);
+                        Failure::of_core(Error::Journal(both))
+                    }
+                    _ => failure.clone(),
+                };
+                after.release(result);
+                Err(failed)
             }
-            (Some(failure), _) => Err(failure.clone()),
             (None, result) => result,
         };
         let finished = AgentFinished {
             agent: self.id,
             message: result.as_ref().ok().cloned(),
-            error: result.as_ref().err().map(ToString::to_string),
+            error: result.as_ref().err().map(|failure| failure.text.clone()),
             cancel_cause: cause.map(Into::into),
         };
         self.result = Some(result);
@@ -355,19 +367,23 @@ impl Inner {
     }
 
     /// The write in progress failed with `error`.
-    pub(super) fn lose_changes(&mut self, error: Error, after: &mut After) {
+    pub(super) fn lose_changes(&mut self, error: Failure, after: &mut After) {
         for change in std::mem::take(&mut self.changes) {
             if let Change::Completed { call: Some((call, turn)), .. } = change {
                 self.model_call_failed(call, turn, &error, after);
             }
         }
         if self.finishing {
-            self.result = Some(Err(match (self.result.take(), &error) {
-                (Some(Err(agent)), Error::Journal(error)) => {
-                    Error::Journal(format!("{error} (the agent had failed: {agent})"))
+            let result = self.result.take();
+            let lost = match (&result, &error.error) {
+                (Some(Err(agent)), Error::Journal(journal)) => {
+                    let both = format!("{journal} (the agent had failed: {})", agent.text);
+                    Failure::of_core(Error::Journal(both))
                 }
                 _ => error.clone(),
-            }));
+            };
+            after.release(result);
+            self.result = Some(Err(lost));
         }
         self.failure.get_or_insert(error);
     }

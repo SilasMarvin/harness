@@ -16,12 +16,6 @@ pub trait Executor: Send + Sync {
     /// A future that completes once `duration` has passed since this call. [`Duration::MAX`] is a
     /// wait that never ends.
     fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()>;
-
-    /// Whether [`spawn`](Self::spawn) can be called here. A dropped
-    /// [`Harness`](crate::Harness) starts no cleanup task where it cannot.
-    fn can_spawn(&self) -> bool {
-        true
-    }
 }
 
 /// Runs tasks on the Tokio runtime of the calling thread, and timers on its clock.
@@ -34,10 +28,6 @@ impl Executor for TokioExecutor {
 
     fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
         Box::pin(tokio::time::sleep(duration))
-    }
-
-    fn can_spawn(&self) -> bool {
-        tokio::runtime::Handle::try_current().is_ok()
     }
 }
 

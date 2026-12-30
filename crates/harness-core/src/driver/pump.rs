@@ -4,13 +4,12 @@
 
 use std::future::Future;
 use std::future::poll_fn;
-use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 
-use futures::FutureExt;
 use futures::future::BoxFuture;
 use harness_kernel::CallEnd;
 use harness_kernel::CallId;
@@ -21,6 +20,7 @@ use harness_kernel::Written;
 use super::Answer;
 use super::CallScope;
 use super::Driver;
+use super::Failure;
 use super::Inner;
 use super::Pump;
 use super::Start;
@@ -28,6 +28,7 @@ use super::Work;
 use super::batch::Batch;
 use super::batch::checked_result;
 use super::ended_without_result;
+use super::lost_task;
 use crate::after::After;
 use crate::content::Message;
 use crate::content::Role;
@@ -42,7 +43,9 @@ use crate::error::Result;
 use crate::error::ToolError;
 use crate::event::ToolCallOrigin;
 use crate::event::ToolCallStarted;
-use crate::harness::panic_message;
+use crate::foreign;
+use crate::foreign::Guarded;
+use crate::harness::Running;
 use crate::journal::append;
 use crate::middleware::ToolCallReq;
 use crate::router::AGENT_TASK;
@@ -83,7 +86,7 @@ struct PumpGuard {
 /// A journal append in progress, and what it appends.
 struct Append {
     batch: Batch,
-    ended: BoxFuture<'static, Result<()>>,
+    ended: Guarded<BoxFuture<'static, Result<()>>>,
 }
 
 impl PumpGuard {
@@ -104,7 +107,7 @@ impl PumpGuard {
                 let Append { batch, .. } = append.take().expect("it was just polled");
                 self.driver.written(batch, result);
             }
-            match self.driver.next_work(cx.waker()) {
+            match self.driver.next_work(cx.waker().clone()) {
                 Next::Work(Work::Write(batch)) => *append = Some(self.driver.append(batch)),
                 Next::Work(work) => self.driver.start_work(work),
                 Next::Wait => return Poll::Pending,
@@ -120,7 +123,9 @@ impl Drop for PumpGuard {
             return;
         }
         self.driver.with(|inner, after| {
-            inner.pump = Pump::Lost;
+            if let Pump::Running(waker) = std::mem::replace(&mut inner.pump, Pump::Lost) {
+                after.release_waker(waker);
+            }
             if inner.over {
                 after.end(self.driver.clone());
                 return;
@@ -154,13 +159,24 @@ impl Inner {
             }
             Work::Call { dispatch, call } => {
                 if let Some(run) = self.calls.remove(&(dispatch, call)) {
-                    self.scopes.leave(run.scope, after);
+                    self.leave(run.scope, after);
                 }
                 Input::CallEnded { dispatch, call, end: CallEnd::Stopped }
             }
             Work::Recover(call) => Input::Recovered(call),
         };
         self.owed.push_back(ended);
+    }
+
+    /// Answer for each call whose task was lost, once the sub-agents it had have ended.
+    pub(super) fn lost_calls_ended(&mut self) {
+        let scopes = &self.scopes;
+        let ended = self.calls.extract_if(|_, run| run.lost && scopes.is_empty(run.scope));
+        self.owed.extend(ended.map(|((dispatch, call), _)| Input::CallEnded {
+            dispatch,
+            call,
+            end: CallEnd::Stopped,
+        }));
     }
 
     /// The tools the calls of dispatch `op` may run: those its reply's request let the model call,
@@ -189,26 +205,35 @@ impl Inner {
 impl Driver {
     /// Run `task` as one the runtime waits for when it shuts down.
     fn run_task(&self, task: impl Future<Output = ()> + Send + 'static) {
-        self.rt.executor().spawn(Box::pin(self.rt.tasks.track_future(task)));
+        let task = Tracked { task: Guarded::new(Box::pin(task)), _running: self.rt.track() };
+        self.rt.executor().spawn(Box::pin(task));
     }
 
-    fn next_work(&self, waker: &Waker) -> Next {
+    /// What the pump is to do, or `waker` to be woken when there is something.
+    fn next_work(&self, waker: Waker) -> Next {
         self.with(|inner, after| {
-            if inner.over {
-                after.release(std::mem::take(&mut inner.work));
-                return Next::End;
+            let next = if inner.over {
+                for work in std::mem::take(&mut inner.work) {
+                    after.release(work);
+                }
+                Next::End
+            } else if let Some(work) = inner.work.pop_front() {
+                Next::Work(work)
+            } else if inner.test && !inner.writing {
+                Next::End
+            } else {
+                Next::Wait
+            };
+            let (now, unused) = match next {
+                Next::Wait => (Pump::Running(Some(waker)), None),
+                Next::End if !inner.over => (Pump::Idle, Some(waker)),
+                Next::Work(_) | Next::End => (Pump::Running(None), Some(waker)),
+            };
+            after.release_waker(unused);
+            if let Pump::Running(waker) = std::mem::replace(&mut inner.pump, now) {
+                after.release_waker(waker);
             }
-            if let Some(work) = inner.work.pop_front() {
-                return Next::Work(work);
-            }
-            if inner.test && !inner.writing {
-                inner.pump = Pump::Idle;
-                return Next::End;
-            }
-            if let Pump::Running(waiting) = &mut inner.pump {
-                after.release(waiting.replace(waker.clone()));
-            }
-            Next::Wait
+            next
         })
     }
 
@@ -216,11 +241,12 @@ impl Driver {
         let journal = self.rt.journal();
         let durable: Vec<Arc<Event>> =
             batch.events.iter().filter(|event| event.is_durable()).cloned().collect();
-        Append { batch, ended: Box::pin(append(journal, durable)) }
+        Append { batch, ended: Guarded::new(Box::pin(append(journal, durable))) }
     }
 
     /// The append of `batch` ended with `result`. Subscribers get its events before anyone else
-    /// can learn that it is durable, or see what it changes.
+    /// can learn that it is durable, or see what it changes. With the last of them, the agent's id
+    /// is free.
     fn written(&self, batch: Batch, result: Result<()>) {
         self.with(|inner, after| {
             let written = match result {
@@ -230,8 +256,16 @@ impl Driver {
                     } else if inner.finishing {
                         inner.listed = false;
                     }
-                    for event in batch.events {
-                        inner.rt.events.queue(event, after);
+                    let publish = |after: &mut After| {
+                        for event in batch.events {
+                            self.rt.events.queue(event, after);
+                        }
+                    };
+                    if inner.finishing {
+                        let route = self.rt.router.retire(self, || publish(&mut *after));
+                        after.release(route);
+                    } else {
+                        publish(after);
                     }
                     inner.apply_changes();
                     Written::Durable
@@ -239,7 +273,7 @@ impl Driver {
                 Err(error) => {
                     let refused =
                         matches!(error, Error::AlreadyJournaled(_) | Error::StaleResume(_));
-                    inner.lose_changes(error, after);
+                    inner.lose_changes(Failure::of_core(error), after);
                     if refused && batch.starts { Written::Refused } else { Written::Failed }
                 }
             };
@@ -272,7 +306,7 @@ impl Driver {
         let scope = CallScope::new(self.clone(), scope);
         let started = self.with(|inner, after| {
             inner.calls.get(&(dispatch, call)).filter(|run| !run.cut)?;
-            let stop = inner.scopes.token(scope.id());
+            let stop = inner.scopes.stop_of(scope.id());
             let ToolUse { id, name, input } = inner.tool_use(call)?.clone();
             let agent = inner.id;
             inner.emit(
@@ -294,11 +328,7 @@ impl Driver {
         });
         let Some((stop, chain, req)) = started else { return };
         self.run_task(AGENT_TASK.scope(self.id, async move {
-            let result = tokio::select! {
-                biased;
-                () = stop.cancelled() => Err(Error::Cancelled.into()),
-                result = run_tool_chain(chain, req) => result,
-            };
+            let result = run_tool_chain(&stop, chain, req).await;
             scope.close().await;
             guard.ended(result);
         }));
@@ -310,7 +340,21 @@ struct PolicyGuard(Arc<Driver>);
 
 impl Drop for PolicyGuard {
     fn drop(&mut self) {
-        self.0.returned(Err(ended_without_result()));
+        self.0.returned(Err(lost_task()));
+    }
+}
+
+/// A task that a shutdown waits for, until all it holds is dropped.
+struct Tracked {
+    task: Guarded<BoxFuture<'static, ()>>,
+    _running: Running,
+}
+
+impl Future for Tracked {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.task.as_mut().poll(cx)
     }
 }
 
@@ -318,14 +362,13 @@ async fn run_policy(driver: &Arc<Driver>, start: Start) -> Result<Arc<Message>> 
     let Start { policy, mut session, brought } = start;
     session.show();
     session.restored = session.history().len() - brought;
-    let run = AGENT_TASK.scope(driver.id, policy.run(&mut session));
-    let result = AssertUnwindSafe(run).catch_unwind().await;
-    result.unwrap_or_else(|panic| {
-        Err(Error::AgentTaskFailed(format!("policy panicked: {}", panic_message(&panic))))
-    })
+    let session = &mut session;
+    let result = AGENT_TASK.scope(driver.id, foreign::run(|| policy.run(session))).await;
+    result.unwrap_or_else(|panic| Err(Error::AgentTaskFailed(format!("policy panicked: {panic}"))))
 }
 
-/// Reports the end of a tool call, once: as stopped if its task is lost, or was not to start.
+/// Reports the end of a tool call, once: as stopped if its task is lost, or was not to start, and
+/// then once the sub-agents it had have ended.
 struct CallGuard {
     driver: Arc<Driver>,
     dispatch: Ticket,
@@ -338,12 +381,13 @@ impl CallGuard {
         let result = checked_value(result);
         self.driver.with(|inner, after| {
             // First and once, since hearing of it forgets what no write is to use.
-            inner.shut_down(after);
+            inner.hear(after);
             let Some(run) = inner.calls.remove(&(self.dispatch, self.call)) else { return };
             let end = match result {
                 Err(ToolError::Cancelled(_)) if run.cut => CallEnd::Stopped,
                 result => {
-                    inner.returned.insert((self.dispatch, self.call), answer(result));
+                    let newest = inner.ticket;
+                    inner.returned.insert((self.dispatch, self.call), (answer(result), newest));
                     CallEnd::Returned
                 }
             };
@@ -356,9 +400,11 @@ impl CallGuard {
 impl Drop for CallGuard {
     fn drop(&mut self) {
         self.driver.with(|inner, after| {
-            if inner.calls.remove(&(self.dispatch, self.call)).is_some() {
-                let (dispatch, call) = (self.dispatch, self.call);
-                inner.input(Input::CallEnded { dispatch, call, end: CallEnd::Stopped }, after);
+            if let Some(run) = inner.calls.get_mut(&(self.dispatch, self.call)) {
+                run.lost = true;
+                inner.hear(after);
+                inner.lost_calls_ended();
+                inner.settle(after);
             }
         });
     }
@@ -383,19 +429,12 @@ impl RecoveryGuard {
         let (Some(tool), Some(tool_use)) = (tool, tool_use) else { return };
         let call =
             UnansweredCall { agent: self.driver.id, tool_use, journal: self.driver.rt.journal() };
-        let recover = AssertUnwindSafe(async move { tool.recover(call).await }).catch_unwind();
-        let recovered = tokio::select! {
-            biased;
-            () = stop.cancelled() => return,
-            recovered = recover => recovered,
-        };
+        let recover = || tool.recover(call);
+        let Some(recovered) = foreign::run_until(stop.signal(), recover).await else { return };
         let answer = match recovered {
             Ok(None | Some(Err(ToolError::Cancelled(_)))) => return,
             Ok(Some(result)) => answer(checked_value(result)),
-            Err(panic) => {
-                let panic = panic_message(&panic);
-                (text_content(format!("tool panicked while recovering: {panic}")), true)
-            }
+            Err(panic) => (text_content(format!("tool panicked while recovering: {panic}")), true),
         };
         self.driver.with(|inner, _| inner.recovered.insert(self.call, answer));
     }

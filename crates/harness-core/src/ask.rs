@@ -15,6 +15,8 @@ use crate::content::Content;
 use crate::driver::Driver;
 use crate::error::Error;
 use crate::error::Result;
+use crate::foreign::contained;
+use crate::foreign::discard;
 use crate::id::AgentId;
 use crate::mailbox::Delivery;
 use crate::router::Router;
@@ -61,7 +63,7 @@ impl Ask {
         // The sender no longer waits, so whoever answered may now make a request to it.
         drop(wait);
         if let Some(waker) = waker {
-            waker.wake();
+            let _ = contained(|| waker.wake());
         }
         Ok(())
     }
@@ -71,7 +73,10 @@ impl Ask {
         let ended = std::mem::replace(&mut *self.state.lock(), AskState::Over);
         match ended {
             AskState::Answered(answer) => Some(answer),
-            AskState::Waiting { .. } | AskState::Over => None,
+            over => {
+                discard(over);
+                None
+            }
         }
     }
 
@@ -82,11 +87,13 @@ impl Ask {
     /// Wait until it is answered.
     async fn answered(&self) {
         poll_fn(|cx| {
+            // Cloned and dropped without the lock, since that runs its owner's code.
+            let mine = cx.waker().clone();
             let mut state = self.state.lock();
             let AskState::Waiting { waker, .. } = &mut *state else { return Poll::Ready(()) };
-            let previous = waker.replace(cx.waker().clone());
+            let previous = waker.replace(mine);
             drop(state);
-            drop(previous);
+            discard(previous);
             Poll::Pending
         })
         .await;
@@ -98,7 +105,7 @@ struct Withdraw(Arc<Ask>);
 
 impl Drop for Withdraw {
     fn drop(&mut self) {
-        self.0.withdraw();
+        discard(self.0.withdraw());
     }
 }
 
@@ -123,26 +130,25 @@ pub(crate) async fn request(
         Requester::Agent { driver, blocks } => (driver.id, Some(driver), blocks),
         Requester::Endpoint(id) => (id, None, false),
     };
-    if agent.is_some_and(|agent| agent.over.is_cancelled()) {
+    if agent.is_some_and(|agent| agent.over.is_fired()) {
         return Err(Error::Closed);
     }
     let route = router.route(to)?;
-    let gone = route.over().clone();
     let wait = if blocks { Some(router.wait(me, to)?) } else { None };
     let ask = Ask::new(wait);
     let _withdraw = Withdraw(ask.clone());
     route.deliver(Delivery::request(me, content, ask.clone()))?;
     let ended = async {
         let Some(agent) = agent else { return std::future::pending().await };
-        // Cancelled by the agent's finish too.
-        agent.stopped.cancelled().await;
+        // The agent's finish stops it too.
+        agent.stopped.signal().wait().await;
         agent.stop_cause().map_or(Error::Closed, |_| Error::Cancelled)
     };
     let failure = tokio::select! {
         biased;
         () = ask.answered() => None,
         error = ended => Some(error),
-        () = gone.cancelled() => Some(Error::NoReply(to)),
+        () = route.over().wait() => Some(Error::NoReply(to)),
         () = router.executor.sleep(timeout) => Some(Error::TimedOut),
     };
     // An answer that came first counts, whatever else ended the wait.

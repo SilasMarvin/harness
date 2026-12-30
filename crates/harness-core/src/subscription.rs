@@ -48,6 +48,8 @@ use crate::event::ToolCallStarted;
 use crate::event::ToolCallUnparked;
 use crate::event::ToolInputDelta;
 use crate::event::UnknownEvent;
+use crate::foreign::contained;
+use crate::foreign::discard;
 use crate::id::AgentId;
 
 macro_rules! events {
@@ -241,17 +243,20 @@ impl Stream for Events {
     type Item = Arc<Event>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(polled) = self.queue.state.lock().poll(cx) {
+            return polled;
+        }
+        // Cloning and dropping a waker runs its owner's code, so neither is done under the lock.
+        let waker = cx.waker().clone();
         let mut state = self.queue.state.lock();
-        if let Some(ev) = state.pop() {
-            return Poll::Ready(Some(ev));
+        if let Some(polled) = state.poll(cx) {
+            drop(state);
+            discard(waker);
+            return polled;
         }
-        if state.closed {
-            return Poll::Ready(None);
-        }
-        match &mut state.waker {
-            Some(waker) => waker.clone_from(cx.waker()),
-            None => state.waker = Some(cx.waker().clone()),
-        }
+        let replaced = state.waker.replace(waker);
+        drop(state);
+        discard(replaced);
         Poll::Pending
     }
 }
@@ -283,6 +288,18 @@ struct QueueState {
 }
 
 impl QueueState {
+    /// The answer to a poll with `cx`. `None` if its waker is to be kept first.
+    fn poll(&mut self, cx: &Context<'_>) -> Option<Poll<Option<Arc<Event>>>> {
+        if let Some(event) = self.pop() {
+            return Some(Poll::Ready(Some(event)));
+        }
+        if self.closed {
+            return Some(Poll::Ready(None));
+        }
+        let kept = self.waker.as_ref().is_some_and(|waker| waker.will_wake(cx.waker()));
+        kept.then_some(Poll::Pending)
+    }
+
     /// The lag marker if events were dropped since the last one, else the oldest queued event.
     fn pop(&mut self) -> Option<Arc<Event>> {
         if self.dropped > 0 {
@@ -313,7 +330,7 @@ struct Release {
 impl Release {
     fn run(self) {
         if let Some(waker) = self.waker {
-            waker.wake();
+            let _ = contained(|| waker.wake());
         }
         drop(self.dropped);
     }
@@ -326,8 +343,10 @@ pub(crate) struct Emitted(Vec<(Arc<Queue>, Release)>);
 impl Emitted {
     /// Wake the subscribers. Call it once no lock is held.
     pub(crate) fn wake(self) {
-        for (_queue, release) in self.0 {
+        for (queue, release) in self.0 {
             release.run();
+            // Its subscription may be gone, and leave its waker to be dropped here.
+            discard(queue);
         }
     }
 }
@@ -397,7 +416,7 @@ impl EventBus {
         after.emitted(self.push(ev));
     }
 
-    /// Queue `ev` for every live subscription, forgetting dropped ones. Does nothing once closed.
+    /// Queue `ev` for every live subscription, forgetting those dropped. Does nothing once closed.
     fn push(&self, ev: Arc<Event>) -> Emitted {
         let mut pushed = Vec::new();
         if let Some(subscribers) = self.subscribers.lock().as_mut() {
@@ -414,11 +433,14 @@ impl EventBus {
     }
 
     /// A subscription to every event emitted from now on, queueing up to `capacity` of them; one
-    /// that has already ended if the bus is closed.
+    /// that has already ended if the bus is closed. Forgets those dropped.
     pub(crate) fn subscribe(&self, capacity: NonZeroUsize) -> Events {
         let queue = Arc::new(Queue::new(capacity));
         match self.subscribers.lock().as_mut() {
-            Some(subscribers) => subscribers.push(Arc::downgrade(&queue)),
+            Some(subscribers) => {
+                subscribers.retain(|queue| queue.strong_count() > 0);
+                subscribers.push(Arc::downgrade(&queue));
+            }
             None => queue.close().run(),
         }
         Events { queue }
@@ -430,6 +452,7 @@ impl EventBus {
         let Some(subscribers) = self.subscribers.lock().take() else { return };
         for queue in subscribers.iter().filter_map(Weak::upgrade) {
             queue.close().run();
+            discard(queue);
         }
     }
 }
