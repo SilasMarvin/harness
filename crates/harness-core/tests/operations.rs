@@ -282,6 +282,53 @@ async fn a_value_nested_too_deep_fails_the_call_that_makes_it_alone() {
     check_settled(&harness, &journal).await;
 }
 
+fn too_deep_a_reply() -> Arc<Message> {
+    let tool_use = ToolUse { id: "deep".into(), name: "ok".into(), input: far_too_deep() };
+    Arc::new(Message::new(Role::Assistant, vec![Block::ToolUse(tool_use)]))
+}
+
+/// Every reply it gives nests too deep.
+struct RepliesTooDeep;
+
+#[async_trait]
+impl Middleware<ModelCall> for RepliesTooDeep {
+    async fn handle(&self, _: ModelCallReq, _: Next<ModelCall>) -> Result<Outcome> {
+        Ok(Outcome::new(too_deep_a_reply(), StopReason::ToolUse, Usage::default()))
+    }
+}
+
+#[tokio::test]
+async fn a_message_nested_too_deep_is_refused_wherever_it_comes_from() {
+    fn check<T: std::fmt::Debug>(from: &str, result: Result<T>) {
+        let error = result.expect_err(from).to_string();
+        assert!(error.contains("nests more than 127 levels deep"), "{from}: {error}");
+    }
+
+    let (harness, journal) = harness();
+    let seeded = harness.spawn(looping([])).seed(vec![too_deep_a_reply()]).execute().await;
+    check("a seed", seeded.map(|handle| handle.id()));
+    let policy = policy(|session| {
+        async move {
+            check("a push", session.push(too_deep_a_reply()).await);
+            let reply = Outcome::new(too_deep_a_reply(), StopReason::ToolUse, Usage::default());
+            check("a reply made elsewhere", session.append_reply(reply).await);
+            let mut replacement = session.history().to_vec();
+            replacement.push(too_deep_a_reply());
+            check("a checkpoint", session.checkpoint_context(replacement).await);
+            let request = session.build_request().await?;
+            check("a sample", session.sample(request.clone()).await.map(drop));
+            check("a call", session.call(request).await.map(drop));
+            assert_eq!(brief_history(session.history()), [r#"user "go""#]);
+            Ok(too_deep_a_reply())
+        }
+        .boxed()
+    });
+    let agent = Agent::new(provider([]), policy).layer_model(Arc::new(RepliesTooDeep));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    check("a policy's result", handle.join().await.map(drop));
+    check_settled(&harness, &journal).await;
+}
+
 type Child = Arc<Mutex<Option<AgentId>>>;
 
 /// Starts a sub-agent that waits for input, and waits for it.

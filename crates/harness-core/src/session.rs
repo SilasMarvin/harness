@@ -412,7 +412,8 @@ impl Session {
     }
 
     async fn append_outcome(&self, outcome: Outcome) -> Result<()> {
-        checked_message(outcome.message.clone(), "the reply")?;
+        let message = checked_message(outcome.message, "the reply")?;
+        let outcome = Outcome { message, ..outcome };
         let mut waiting = self.begin(Asked::Call, Vec::new(), Request::Call);
         let (scope, _) = waiting.run().await?;
         drop(CallScope::new(self.driver().clone(), scope));
