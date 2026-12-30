@@ -7,8 +7,8 @@ A general-purpose Rust library for building LLM agents. It supplies the building
 | Layer | Crates | Contains |
 |---|---|---|
 | Core | `harness-core`, `harness-kernel` | Mechanism: primitives, traits, the runtime, guarantees. No opinions. `harness-kernel` holds the history and ordering rules of one agent as a state machine without IO. It is internal: only core may depend on it. |
-| Reference | every other `harness-*` crate except `harness-testing` (the [README](../README.md#crates) lists them) | Opinionated implementations of core traits that many users will want, and `harness-provider-http`, which providers build on. Optional. `harness-codemode` embeds a WebAssembly guest built from `crates/harness-codemode/guest`, a workspace of its own. |
-| Test support | `harness-testing` | A scripted provider, an in-memory journal, and helpers for testing code built on core. |
+| Reference | every other `harness-*` crate except `harness-testing` and `harness-sim` (the [README](../README.md#crates) lists them) | Opinionated implementations of core traits that many users will want, and `harness-provider-http`, which providers build on. Optional. `harness-codemode` embeds a WebAssembly guest built from `crates/harness-codemode/guest`, a workspace of its own. |
+| Test support | `harness-testing`, `harness-sim` | `harness-testing` has a scripted provider, an in-memory journal, and helpers for testing code built on core. `harness-sim` runs core on an `Executor` of its own, with faults, and checks the guarantees below. |
 | Examples | `examples/*`, `showcase/*`, and the `examples/` of a crate (the provider smoke tests, the code mode composition) | Consumers of the library. No core or reference crate depends on them. |
 
 Core never holds or installs a concrete middleware, policy, tool, provider, journal, or limit. It defines `NoopJournal` so that choosing no journal is explicit. Core does name, in `Limit`, the limits it and the reference crates report, so a caller can match them; `Limit::Other` keeps the set open. A reference crate uses only core's public API; if it needs anything more, core is missing an extension point.
@@ -19,6 +19,7 @@ Users can supply their own implementation of every one of these without forking 
 
 - providers, tools, policies, middleware (spawn, model call, tool call, context update), journals
 - custom events (`CustomEvent` values, which travel as `Event::Custom`) and custom content blocks (`CustomBlock` values, which travel as `Block::Custom`)
+- the executor (`Executor`), which runs every task the runtime starts and times its waits: Tokio unless `HarnessBuilder::executor` says otherwise
 
 The `Event` and `Block` enums themselves are core's. `Block` is closed, so code that handles every block stops compiling when core adds one. A custom block is a tagged JSON object to everything but the code that defines it: it has no text form, as an image has none, and a provider that cannot represent it fails the request unless `LowerBlocks` or another model middleware rewrites it first.
 
