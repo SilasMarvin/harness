@@ -194,11 +194,10 @@ impl EndpointInbox {
 /// is being validated, leaves it reserved, so the spawn can be retried. A spawn that fails while
 /// journaling the agent's spawn, as when the journal refuses it with
 /// [`Error::AlreadyJournaled`], consumes it. Once an agent has taken it, spawning into it again
-/// fails with [`Error::InvalidSpawn`]. Dropping the reservation before an
-/// agent takes it closes it, unregisters the id, and fails requests sent to it with
-/// [`Error::NoReply`], and reports each delivery still queued in it as a
-/// [`DeliveryDropped`](crate::event::DeliveryDropped);
-/// after that, dropping it does nothing.
+/// fails with [`Error::InvalidSpawn`]. Dropping the reservation before an agent takes it, or
+/// shutting the harness down before then, closes it, unregisters the id, fails requests sent to it
+/// with [`Error::NoReply`], and reports each delivery still queued in it as a
+/// [`DeliveryDropped`](crate::event::DeliveryDropped); after that, dropping it does nothing.
 pub struct InboxReservation {
     reservation: Arc<Reservation>,
 }
@@ -215,6 +214,10 @@ impl InboxReservation {
     pub(crate) fn new(rt: &Arc<RuntimeShared>, id: AgentId) -> Result<Self> {
         let driver = Driver::new(rt.clone(), id);
         rt.router.register(id, Route::Agent(driver.clone()))?;
+        // After registering, so that a shutdown either sees it there or is seen here.
+        if rt.is_shutting_down() {
+            driver.end();
+        }
         Ok(Self { reservation: Arc::new(Reservation { driver }) })
     }
 

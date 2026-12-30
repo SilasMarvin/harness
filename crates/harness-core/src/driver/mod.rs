@@ -560,16 +560,18 @@ impl Driver {
             for (_, (call, turn)) in std::mem::take(&mut inner.model_calls) {
                 inner.model_call_failed(call, turn, &dropped_call(), after);
             }
-            after.release(inner.start.take());
-            Some((inner.held.take(), inner.reserved.take(), inner.result.clone()))
+            let ends = (inner.held.take(), inner.reserved.take(), inner.result.clone());
+            Some((ends, inner.start.take()))
         });
-        let Some((held, reserved, result)) = ended else { return };
+        let Some(((held, reserved, result), start)) = ended else { return };
         // Before anyone learns of the end, so that they can resume it.
         self.rt.router.unregister(self.id);
         self.over.cancel();
         drop(reserved);
         drop(held);
         self.finished.send_replace(Some(result.unwrap_or_else(|| Err(ended_without_result()))));
+        // Last, since dropping a policy may panic.
+        drop(start);
     }
 }
 
@@ -642,7 +644,12 @@ impl Inner {
 
     /// See [`Driver::launch`].
     fn launch(&mut self, launch: Launch, after: &mut After) -> Result<Ticket> {
-        if self.state.phase() != Phase::New || self.ended {
+        if self.ended && self.state.phase() == Phase::New {
+            // Only a shutdown ends an inbox that is still reserved.
+            after.release(launch);
+            return Err(Error::ShutDown);
+        }
+        if self.state.phase() != Phase::New {
             after.release(launch);
             return Err(Error::InvalidSpawn(format!(
                 "reserved inbox {} already belongs to an agent",

@@ -138,11 +138,15 @@ impl Router {
         }
     }
 
-    /// Stop every agent and reserved inbox for a shutdown.
+    /// Stop every agent for a shutdown, and end every inbox that no agent has taken.
     pub(crate) fn shut_down(&self) {
         for route in self.all() {
             if let Route::Agent(driver) = route {
                 driver.stop(Cause::ShutDown);
+                // A stopped agent cannot start any more.
+                if !driver.is_started() {
+                    driver.end();
+                }
             }
         }
     }

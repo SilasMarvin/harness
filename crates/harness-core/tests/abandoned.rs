@@ -42,6 +42,7 @@ use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::UnansweredCall;
 use harness_core::event::CustomEvent;
+use harness_core::text_content;
 use harness_testing::MemoryJournal;
 use harness_testing::Step;
 use serde_json::Value;
@@ -497,4 +498,49 @@ async fn a_push_after_a_dropped_push_appends_after_it() {
     let events = brief(&journal.events_of(handle.id()));
     assert_eq!(events[1..4], [r#"user "go""#, r#"user "late""#, r#"user "next""#]);
     check_settled(&harness, &journal).await;
+}
+
+/// Panics when dropped.
+struct Bomb;
+
+impl Drop for Bomb {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            panic!("dropped");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_spawn_returns_though_dropping_its_policy_panics() {
+    let (harness, journal) = faulty(|_, _| Some(Fault::Fail));
+    let bomb = Bomb;
+    let policy = policy(move |_| {
+        let _bomb = &bomb;
+        async { unreachable!("it never starts") }.boxed()
+    });
+    let reservation = harness.reserve_inbox();
+    let agent = Agent::new(provider([]), policy);
+    let spawn = harness.spawn(agent).prompt("go").inbox(&reservation).execute();
+    let spawned = tokio::time::timeout(Duration::from_secs(5), spawn).await.unwrap();
+    assert!(matches!(spawned.err(), Some(Error::Journal(_))));
+    check_settled(&harness, &journal).await;
+}
+
+#[tokio::test]
+async fn a_request_to_an_inbox_never_spawned_into_ends_at_shutdown() {
+    let (harness, _) = faulty(|_, _| None);
+    let reservation = harness.reserve_inbox();
+    let endpoint = harness.endpoint();
+    let mut request =
+        endpoint.request(reservation.id(), text_content("hello?"), Duration::MAX).boxed();
+    assert!(futures::poll!(&mut request).is_pending());
+    harness.shutdown().await;
+    let ended = tokio::time::timeout(Duration::from_secs(5), request).await.unwrap();
+    assert!(matches!(ended, Err(Error::NoReply(_))), "{ended:?}");
+
+    let late = harness.reserve_inbox();
+    let request = endpoint.request(late.id(), text_content("hello?"), Duration::MAX);
+    let ended = tokio::time::timeout(Duration::from_secs(5), request).await.unwrap();
+    assert!(matches!(ended, Err(Error::Unreachable(_))), "{ended:?}");
 }
