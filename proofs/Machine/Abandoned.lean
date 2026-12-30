@@ -235,7 +235,7 @@ theorem Watched.act {before : List Entry} (k : Watched before c s) (hd : s'.fail
         cases hw : s.writing with
         | none => rfl
         | some w => exact absurd (hi h (by simp [hw])) hk
-      obtain ⟨es, h3, h4⟩ := a.adds hf' hi' hn hf
+      obtain ⟨es, ⟨h3, h4⟩, -⟩ := a.adds hf' hi' hn hf
       refine .inr ⟨since ++ es, by rw [h3, h1, List.append_assoc], ?_⟩
       rcases h2 with ⟨e, he, h2⟩ | h2
       · exact .inl ⟨e, List.mem_append_left _ he, h2⟩
@@ -310,7 +310,7 @@ theorem Owed.act {before : List Entry} (k : Owed before c s) (q : Queued s) (g :
     cases hw : s.writing with
     | none => rfl
     | some w => exact absurd (hi h (by simp [hw])) hf0
-  obtain ⟨es', h3, -⟩ := a.adds hf1 hi' hn hf
+  obtain ⟨es', ⟨h3, -⟩, -⟩ := a.adds hf1 hi' hn hf
   have up : AnsweredSince before c s.coming →
       AnsweredSince before c s'.coming :=
     fun ⟨since, h1, e, he, h2⟩ => ⟨since ++ es', by rw [h3, h1, List.append_assoc], e,

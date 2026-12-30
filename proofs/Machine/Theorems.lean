@@ -1,11 +1,14 @@
 import History.Theorems
 import Machine.Answers
 import Machine.Calls
+import Machine.Carried
 import Machine.Cleared
 import Machine.Deliveries
 import Machine.Ends
 import Machine.Finishes
 import Machine.Limit
+import Machine.Over
+import Machine.Prompt
 import Machine.Refine.Step
 import Machine.Reports
 import Machine.Rests
@@ -19,7 +22,7 @@ import Machine.Window
 
 The theorems about the translated `step`, for every run: any inputs whatsoever, one after the other,
 from `State::new`. The other files of this directory hold the proofs; to know what is proved, read
-`Io`, `Trace`, `Asks`, `Interrupts`, `Drops`, `View` and this file.
+`Io`, `Trace`, `Asks`, `Outstanding`, `Interrupts`, `Drops`, `View` and this file.
 -/
 
 open Aeneas Aeneas.Std Result
@@ -289,6 +292,17 @@ theorem interrupt_reported (r : Run keepParked run g) (b : Bounded (View.log run
     simp only [Refine.between_log, List.count_append] at h3 h4
     omega
 
+/-- When the write that reports the interrupt `op` is acknowledged as durable, the same step answers
+the interrupt `Reported`, first of all. -/
+theorem report_answered (r : Run keepParked run g) (b : Bounded (View.log run))
+    {past rest : List Event} {items : List Item} {op : Nat} {note : Bool}
+    (e : View.log run = past ++ .input (.written .durable) :: rest)
+    (f : inFlight past = some items) (h : ⟨.interrupted note, .interrupt op⟩ ∈ items) :
+    ∃ more, rest = .effect (.reply op (.ok .reported)) :: more := by
+  have k := (r.model (P := fun s => s.Reported ∧ s.Prompt) b ⟨.new _, .new _⟩
+    fun _ _ k c p => ⟨p.1.step k.good c, p.2.step p.1 k.good c⟩).2.2
+  exact k.prompt past rest items op (by simpa using e) f ⟨_, h, by simp [Item.reports]⟩
+
 /-- An operation is told `Interrupted` only after the report of an interrupt is durable. It learns
 of the interrupt that cut it, or else of the one whose report was acknowledged just now. -/
 theorem interrupted_learns (r : Run keepParked run g) (b : Bounded (View.log run))
@@ -447,6 +461,40 @@ theorem dropped_answers (r : Run keepParked run g) (b : Bounded (View.log run)) 
   simpa using f.rests (o.rests k.good (by simpa using a)) c.outside (by simpa using h1)
     (by simpa using h2)
 
+/-- A call to the model that is dropped, or that the policy returns from, leaves none of the tool
+calls open that its reply asks for. `op` may be a step, which is dropped as well while it waits for
+its dispatch. The reply may be durable by then, or in flight, or wait to be written. Each call that
+it asks for is answered by an entry that follows it. That entry is durable, or in the write itself,
+once
+
+- a write finishes the agent, or
+- the driver has answered all it was asked for,
+
+unless a write failed before. A shutdown is no exception: no call of the reply was parked. -/
+theorem dropped_reply_answers (r : Run keepParked run g) (b : Bounded (View.log run))
+    {before more : List Event} {i : Input} {op : Nat}
+    (e : View.log run = before ++ .input i :: more) (d : AbandonsCall before op i)
+    {past rest : List Event} {items : List Item} {reply : History.Msg} {call : Nat}
+    (w : View.log run = past ++ .effect (.write items) :: rest)
+    (h : ⟨.message reply true, .given op⟩ ∈ items) (hc : call ∈ reply.uses) :
+    EachWrite (fun past' items' => before.length < past'.length → past.length < past'.length →
+      (∃ cause, .finished cause ∈ items'.map (·.entry)) → ¬ Failed past' →
+        AnsweredSince (durable past ++ items.map (·.entry)) call
+          (durable past' ++ items'.map (·.entry))) (View.log run) ∧
+    (Answered.All (View.log run) → ¬ Failed (View.log run) →
+      AnsweredSince (durable past ++ items.map (·.entry)) call (durable (View.log run))) := by
+  obtain ⟨k, o, c⟩ := r.model (P := fun s => s.Owing ∧ s.Redeeming) b
+    ⟨.new _, .new _⟩ fun _ _ k c p => ⟨p.1.step k.good c, p.2.step k.good c⟩
+  have f := c.drops before i more op (by simpa using e) d
+  have writes := c.outside.ordered.disciplined
+  refine ⟨fun past' items' rest' e' h1 h2 h3 h4 => ?_, fun a h1 => ?_⟩
+  · rcases State.split_append (es := .effect (.write items') :: rest') (e'.symm.trans w) with
+      ⟨mid, rfl, -⟩ | ⟨mid, h5, -⟩
+    · exact f.finishes writes.writes (by simpa using e') ⟨reply, h, hc⟩ h1 h3 h4
+    · simp [h5] at h2
+  · simpa using f.rests (o.rests k.good (by simpa using a)) writes (by simpa using h1)
+      (by simpa using w) ⟨reply, h, hc⟩
+
 /-! ## 8. Deliveries -/
 
 /-- The deliveries queued are numbered 1, 2, 3 and so on. They are taken in that order, each once
@@ -560,6 +608,34 @@ theorem asks_bounded (r : Run keepParked run g) (b : Bounded (View.log run))
   rw [Refine.between_log, e] at h1
   obtain ⟨rfl, -, rfl⟩ := split_unique (p := (·.isStopped)) h1.symm rfl h2 h3
   omega
+
+/-- A stopped agent ends, provided the driver answers what it is asked for and the policy returns.
+
+- While something the kernel asked for is outstanding, there is an input that answers it.
+- However the driver behaves, it can give no more answers than this: one for each thing it was asked
+  for before the stop, and one for each that `asks_bounded` allows after it.
+- Once nothing is outstanding, and the policy has returned or never began to run, `Over` was
+  returned. This is about an agent that wrote something. One that is stopped before it is started
+  stays as it is. -/
+theorem stopped_ends (r : Run keepParked run g) (b : Bounded (View.log run))
+    {past rest : List Event} {cause : History.Cause}
+    (e : View.log run = past ++ .effect (.stopped cause) :: rest) :
+    (¬ Answered.All (View.log run) → ∃ i : Input, i.Answers (View.log run)) ∧
+      answers (View.log run) ≤
+        asks past + 26 * steps past + (running past).length + requests rest ∧
+      (Answered.All (View.log run) → ¬ PolicyRuns (View.log run) →
+        (∃ items, .effect (.write items) ∈ View.log run) →
+          ∃ journaled, .effect (.over journaled) ∈ View.log run) := by
+  refine ⟨can_answer, ?_, fun a p ⟨items, h⟩ => ?_⟩
+  · have h1 := answers_asks (View.log run)
+    have h2 := asks_bounded r b e
+    have h3 : asks (View.log run) = asks past + asks rest := by
+      rw [e]; simp [asks, Event.isAsk]
+    omega
+  · rcases (nothing_stalls r b a).1 with h1 | h1 | h1
+    · exact absurd h (h1 items)
+    · exact absurd h1 p
+    · exact h1
 
 /-! ## 10. What runs is told to stop -/
 

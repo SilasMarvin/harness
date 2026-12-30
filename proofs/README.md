@@ -47,9 +47,10 @@ What the theorems do not say:
 `State::new` and gives `step` any inputs whatsoever, one after the other. The theorems name only the
 inputs given and the effects returned, which [`Machine/Io.lean`](Machine/Io.lean) and
 [`Machine/Trace.lean`](Machine/Trace.lean) describe over plain lists and numbers, and what the
-kernel asks of the driver, which is in [`Machine/Asks.lean`](Machine/Asks.lean), of interrupts, which
-is in [`Machine/Interrupts.lean`](Machine/Interrupts.lean), and of dropped dispatches, which is in
-[`Machine/Drops.lean`](Machine/Drops.lean).
+kernel asks of the driver, which is in [`Machine/Asks.lean`](Machine/Asks.lean), what of that was
+answered, which is in [`Machine/Outstanding.lean`](Machine/Outstanding.lean), of interrupts, which
+is in [`Machine/Interrupts.lean`](Machine/Interrupts.lean), and of dropped dispatches and calls to
+the model, which is in [`Machine/Drops.lean`](Machine/Drops.lean).
 
 | | Theorems |
 |---|---|
@@ -60,6 +61,7 @@ is in [`Machine/Interrupts.lean`](Machine/Interrupts.lean), and of dropped dispa
 | The first `Stop` is the one that is recorded, unless the finish was due by then, and `Finished` names it. Without a failed write, the calls left open are parked, and the agent keeps parked calls and was at most shut down | `stop_recorded`, `finish_closes` |
 | No ticket is answered twice, and once the agent is over each one it took is answered | `one_reply` |
 | An interrupt answered `Reported` is in the write acknowledged right before, with an answer to every open call, and is reported once | `interrupt_reported` |
+| When the write of a report is acknowledged as durable, the same step answers the interrupt `Reported` | `report_answered` |
 | An operation is told `Interrupted` only once the report of an interrupt is durable: of the one that cut it, or else of the one acknowledged just now | `interrupted_learns` |
 | From the time an interrupt is accepted until somebody is told of it, no second one is, but for one of a delivery taken since | `one_interrupt` |
 | An accepted interrupt is answered `Reported`. It is answered `Ignored` only if the policy returned, a stop was recorded, a write failed, or the policy came to rest with the inbox open | `interrupt_answered` |
@@ -68,18 +70,19 @@ is in [`Machine/Interrupts.lean`](Machine/Interrupts.lean), and of dropped dispa
 | A result written for a call is what it returned after `StartCall`, or the kernel's own, or in a message the agent pushed or was seeded with, and the call does not run then. The journal holds at most one for each tool use | `call_results` |
 | The calls that run at any time are of one dispatch, and no more than its `max`, or one if that is 0. Parked calls count. They start in the order of their tool uses, with none left out and none twice | `calls_limited`, `calls_in_order` |
 | Each call that is open when an unanswered dispatch is dropped, or the policy returns from one, is answered by an entry that follows: by the time the agent finishes, and once the driver has answered all it was asked for. A failed write and a shutdown are the exceptions | `dropped_answers` |
+| Each call that the reply of a dropped call to the model asks for is answered by an entry that follows the reply, by the same two times. The call may be a step's, and the driver may drop it or the policy return from it: before the reply is written, while it is, or once it is durable and no other operation came after it, as while a step waits for its dispatch. A failed write is the only exception | `dropped_reply_answers` |
 | Deliveries are numbered from 1 as they are queued and are taken in that order, each once. `Ready` is said only while one is there to take | `deliveries_in_order` |
 | Once the driver has answered all it was asked for and the policy has returned, the agent never wrote anything or is over. While the policy runs, only one that waits for input and interrupts not yet reported lack an answer, and after a stop none | `nothing_stalls` |
 | No wakeup is lost. A `Receive` without an answer waits on an open inbox, and all that was queued was taken, or it is a `Ready` that is to be told of an accepted interrupt, and the driver still owes something | `no_lost_wakeup` |
 | After a stop or a failed write no chain and no call starts | `nothing_starts` |
 | After a stop or a failed write every chain and call that runs has been told to stop, and so has every call of a dropped dispatch and of a policy that has returned. The same holds while an accepted interrupt has no answer. Each is told once, while it runs, with the cause that is recorded if one is | `told_to_stop`, `interrupt_stops`, `dropped_told`, `told_once` |
 | After a stop the kernel asks for a bounded number of things: at most 26 for each input before it, one for each call that runs, and one for each operation or record that is requested later | `asks_bounded` |
+| A stopped agent ends. While something it asked for is outstanding, some input answers it. The driver can give no more such answers than it was asked for things before the stop and `asks_bounded` allows after it. Once nothing is outstanding and the policy has returned or never ran, an agent that wrote anything is over | `stopped_ends` |
 
-`nothing_stalls` and `asks_bounded` together are the progress of a stopped agent. Each thing the
-kernel asks for ends with one input: a write with `Written`, a chain with `ContextEnded`,
-`ModelEnded` or `Drop`, a call with `CallEnded`, a recovery with `Recovered`, and closing the
-children with `ChildrenClosed`. So under a driver that gives these, and a policy that returns, there
-is a last one, and then the agent is over. The bound is far above what a run needs. An agent that is
+The hypotheses of `stopped_ends` are the driver's part: that it goes on answering, and that the
+policy returns. The kernel cannot make either happen. An answer to a write is `Written`, to a chain
+`ContextEnded`, `ModelEnded` or `Drop`, to a call `CallEnded`, to a recovery `Recovered`, and to
+closing the children `ChildrenClosed`. The bound is far above what a run needs. An agent that is
 stopped before it is started stays as it is, and refuses to start.
 
 The code has one more limit here: a list holds at most `usize::MAX` items. The theorems are about
@@ -119,7 +122,7 @@ reaches it.
 | `History/Examples.lean` | Small legal and illegal journals, to check the rules by |
 | `History/Model.lean`, `History/Exact.lean` | The kernel's history over plain lists, and the proof that it keeps the rules |
 | `History/Loops.lean`, `History/Refine.lean`, `History/Replay.lean` | The proof that each translated function returns what the model does |
-| `Machine/Io.lean`, `Machine/Trace.lean`, `Machine/Asks.lean`, `Machine/Interrupts.lean`, `Machine/Drops.lean` | The inputs and effects of a run, and what a log of them says |
+| `Machine/Io.lean`, `Machine/Trace.lean`, `Machine/Asks.lean`, `Machine/Outstanding.lean`, `Machine/Interrupts.lean`, `Machine/Drops.lean` | The inputs and effects of a run, and what a log of them says |
 | `Machine/View.lean` | How a value of the translated types reads as one of the model's |
 | `Machine/Theorems.lean` | The theorems about the code |
 | `Machine/Model.lean` | The state machine over plain lists, with a log of what passed |
@@ -133,6 +136,7 @@ reaches it.
 | `Machine/Stops.lean`, `Machine/Finishes.lean` | What becomes of a stop, and what the finish says |
 | `Machine/Owed.lean`, `Machine/Answers.lean` | The tickets the kernel has yet to answer, and why each is answered once |
 | `Machine/Reports.lean` | The interrupts the kernel has yet to report, and what is written with a report |
+| `Machine/Prompt.lean` | Why an interrupt is answered as soon as its report is durable |
 | `Machine/Calls.lean` | Which calls run, and where their results come from |
 | `Machine/Limit.lean` | How many calls run at a time, and in which order they start |
 | `Machine/Deliveries.lean` | How deliveries are numbered and taken |
@@ -141,6 +145,7 @@ reaches it.
 | `Machine/Told.lean`, `Machine/Aborts.lean`, `Machine/Tells.lean` | Why what runs is told to stop, and once |
 | `Machine/Heard.lean`, `Machine/Hears.lean`, `Machine/Dropped.lean` | What the log says of what runs, was told to stop or was dropped |
 | `Machine/Winds.lean`, `Machine/Ends.lean` | How much the kernel may still ask for after a stop |
+| `Machine/Over.lean` | Why the driver can answer whatever is outstanding, and no more often than it was asked |
 | `Machine/Load.lean`, `Machine/Known.lean`, `Machine/Size.lean`, `Machine/Room.lean` | How long the lists of a state can get |
 | `Machine/Accepted.lean`, `Machine/Cuts.lean`, `Machine/Learns.lean` | Which interrupts were accepted, what each cut, and who is told of it |
 | `Machine/Ledger.lean`, `Machine/Window.lean` | What a step keeps of that, and that one interrupt is accepted at a time |
@@ -148,6 +153,7 @@ reaches it.
 | `Machine/Landed.lean`, `Machine/Unreported.lean` | Why the policy is between the two operations of a step, and what a wait for input is told while an interrupt is accepted |
 | `Machine/Wakes.lean` | Why a wait has no answer yet |
 | `Machine/Coming.lean`, `Machine/Abandoned.lean`, `Machine/Cleared.lean` | What is durable or will be, and why it answers the calls of a dropped dispatch |
+| `Machine/Stages.lean`, `Machine/Replied.lean`, `Machine/Carried.lean` | What becomes of the calls that a reply asks for, and why they are answered if the call to the model was dropped |
 | `Machine/Refine/` | The proof that each translated function returns what the model does |
 | `Check.lean` | The exported theorems, and the check of what they rest on |
 

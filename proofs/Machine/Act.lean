@@ -691,7 +691,7 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
       (some ⟨op, [], none, none⟩)
   | done {s : State} {after : St} {op : Nat} {r : Reply} {landed : Bool} : i = .written .durable →
       s.Fresh i →
-    s.writing = some ⟨after, .done op r landed⟩ →
+    s.writing = some ⟨after, .done op r landed⟩ → (landed = true → after.opened = []) →
     Act i 0 after.opened.length s none (s.landWrite after |>.endOp op r) none
   | landed {s : State} {after : St} {op : Nat} {r : Reply} : i = .written .durable → s.Fresh i →
     s.writing = some ⟨after, .done op r true⟩ → after.opened ≠ [] → s.dropped = false →
