@@ -189,7 +189,7 @@ pub(crate) async fn request(
 }
 
 /// Answer `to` from `me`: its request returns the content, or fails with [`Error::ErrorReply`]
-/// holding the error.
+/// holding the error, or with `error` itself if it is one, so that errors passed on do not nest.
 pub(crate) fn reply(me: AgentId, to: &Delivery, answer: Result<Content>) -> Result<()> {
     let answer = match answer {
         Ok(content) => Ok(checked_content(content, "the reply")?),
@@ -198,6 +198,7 @@ pub(crate) fn reply(me: AgentId, to: &Delivery, answer: Result<Content>) -> Resu
     let ask = to.ask().ok_or(Error::NotARequest)?;
     ask.answer(match answer {
         Ok(content) => Ok(Delivery::reply(me, content, ask.correlation)),
+        Err(error @ Error::ErrorReply(_)) => Err(error),
         Err(error) => Err(Error::ErrorReply(Arc::new(error))),
     })
 }

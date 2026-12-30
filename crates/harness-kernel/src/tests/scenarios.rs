@@ -76,6 +76,18 @@ fn a_model_reply_that_breaks_a_rule_fails_the_call_and_is_not_journaled() {
 }
 
 #[test]
+fn a_call_that_would_overflow_the_turns_is_refused() {
+    let messages = vec![user()];
+    let turns = u32::MAX;
+    let last = Checkpoint { messages, turns, reply: false, interrupted: false };
+    let mut state = State::new(false);
+    let journal = vec![Entry::Checkpoint(last)];
+    feed(&mut state, [Input::Resume { op: 1, journal, seed: vec![] }, DURABLE]);
+    let refused = [reply(2, invalid(0, Rule::TurnOverflow))];
+    assert_eq!(step(&mut state, begin(2, Request::Call)), refused);
+}
+
+#[test]
 fn a_seed_that_breaks_a_rule_is_refused_by_its_position() {
     let mut state = State::new(false);
     let seed = vec![assistant(&[1]), tool(&[1]), tool(&[1])];
@@ -97,6 +109,17 @@ fn a_stop_keeps_what_a_call_returned_and_is_what_the_dispatch_reports() {
     let second = result(2, Source::Cancelled);
     assert_eq!(step(&mut state, DURABLE), [Effect::Write(vec![second])]);
     assert_eq!(step(&mut state, DURABLE), [reply(2, Err(Error::Stopped(cause)))]);
+}
+
+#[test]
+fn a_dispatch_with_nothing_to_answer_is_done_whatever_stopped_the_agent() {
+    let mut stopped = running(false, vec![user()]);
+    step(&mut stopped, Input::Stop(Cause::Cancelled));
+    let mut interrupted = running(false, vec![user()]);
+    step(&mut interrupted, Input::Interrupt { op: 2, note: None });
+    for mut state in [stopped, interrupted] {
+        assert_eq!(step(&mut state, begin(3, Request::Dispatch { max: 1 })), [reply(3, DONE)]);
+    }
 }
 
 #[test]
@@ -197,18 +220,53 @@ fn a_shutdown_leaves_a_parked_call_open_whatever_it_then_returns() {
     assert_eq!(state.history().open(), [1]);
 }
 
-/// The policy goes on, or it returns or a shutdown comes before the calls have ended.
+/// The policy goes on, or it returns before the calls have ended, after that, or without a drop.
+/// Only a shutdown recorded before they have keeps the parked call open.
 #[test]
-fn a_dropped_dispatch_answers_a_parked_call_unless_the_run_ends() {
+fn a_dropped_dispatch_answers_a_parked_call_unless_a_shutdown_comes_first() {
     let shut = Input::Stop(Cause::ShutDown);
+    let ends = [stopped(2, 1), stopped(2, 2)];
     let goes_on = begin(4, Request::Push(vec![user()]));
-    for (then, kept) in [(goes_on, false), (Input::Returned, true), (shut, true)] {
+    let orders = [
+        (vec![Input::Drop(2), goes_on, ends[0].clone(), ends[1].clone()], false),
+        (vec![Input::Drop(2), Input::Returned, ends[0].clone(), ends[1].clone()], false),
+        (vec![Input::Drop(2), ends[0].clone(), ends[1].clone(), Input::Returned], false),
+        (vec![Input::Returned, ends[0].clone(), ends[1].clone()], false),
+        (vec![Input::Drop(2), shut.clone(), ends[0].clone(), ends[1].clone()], true),
+        (vec![Input::Drop(2), Input::Returned, shut, ends[0].clone(), ends[1].clone()], true),
+    ];
+    for (order, kept) in orders {
         let mut state = dispatching(true);
         let park = Input::Park { op: 3, dispatch: 2, call: 1 };
-        feed(&mut state, [park, DURABLE, Input::Drop(2), then.clone(), stopped(2, 1)]);
-        feed(&mut state, [stopped(2, 2), DURABLE, DURABLE]);
+        feed(&mut state, [park, DURABLE]);
+        feed(&mut state, order.clone());
+        feed(&mut state, [DURABLE, Input::Returned, Input::ChildrenClosed, DURABLE, DURABLE]);
+        assert_eq!(state.phase(), Phase::Over);
         let open: &[CallId] = if kept { &[1] } else { &[] };
-        assert_eq!(state.history().open(), open, "{then:?}");
+        assert_eq!(state.history().open(), open, "{order:?}");
+    }
+}
+
+/// The dispatch still waits for a dropped push when the policy returns. Without it the call stays
+/// open.
+#[test]
+fn a_dropped_dispatch_that_never_began_answers_a_parked_call() {
+    let asked = Entry::Message { message: assistant(&[1, 2]), reply: true };
+    let answer = begin(2, Request::Push(vec![tool(&[2])]));
+    let dispatch = begin(3, Request::Dispatch { max: 1 });
+    for (rest, open) in [
+        (vec![], vec![1]),
+        (vec![dispatch.clone(), Input::Drop(3)], vec![]),
+        (vec![dispatch], vec![]),
+    ] {
+        let mut state = State::new(true);
+        let journal = vec![asked.clone(), Entry::Parked(1), Entry::Parked(2)];
+        feed(&mut state, [Input::Resume { op: 1, journal, seed: vec![] }, DURABLE]);
+        feed(&mut state, [answer.clone(), Input::Drop(2)]);
+        feed(&mut state, rest);
+        feed(&mut state, [Input::Returned, DURABLE, DURABLE, Input::ChildrenClosed, DURABLE]);
+        assert_eq!(state.phase(), Phase::Over);
+        assert_eq!(state.history().open(), open);
     }
 }
 
@@ -611,6 +669,19 @@ fn the_first_cut_sample_told_ends_the_telling() {
         (begin(8, Request::Call), vec![report(7)]),
     ];
     expect(&mut state, script);
+}
+
+/// Sample 2, cut by the first interrupt, still runs when all who were to be told of the second are
+/// dropped.
+#[test]
+fn a_sample_an_earlier_interrupt_cut_is_not_to_be_told_of_a_later_one() {
+    let mut state = running(false, vec![user()]);
+    let again = |op| Input::Interrupt { op, note: None };
+    let sample = |op| begin(op, Request::Sample);
+    feed(&mut state, [sample(2), again(3), sample(4), DURABLE]);
+    feed(&mut state, [again(5), sample(6), Input::Drop(6)]);
+    assert_eq!(step(&mut state, DURABLE), [reply(5, Ok(Outcome::Reported))]);
+    assert_eq!(step(&mut state, again(7)), []);
 }
 
 #[test]

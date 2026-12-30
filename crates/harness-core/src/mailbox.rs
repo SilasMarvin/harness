@@ -409,7 +409,8 @@ impl Endpoint {
     }
 
     /// Answer `to` with `error`: the requester's `request` fails with [`Error::ErrorReply`]
-    /// holding it. Fails as [`reply`](Self::reply) does.
+    /// holding it, or with `error` itself if that is an `ErrorReply`. Fails as
+    /// [`reply`](Self::reply) does.
     pub fn reply_error(&self, to: &Delivery, error: Error) -> Result<()> {
         reply(self.id(), to, Err(error))
     }

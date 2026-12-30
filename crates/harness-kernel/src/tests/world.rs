@@ -97,6 +97,12 @@ pub struct World {
     untold: Vec<u64>,
     /// The interrupt that cut each sample, until the sample ends.
     cuts: BTreeMap<u64, u64>,
+    /// The call an interrupt cut off with text streamed, until the report of it is written.
+    cut_off: Option<u64>,
+    /// Samples whose model returned what is no reply.
+    spoilt: Vec<u64>,
+    /// Why the latest park is refused, if it is.
+    refusal: Option<Error>,
     /// Interrupts of which someone was told.
     heard: Vec<u64>,
     /// The interrupt journaled last.
@@ -151,6 +157,9 @@ impl World {
             pending: None,
             untold: Vec::new(),
             cuts: BTreeMap::new(),
+            cut_off: None,
+            spoilt: Vec::new(),
+            refusal: None,
             heard: Vec::new(),
             reported: 0,
             marks: Vec::new(),
@@ -197,10 +206,15 @@ impl World {
 
     /// The calls a dropped dispatch left are answered, but for a parked one that a shutdown leaves
     /// open.
-    fn answered_abandoned(&self) -> bool {
+    fn answered_abandoned(&self, journal: &[Entry]) -> bool {
         let (calls, at, _) = &self.abandoned;
-        let since = &self.journal[*at..];
+        let since = &journal[*at..];
         calls.iter().all(|c| self.shut_parked(*c) || since.iter().any(|e| answered(e).contains(c)))
+    }
+
+    /// Dispatch `op` is dropped, by its future or by the return of the policy.
+    fn abandon(&mut self, op: u64) {
+        self.abandoned = (view(&self.journal).open, self.journal.len(), op);
     }
 
     fn shut_parked(&self, call: u64) -> bool {
@@ -212,7 +226,7 @@ impl World {
     fn check_abandoned(&self, op: u64) -> Check {
         let answered = op <= self.abandoned.2 || !self.running() || self.failed;
         ensure!(
-            answered || self.answered_abandoned(),
+            answered || self.answered_abandoned(&self.journal),
             "{op} began before the calls of a dropped dispatch, {:?}, were answered",
             self.abandoned
         );
@@ -243,6 +257,29 @@ impl World {
         if expected.nothing {
             ensure!(effects.is_empty(), "{input:?} did {effects:?}");
             ensure!(self.state == before.state, "{input:?} changed the state");
+        }
+        for effect in &effects {
+            let Effect::Reply { op, reply } = effect else { continue };
+            let asked = before.asked.get(op).map(|asked| &asked.want);
+            // One that is there for the report of an interrupt is told what the waits there are.
+            let left = input == Input::Returned
+                && matches!(asked, Some(Want::Op(_)))
+                && *reply != Err(Error::Closed);
+            let dropped = left || input == Input::Drop(*op);
+            ensure!(
+                (*reply == Err(Error::Dropped)) == dropped,
+                "{op}, dropped: {dropped}, {reply:?}"
+            );
+        }
+        if matches!(input, Input::Deliver) {
+            let told = matches!(effects[..], [Effect::Queued(_) | Effect::Refused(_), ..]);
+            ensure!(told, "a delivery neither queued nor refused: {effects:?}");
+        }
+        if let Input::ContextEnded { op, .. } | Input::ModelEnded { op, .. } = &input
+            && (self.stop.is_some() || self.failed)
+        {
+            let waits = before.chains.contains_key(op) && self.asked.contains_key(op);
+            ensure!(!waits, "{op} ended after the agent was halted, and is not answered");
         }
         if interrupts {
             // It waits for its report, or for its delivery, if and only if it is to be reported.
@@ -458,6 +495,12 @@ impl World {
             }
             Input::Park { op, dispatch, call } => {
                 self.ticket = *op;
+                let same = |c: &&Running| (c.dispatch, c.call) == (*dispatch, *call);
+                self.refusal = match self.calls.iter().find(same) {
+                    _ if !self.keep => Some(Error::NotKept),
+                    Some(call) if !call.aborted => call.waiting.then_some(Error::AlreadyParked),
+                    _ => Some(Error::CallOver),
+                };
                 if self.keep {
                     self.set_parked(*dispatch, *call, true);
                 }
@@ -486,7 +529,7 @@ impl World {
             }
             Input::Interrupt { op, note } => {
                 self.ticket = *op;
-                let valid = note.as_ref().is_none_or(|n| n.role == Role::User && n.uses.is_empty());
+                let valid = is_note(note);
                 let started = self.state.phase() != Phase::New;
                 let told = self.untold.is_empty();
                 if valid && started && self.may_interrupt() && !self.idle && told {
@@ -494,9 +537,9 @@ impl World {
                 }
                 return ask(Want::Interrupt);
             }
-            Input::InterruptDelivery { op, delivery, .. } => {
+            Input::InterruptDelivery { op, delivery, note } => {
                 self.ticket = *op;
-                if self.may_interrupt() {
+                if is_note(note) && self.may_interrupt() {
                     if *delivery > self.taken && *delivery <= self.delivered {
                         if self.marks.iter().all(|m| m.0 != *delivery) {
                             self.marks.push((*delivery, *op));
@@ -512,7 +555,7 @@ impl World {
                 if let Some(Asked { want: Want::Op(Request::Dispatch { .. }), .. }) =
                     self.asked.get(op)
                 {
-                    self.abandoned = (view(&self.journal).open, self.journal.len(), *op);
+                    self.abandon(*op);
                 }
                 self.between = self.between.filter(|step| step != op);
                 self.chains.remove(op);
@@ -527,8 +570,22 @@ impl World {
                     }
                 }
             }
-            Input::ContextEnded { op, .. } | Input::ModelEnded { op, .. } => {
+            Input::ContextEnded { op, .. } => nothing = self.chains.remove(op).is_none(),
+            Input::ModelEnded { op, reply, text } => {
                 nothing = self.chains.remove(op).is_none();
+                let runs = !nothing && self.stop.is_none() && !self.failed;
+                if let Some(Asked { want: Want::Op(request), interrupted, .. }) = self.asked.get(op)
+                    && runs
+                {
+                    let sample = *request == Request::Sample;
+                    if !sample && *interrupted && *text {
+                        self.cut_off = Some(*op);
+                    }
+                    let reply = reply.as_ref().map(|message| message.role);
+                    if sample && reply.is_some_and(|role| role != Role::Assistant) {
+                        self.spoilt.push(*op);
+                    }
+                }
             }
             Input::CallEnded { dispatch, call, end } => {
                 let at = self.calls.iter().position(|c| (c.dispatch, c.call) == (*dispatch, *call));
@@ -589,6 +646,12 @@ impl World {
                 if !nothing {
                     self.returned = true;
                     self.closed = true;
+                    let dispatches =
+                        |asked: &Asked| matches!(asked.want, Want::Op(Request::Dispatch { .. }));
+                    let left = self.asked.iter().rfind(|(_, asked)| dispatches(asked));
+                    if let Some(op) = left.map(|(op, _)| *op) {
+                        self.abandon(op);
+                    }
                     self.between = None;
                     self.wake();
                     self.forget_interrupts();
@@ -640,6 +703,9 @@ impl World {
                     ensure!(self.recovering.is_empty(), "a write before every recovery ended");
                 }
                 self.check_items(items)?;
+                if matches!(last, Some(Entry::Interrupted { .. })) {
+                    self.cut_off = None;
+                }
                 self.writing = Some(items.clone());
             }
             Effect::Reply { op, reply } => {
@@ -828,6 +894,11 @@ impl World {
                     let cancelled =
                         matches!(self.stop, Some(Cause::Cancelled | Cause::ParentFinished));
                     ensure!(now.open.is_empty() || !cancelled, "a cancel left calls open");
+                    ensure!(
+                        self.answered_abandoned(&journal),
+                        "finished before the calls of a dropped dispatch, {:?}, were answered",
+                        self.abandoned
+                    );
                     let was = view(&self.journal).parked;
                     let mut given = items[..at].iter().flat_map(|item| answered(&item.entry));
                     let kept = self.keep && !cancelled;
@@ -836,6 +907,16 @@ impl World {
                         "the finish answered a parked call"
                     );
                 }
+            }
+            if let Entry::Spawned { resumed } = entry {
+                ensure!(*resumed == self.resumed, "spawned, resumed: {resumed}");
+            }
+            if matches!(entry, Entry::Interrupted { .. }) {
+                let cut = items.iter().find_map(|item| match item.source {
+                    Source::Cut(op) => Some(op),
+                    _ => None,
+                });
+                ensure!(cut == self.cut_off, "{cut:?} cut off, not {:?}", self.cut_off);
             }
             if matches!(entry, Entry::Parked(_)) {
                 ensure!(self.keep, "parked without the opt-in");
@@ -866,12 +947,13 @@ impl World {
         }
         let durable = !self.failed;
         match (&asked.want, reply) {
+            (Want::Receive(Receive::Take), Err(error)) => {
+                ensure!(error == Error::Closed, "a take failed: {error:?}");
+                let drained = self.closed && self.taken == self.delivered;
+                ensure!(drained || !self.running(), "closed with deliveries queued");
+            }
             (_, Err(Error::Journal)) => {
                 ensure!(self.failed && !self.refused, "a journal error without one: {asked:?}");
-            }
-            // A wait may outlive the policy, and nobody dropped that one.
-            (Want::Receive(how), Err(Error::Dropped)) => {
-                ensure!(!self.returned, "{how:?} dropped by the return of the policy");
             }
             (_, Err(Error::Dropped)) => {}
             // The policy has dropped what it waited for.
@@ -893,6 +975,12 @@ impl World {
                 );
                 let written = self.journal[asked.entries..].contains(&Entry::Record);
                 ensure!(written || reply.is_err(), "a record that is not durable");
+                let takes = matches!(self.state.phase(), Phase::Running | Phase::Finishing);
+                ensure!(reply.is_ok() || !takes, "a record refused while the agent runs");
+            }
+            (Want::Op(request), reply) if self.failed => {
+                let refused = !self.running() && reply == Err(Error::Closed);
+                ensure!(refused, "{request:?} hid the failed write behind {reply:?}");
             }
             (_, Err(Error::Stopped(cause))) => {
                 let unwritten = self.writing.is_none() && self.journal.len() == self.found;
@@ -967,6 +1055,7 @@ impl World {
                     }
                     (Request::Sample, Ok(_)) => {
                         ensure!(written.contains(&Entry::Record), "a sample not recorded");
+                        ensure!(!self.spoilt.contains(&op), "a sample without a reply");
                     }
                     (Request::Push(messages), Ok(_)) => {
                         let holds = |m| {
@@ -1003,8 +1092,8 @@ impl World {
                             ensure!(on == now.parked.contains(call), "parked: {on} is not durable");
                         }
                     }
-                    Err(Error::NotKept) => ensure!(!self.keep, "kept"),
-                    Err(Error::CallOver | Error::AlreadyParked) => {}
+                    Err(error) if on => ensure!(self.refusal == Some(error), "refused: {error:?}"),
+                    Err(Error::CallOver) => {}
                     other => return Err(format!("a park answered {other:?}")),
                 }
             }
@@ -1155,7 +1244,7 @@ impl World {
                 now.open
             );
             ensure!(
-                world.answered_abandoned(),
+                world.answered_abandoned(&world.journal),
                 "a dropped dispatch, {:?}, left {:?} open",
                 world.abandoned,
                 now.open
@@ -1190,6 +1279,10 @@ struct Expected {
     asked: Option<Asked>,
     /// The input means nothing here, so the kernel must ignore it.
     nothing: bool,
+}
+
+fn is_note(note: &Option<Message>) -> bool {
+    note.as_ref().is_none_or(|n| n.role == Role::User && n.uses.is_empty())
 }
 
 /// The calls the results in `entry` answer.
