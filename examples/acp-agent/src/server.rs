@@ -68,7 +68,7 @@ pub async fn serve(config: Config, transport: impl acp::ConnectTo<acp::Agent>) -
                 match new.open(&client, None, &req.cwd, &req.mcp_servers).await {
                     Ok((follower, events)) => {
                         responder.respond(wire::NewSessionResponse::new(follower.session.id()))?;
-                        client.spawn(follower.run(events))
+                        client.spawn(new.clone().follow(follower, events))
                     }
                     Err(e) => responder.respond_with_error(e),
                 }
@@ -82,7 +82,7 @@ pub async fn serve(config: Config, transport: impl acp::ConnectTo<acp::Agent>) -
                     // next follows it.
                     Ok((follower, events)) => {
                         responder.respond(wire::LoadSessionResponse::new())?;
-                        client.spawn(follower.run(events))
+                        client.spawn(load.clone().follow(follower, events))
                     }
                     Err(e) => responder.respond_with_error(e),
                 }
@@ -149,6 +149,17 @@ impl Server {
         let client = client.clone();
         let (streaming, streamed) = (None, String::new());
         Ok((Follower { session, client, journal, position, streaming, streamed }, events))
+    }
+
+    /// Follow a session's agent until it finishes. The session is then closed, so that it can be
+    /// loaded again.
+    async fn follow(self: Arc<Self>, follower: Follower, events: Events) -> acp::Result<()> {
+        let session = follower.session.clone();
+        follower.run(events).await?;
+        let error = session.finished().await;
+        // Before the client learns that the agent finished.
+        self.sessions.lock().remove(&session.id());
+        session.fail(error)
     }
 
     fn session(&self, id: &wire::SessionId) -> acp::Result<Arc<Session>> {
