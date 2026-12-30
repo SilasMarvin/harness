@@ -1,0 +1,105 @@
+{
+  "agents": [
+    {
+      "policy": "Chat",
+      "tools_at_once": 2,
+      "replies": [
+        {
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Spawn": {
+                    "agent": 1,
+                    "lifetime": "call"
+                  }
+                },
+                {
+                  "Spawn": {
+                    "agent": 2,
+                    "lifetime": "agent"
+                  }
+                },
+                {
+                  "Wait": 5000
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "policy": "Chat",
+      "tools_at_once": 1,
+      "replies": [
+        {
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Spawn": {
+                    "agent": 3,
+                    "lifetime": "call",
+                    "join": 5000
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Do": {
+              "Spawn": {
+                "agent": 3,
+                "lifetime": "agent"
+              }
+            }
+          },
+          {
+            "Receive": 5000
+          }
+        ]
+      }
+    },
+    {
+      "policy": {
+        "Moves": [
+          "Step"
+        ]
+      },
+      "tools_at_once": 1,
+      "replies": [
+        {
+          "wait": 5000,
+          "deltas": 2
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Wait": 50
+      },
+      "Shutdown",
+      {
+        "Join": {
+          "agent": 0,
+          "wait": 5000
+        }
+      }
+    ]
+  ]
+}

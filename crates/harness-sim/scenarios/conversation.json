@@ -1,0 +1,70 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Service": {
+          "batch": false
+        }
+      },
+      "seed": "Empty",
+      "replies": [
+        {
+          "wait": 10,
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Wait": 10
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Request": {
+          "to": {
+            "Agent": 0
+          },
+          "wait": null
+        }
+      },
+      {
+        "Request": {
+          "to": {
+            "Agent": 0
+          },
+          "wait": 10
+        }
+      }
+    ],
+    [
+      {
+        "Wait": 15
+      },
+      {
+        "Send": {
+          "Agent": 0
+        }
+      },
+      {
+        "Wait": 100
+      },
+      {
+        "CloseInbox": {
+          "Agent": 0
+        }
+      }
+    ]
+  ]
+}

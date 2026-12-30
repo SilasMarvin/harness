@@ -5,13 +5,22 @@
 
 mod act;
 mod agent;
+mod campaign;
 mod check;
+mod command;
+mod isolate;
 mod journal;
+mod known;
 mod lane;
 mod plan;
 mod policy;
+mod report;
 mod rng;
 mod rules;
 mod run;
+mod scenarios;
 mod sched;
+mod shrink;
 mod world;
+
+pub use command::main;

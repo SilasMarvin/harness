@@ -1,0 +1,33 @@
+{
+  "faults": {
+    "Listed": {
+      "recover a0 0": "Hang",
+      "tool a0 1": {
+        "Crash": "None"
+      }
+    }
+  },
+  "agents": [
+    {
+      "policy": "Chat",
+      "replies": [
+        {
+          "calls": [
+            {},
+            {}
+          ]
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ]
+}

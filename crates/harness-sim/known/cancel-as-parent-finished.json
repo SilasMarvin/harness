@@ -1,0 +1,123 @@
+{
+  "schedule": {
+    "seed": 0,
+    "order": "Fifo",
+    "preempt": 0.0,
+    "preempt_hot": 0.0,
+    "at": [
+      2189
+    ]
+  },
+  "agents": [
+    {
+      "policy": "Chat",
+      "replies": [
+        {
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Spawn": {
+                    "agent": 1,
+                    "lifetime": "call",
+                    "join": 5000
+                  }
+                }
+              ]
+            },
+            {
+              "acts": [
+                {
+                  "Spawn": {
+                    "agent": 1,
+                    "lifetime": "call"
+                  }
+                },
+                {
+                  "Spawn": {
+                    "agent": 2,
+                    "lifetime": "agent"
+                  }
+                },
+                {
+                  "Wait": 5000
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "tools_at_once": 2
+    },
+    {
+      "policy": "Chat",
+      "replies": [
+        {
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Spawn": {
+                    "agent": 3,
+                    "lifetime": "call",
+                    "join": 5000
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "tools_at_once": 1
+    },
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Do": {
+              "Spawn": {
+                "agent": 3,
+                "lifetime": "agent"
+              }
+            }
+          },
+          {
+            "Receive": 5000
+          }
+        ]
+      }
+    },
+    {
+      "policy": {
+        "Moves": [
+          "Step"
+        ]
+      },
+      "replies": [
+        {
+          "wait": 5000,
+          "deltas": 2
+        }
+      ],
+      "tools_at_once": 1
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Wait": 50
+      },
+      {
+        "Cancel": {
+          "Agent": 0
+        }
+      }
+    ]
+  ]
+}

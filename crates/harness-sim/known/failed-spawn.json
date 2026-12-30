@@ -1,0 +1,24 @@
+{
+  "faults": {
+    "Listed": {
+      "append a0 0": {
+        "Fail": "All"
+      }
+    }
+  },
+  "agents": [
+    {
+      "policy": "Chat"
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ]
+}
