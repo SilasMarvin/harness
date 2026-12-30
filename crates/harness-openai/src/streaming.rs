@@ -79,7 +79,8 @@ impl Reply {
                 return Err(ProviderError::unsupported(format!("`{field}` in model output")));
             }
         }
-        if let Some(thinking) = delta.reasoning_content {
+        let reasoning = delta.reasoning_content.filter(|text| !text.is_empty());
+        if let Some(thinking) = reasoning.or(delta.reasoning) {
             self.thinking.push_str(&thinking);
             deltas.push(Delta::Thinking(thinking));
         }

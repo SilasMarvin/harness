@@ -60,14 +60,14 @@ const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 /// [`OpenAIBuilder::from_env`].
 ///
 /// Tool results with `is_error` set are sent prefixed `"Error: "`, since the API has no error
-/// flag. Reasoning streamed as `reasoning_content`, which compatible servers send, becomes a
-/// [`Thinking`](Block::Thinking) block and is sent back the same way; signed or redacted thinking
-/// is unsupported. For a server that rejects `reasoning_content` in its input, drop `Thinking`
+/// flag. Reasoning streamed as `reasoning_content` or `reasoning`, which compatible servers send,
+/// becomes a [`Thinking`](Block::Thinking) block and is sent back as `reasoning_content`; signed or
+/// redacted thinking is unsupported. For a server that rejects `reasoning_content` in its input, drop `Thinking`
 /// blocks from requests with `harness_middleware::LowerBlocks`.
 ///
 /// An assistant message is sent as its reasoning, its other content and its tool calls, in that
 /// order, which is the only order the API has; one with only reasoning is sent with empty content.
-/// A message with no blocks is left out, whatever its role. The text blocks of a tool result are
+/// An image in one is unsupported. A message with no blocks is left out, whatever its role. The text blocks of a tool result are
 /// sent as one string, joined with line feeds. The API takes no images in a tool result, so one
 /// is unsupported unless [`tool_result_images`](OpenAIBuilder::tool_result_images) is set.
 ///
@@ -130,7 +130,9 @@ impl OpenAI {
                 },
             })
             .collect();
-        let tool_choice = wire_tool_choice(&req.params.tool_choice);
+        // The API takes none in a request without tools, where it says nothing.
+        let tool_choice = wire_tool_choice(&req.params.tool_choice)
+            .filter(|_| !tools.is_empty() || req.params.tool_choice != ToolChoice::None);
         Ok(wire::Request {
             model: self.model.clone(),
             messages,
@@ -339,9 +341,10 @@ fn message_to_wire(
                             arguments: tool_input_object(&tu.input).to_string(),
                         },
                     }),
+                    // The API's assistant messages hold text only.
+                    Block::Image(_) => return Err(unsupported(b, "assistant")),
                     Block::Text(_)
                     | Block::Json(_)
-                    | Block::Image(_)
                     | Block::ToolResult(_)
                     | Block::RedactedThinking(_)
                     | Block::Custom(_) => parts.push(content_part(b, "assistant")?),
