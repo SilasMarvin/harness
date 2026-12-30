@@ -1,0 +1,10 @@
+{
+  "agents": [{"policy": {"Moves": [{"Do": {"Wait": 10}}]}}, {"policy": {"Moves": [{"Do": {"Wait": 10}}]}}],
+  "clients": [
+    [{"Spawn": {"agent": 0, "lifetime": "detached", "give_up": 10}}],
+    [{"Spawn": {"agent": 1, "lifetime": "detached", "give_up": 10}}],
+    [{"OnFinish": {"agent": 0, "wait": 1000, "acts": [{"Resume": {"agent": 0}}]}}],
+    [{"OnFinish": {"agent": 1, "wait": 1000, "acts": [{"Resume": {"agent": 1}}]}}]
+  ],
+  "append_takes": 20
+}

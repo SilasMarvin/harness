@@ -22,6 +22,7 @@ use harness_core::Provider;
 use harness_core::ProviderEvent;
 use harness_core::Result;
 use harness_core::Session;
+use harness_core::event::ToolCallOrigin;
 
 use crate::act;
 use crate::act::Actor;
@@ -42,6 +43,7 @@ use crate::sched::quiet;
 use crate::world::Held;
 use crate::world::Live;
 use crate::world::Owned;
+use crate::world::ROOM;
 use crate::world::Runtime;
 use crate::world::SMALL;
 use crate::world::What;
@@ -128,7 +130,7 @@ fn start(world: &Arc<World>, runtimes: usize) {
             .layer_spawn(Arc::new(Counting { world: world.clone(), runtime }))
             .build();
         let endpoint = Arc::new(harness.endpoint());
-        let events = harness.subscribe(NonZeroUsize::new(100_000).expect("not 0"));
+        let events = harness.subscribe(ROOM);
         let small = harness.subscribe(NonZeroUsize::new(SMALL).expect("not 0"));
         let harness = Owned::new(harness, world.clone(), runtime);
         world.with(|w| {
@@ -226,8 +228,30 @@ async fn receive(
             false => What::Telemetry { runtime, event },
         });
     }
-    let events = std::iter::from_fn(|| quiet(|| small.try_recv()).ok().flatten()).collect();
-    world.saw(What::Lagging { runtime, events });
+    let left = |events: &mut harness_core::Events| -> Vec<Arc<Event>> {
+        std::iter::from_fn(|| quiet(|| events.try_recv()).ok().flatten()).collect()
+    };
+    world.saw(What::Lagging { runtime, events: left(&mut small) });
+    let cancelled = world.with(|w| std::mem::take(&mut w.runtimes[runtime].cancelled));
+    for (stop, agent, mut events) in cancelled {
+        // Those of this run of it.
+        let events = left(&mut events).into_iter().take_while(
+            |event| !matches!(&**event, Event::AgentSpawned(spawned) if spawned.agent == agent),
+        );
+        let tool_uses: Vec<String> = events
+            .filter_map(|event| match &*event {
+                Event::ToolCallStarted(started)
+                    if started.agent == agent && started.origin == ToolCallOrigin::Model =>
+                {
+                    Some(started.tool_use.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if !tool_uses.is_empty() {
+            world.saw(What::StartedAfter { stop, agent, tool_uses });
+        }
+    }
     world.saw(What::SubscriptionEnded { runtime });
 }
 

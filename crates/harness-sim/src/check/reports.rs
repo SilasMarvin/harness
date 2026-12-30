@@ -97,34 +97,48 @@ impl Checker<'_> {
                 Event::AgentSpawned(_) => _ = finished.remove(&of),
                 event => {
                     if let Some(finish) = finished.get(&of) {
-                        // What was sent to a resume or an abandon of it is dropped as that ends:
-                        // before the finish that an abandon journals, or else of no run.
-                        let asked = |what: &What| {
-                            matches!(what, What::Resuming { agent: a, .. }
-                                | What::Abandoning { agent: a, .. } if *a == agent)
-                        };
                         let dropped = matches!(event, Event::DeliveryDropped(_));
-                        let ends = self.between(0, i).filter(|(_, what)| dropped && asked(what));
-                        let ends = ends.map(|(at, what)| {
-                            let returned = matches!(self.returned(at), Some((_, "returned")));
-                            (matches!(what, What::Abandoning { .. }), returned)
-                        });
-                        let ends: Vec<_> = ends.collect();
-                        if ends.contains(&(true, true)) {
+                        if dropped && self.drops_for_a_start(of, *finish, i) {
                             continue;
                         }
-                        let failed = ends.iter().any(|(_, returned)| !returned);
-                        let tag = if failed { "unspawned" } else { "after-finish" };
                         let detail = format!(
                             "{}: `{}` was yielded at #{i}, and its finish at #{finish}",
                             self.name(agent),
                             event.tag()
                         );
-                        found.push(("emitted", tag.into(), detail));
+                        found.push(("emitted", "after-finish".into(), detail));
                     }
                 }
             }
         }
+    }
+
+    /// Whether a delivery dropped at `at`, after the finish seen at `finish`, may have been sent to
+    /// a start of the agent that failed, which is no run of it, or to an abandon whose own finish
+    /// was still to come.
+    fn drops_for_a_start(
+        &self,
+        (phase, runtime, agent): (usize, usize, AgentId),
+        finish: usize,
+        at: usize,
+    ) -> bool {
+        self.between(0, at).any(|(asked, what)| {
+            let abandons = match what {
+                What::Resuming { runtime: r, agent: a, .. } if (*r, *a) == (runtime, agent) => {
+                    false
+                }
+                What::Abandoning { runtime: r, agent: a, .. } if (*r, *a) == (runtime, agent) => {
+                    true
+                }
+                _ => return false,
+            };
+            let returned = self.returned(asked);
+            let over_before = returned.is_some_and(|(r, _)| self.at(r) < self.at(finish));
+            let failed = !matches!(returned, Some((_, "returned")));
+            self.w.seen[asked].phase == phase
+                && !over_before
+                && (failed || abandons && asked > finish)
+        })
     }
 
     /// A write that was asked for is made, whoever dropped the `Cx::record` that asked for it.
@@ -148,14 +162,7 @@ impl Checker<'_> {
                 || life.phase != phase
                 || self.is_sound(life) && life.finish.is_some()
         };
-        // One a test agent was asked for once the harness was shut down.
-        let late = self.is_test_agent(agent) && self.is_going_down(0, phase, i);
-        if !written
-            && !late
-            && self.done(phase)
-            && !returned()
-            && !failed()
-            && self.lives.iter().all(sound)
+        if !written && self.done(phase) && !returned() && !failed() && self.lives.iter().all(sound)
         {
             let detail = format!(
                 "{}: mark {number}, asked to be recorded at #{i}, is not in the journal",
@@ -465,9 +472,13 @@ impl Checker<'_> {
         let asked = self.between(life.from, end).filter(
             |(_, what)| matches!(what, What::ModelCall { agent, .. } if *agent == life.agent),
         );
-        let asked = asked.count();
+        let refused = self.between(life.from, end).filter(
+            |(_, what)| matches!(what, What::RefusedReasoning { agent, .. } if *agent == life.agent),
+        );
+        let refused = refused.count();
+        let asked = asked.count() + refused;
         let faults = [Fault::Error, Fault::CutOff, Fault::LeftOpen, Fault::NoReply];
-        let failing = self.count_of(life.agent, Io::Reply, &faults, life.from..end);
+        let failing = self.count_of(life.agent, Io::Reply, &faults, life.from..end) + refused;
         let (mut started, mut failed) = (0, 0);
         for (_, event) in self.yielded(life) {
             match event {
@@ -846,6 +857,21 @@ impl Checker<'_> {
     pub(super) fn cancels(&mut self) {
         let mut found = Vec::new();
         for (i, seen) in self.w.seen.iter().enumerate() {
+            if let What::StartedAfter { stop, agent, tool_uses } = &seen.what {
+                let returned = |(_, what): &(usize, &What)| matches!(what, What::Stopped { stop: s, .. } if s == stop);
+                let returned = self.between(*stop, i).find(returned).map_or(i, |(at, _)| at);
+                // It may have been resumed since, and the cancel was of the run before.
+                let next =
+                    |life: &Life| life.agent == *agent && (*stop..returned).contains(&life.from);
+                if self.lives.iter().any(next) {
+                    continue;
+                }
+                let detail = format!(
+                    "{} was reported to start {tool_uses:?} after the cancel at #{stop} returned",
+                    self.name(*agent)
+                );
+                found.push(("starts-calls", detail));
+            }
             let What::Uncancelled { stop, settled, agents } = &seen.what else { continue };
             let What::Stopping { runtime, stop: Stopping::Cancel(cancelled) } =
                 &self.w.seen[*stop].what

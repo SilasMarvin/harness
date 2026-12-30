@@ -348,6 +348,11 @@ pub struct ModelCallFailed {
 
 /// Telemetry: a delivery queued in an agent's inbox was discarded without being handled, though
 /// its `send` had succeeded. A request's sender also learns of it from its failed `request`.
+///
+/// It belongs to the run of the agent that took the inbox. If none did, it belongs to no run: a
+/// resume or [`abandon`](crate::Harness::abandon) that failed, or a reservation that was dropped,
+/// leaves such an event alone, with no [`AgentSpawned`] before it, also after the
+/// [`AgentFinished`] of an earlier run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryDropped {
     /// The agent whose inbox held the delivery: the recipient.

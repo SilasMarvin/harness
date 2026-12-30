@@ -484,6 +484,35 @@ async fn a_wait_during_a_step_does_not_take_the_steps_interrupt() {
     check_settled(&harness, &journal).await;
 }
 
+/// The wait runs in a task of its own, and the interrupt it is to report is being journaled.
+#[tokio::test]
+async fn a_wait_that_outlives_the_policy_says_that_the_inbox_is_closed() {
+    let gate = Gate::new();
+    let hold = gate.clone();
+    let (harness, journal) =
+        faulty(move |append, _| (append == 2).then(|| Fault::Hold(hold.clone())));
+    let (reached, (tell, mut waited)) = (gate.clone(), tokio::sync::mpsc::unbounded_channel());
+    let policy = policy(move |session| {
+        let (cx, reached, tell) = (session.cx().clone(), reached.clone(), tell.clone());
+        async move {
+            cx.interrupt(cx.agent_id(), None)?;
+            cx.close_inbox(cx.agent_id())?;
+            tokio::spawn(async move { tell.send(cx.wait_for_delivery().await) });
+            reached.reached().await;
+            done()
+        }
+        .boxed()
+    });
+    let handle = harness.spawn(Agent::new(provider([]), policy)).execute().await.unwrap();
+    let ended = waited.recv().await.unwrap();
+    gate.open();
+    handle.join().await.unwrap();
+    assert!(matches!(ended, Err(Error::Closed)), "{ended:?}");
+    let events = brief(&journal.events_of(handle.id()));
+    assert_eq!(events, ["agent_spawned", "interrupted", "finished"]);
+    check_settled(&harness, &journal).await;
+}
+
 /// The report of the interrupt waits behind another write as the call is dropped.
 #[tokio::test]
 async fn an_interrupted_call_dropped_before_its_report_is_written_keeps_its_text() {
@@ -938,6 +967,36 @@ async fn what_follows_a_resume_given_up_early_waits_for_it_to_clear() {
 }
 
 /// An inbox somebody holds is refused at once, though no agent runs there.
+/// The spawn's write failed, and the journal holds the finish that follows it.
+#[tokio::test]
+async fn what_waits_for_a_failed_start_to_clear_ends_with_a_shutdown() {
+    let gate = Gate::new();
+    let hold = gate.clone();
+    let (harness, _) = faulty(move |append, _| match append {
+        1 => Some(Fault::Fail),
+        _ => Some(Fault::Hold(hold.clone())),
+    });
+    let reservation = harness.reserve_inbox();
+    let id = reservation.id();
+    let spawn = harness.spawn(looping([])).inbox(&reservation).execute();
+    let next = async {
+        gate.reached().await;
+        let resume = harness.resume(id, looping([])).execute();
+        let (resumed, abandoned, ()) = tokio::time::timeout(SOON, async {
+            tokio::join!(resume, harness.abandon(id), async {
+                let _ = futures::poll!(Box::pin(harness.shutdown()));
+            })
+        })
+        .await
+        .expect("they end before the write does");
+        gate.open();
+        (resumed.err(), abandoned.err())
+    };
+    let (_, ended) = tokio::join!(spawn, next);
+    assert!(matches!(ended, (Some(Error::ShutDown), Some(Error::ShutDown))), "{ended:?}");
+    harness.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_resume_does_not_wait_for_a_reservation() {
     let (journal, id) = crashed().await;

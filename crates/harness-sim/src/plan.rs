@@ -61,6 +61,9 @@ pub struct AgentPlan {
     /// Number tool-use ids from 0 in every reply, as some providers do.
     #[serde(default)]
     pub ids_per_reply: bool,
+    /// Its model signs its reasoning, and refuses a request in which what came before has changed.
+    #[serde(default)]
+    pub reasons: bool,
     #[serde(default)]
     pub tools_at_once: usize,
     #[serde(default)]
@@ -156,6 +159,16 @@ pub enum ToolName {
     Finish,
     /// A tool the agent does not have.
     Missing,
+}
+
+impl ToolName {
+    pub fn name(self) -> &'static str {
+        match self {
+            ToolName::Act => "act",
+            ToolName::Finish => "finish",
+            ToolName::Missing => "missing",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,8 +323,8 @@ pub enum Act {
         #[serde(default)]
         dropped: Vec<Act>,
     },
-    /// Polls `act` once, with a waker that does `woken` when it is woken and `dropped` when it is
-    /// dropped, and goes on with `act` after this long.
+    /// Polls `act` once, with a waker that does `woken` when it is woken and `dropped` whenever a
+    /// clone of it is dropped, and goes on with `act` after this long.
     Hostile {
         act: Box<Act>,
         #[serde(default)]
@@ -369,7 +382,9 @@ pub enum Operation {
 pub enum Move {
     /// Build a request and step.
     Step,
-    /// The same, dropped after this long.
+    /// The same, letting the model call no tool but this one.
+    StepOnly(ToolName),
+    /// The same as `Step`, dropped after this long.
     StepFor(Micros),
     /// Call, wait as for an approval, then dispatch.
     CallThenDispatch(Micros),
@@ -397,6 +412,12 @@ pub enum Move {
     Receive(Micros),
     /// Take a delivery if one comes in time, and discard it.
     Discard(Micros),
+    /// Take a delivery if one comes within `wait`, and leave it to a task of its own, which answers
+    /// it `after` this long, whether or not the agent still runs.
+    HandOff {
+        wait: Micros,
+        after: Micros,
+    },
     /// Take each delivery that is there already, up to this many, and append it.
     TryReceive(usize),
     /// Wait this long for a delivery through the agent's `Cx`, taking none.
@@ -833,6 +854,14 @@ impl Generator {
             0 => dropped = self.callback(),
             _ => woken = self.callback(),
         }
+        // `Cx::cancel_token` asks that no waker it wakes panics.
+        if act.any(&|act| matches!(act, Act::AwaitToken(_))) {
+            for does in woken.iter_mut().chain(&mut dropped) {
+                if matches!(does, Act::Panic) {
+                    *does = Act::Emit;
+                }
+            }
+        }
         Act::Hostile { act: act.into(), woken, dropped, after: self.time() }
     }
 
@@ -891,6 +920,7 @@ impl Generator {
             instructions: self.maybe(2, |_| 0),
             replies: self.many(4, Self::reply),
             ids_per_reply: self.rng.one_in(4),
+            reasons: self.rng.one_in(3),
             tools_at_once: 1 + self.rng.below(3),
             max_turns: self.maybe(8, |g| 1 + g.rng.below(3) as u32),
             compact_over: self.maybe(4, |g| 2 + g.rng.below(4)),
@@ -956,6 +986,10 @@ impl Generator {
     fn a_move(&mut self) -> Move {
         match self.rng.below(31) {
             27..=30 => self.beside(),
+            0 if self.rng.one_in(2) => {
+                let tools = [ToolName::Act, ToolName::Finish, ToolName::Missing];
+                Move::StepOnly(*self.rng.pick(&tools))
+            }
             0..=6 => Move::Step,
             7 | 8 => Move::StepFor(self.time()),
             9 => Move::CallThenDispatch(self.time()),
@@ -964,6 +998,7 @@ impl Generator {
             11 => Move::Sample(1 + self.rng.below(2)),
             12 => Move::StepAndWatch(self.time()),
             13 if self.rng.one_in(3) => Move::Discard(self.time()),
+            14 if self.rng.one_in(4) => Move::HandOff { wait: self.time(), after: self.time() },
             13..=15 => Move::Receive(self.time()),
             16 | 17 => Move::PushUser,
             18 if self.rng.one_in(4) => Move::PushOrphanResult,

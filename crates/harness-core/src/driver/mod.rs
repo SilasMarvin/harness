@@ -483,6 +483,22 @@ impl Driver {
         self.input(Input::Stop(cause));
     }
 
+    /// Cancel the agent and all below it. They have been told when this returns, and their tokens
+    /// are cancelled, whoever else is stopping them.
+    pub(crate) fn cancel(self: &Arc<Self>) {
+        self.stop(Cause::Cancelled);
+        // Someone who stopped one of them before may still be passing that on, and it is not told
+        // again. So pass on every stop there is, taking one agent's lock at a time.
+        let mut below = vec![self.clone()];
+        while let Some(agent) = below.pop() {
+            agent.with(|inner, after| {
+                inner.hear(after);
+                inner.scopes.pass_on(&mut below, after);
+            });
+            foreign::discard(agent);
+        }
+    }
+
     /// Stop the agent if something above it was stopped.
     pub(crate) fn hear(&self, after: &mut After) {
         self.inner.lock().hear(after);

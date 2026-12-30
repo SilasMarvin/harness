@@ -25,10 +25,13 @@ use harness_core::Harness;
 use harness_core::Message;
 use harness_core::ModelRequest;
 use harness_core::Result;
+use harness_core::Role;
 use harness_core::Session;
+use harness_core::ToolValue;
 use harness_core::text_content;
 use harness_testing::MemoryJournal;
 use harness_testing::Step;
+use serde_json::json;
 use tokio::sync::watch;
 
 /// The append that is held, and the agent it is of.
@@ -218,6 +221,34 @@ async fn a_dropped_step_shows_its_reply_once_an_operation_returns() {
         }),
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_push_that_nests_too_deep_does_not_wait_for_a_dropped_one() {
+    let journaled = holding(
+        2..=2,
+        Vec::new(),
+        Box::new(|session, held| {
+            async move {
+                assert!(drop_after(3, session.push(Message::user("late"))).await.is_none());
+                let nested = (0..200).fold(json!(0), |inside, _| json!([inside]));
+                let deep = Message::new(Role::User, ToolValue::Json(nested).into_content());
+                let refused = session.push(deep).now_or_never().expect("it waits for nothing");
+                assert!(matches!(refused, Err(Error::Failed(_))), "{refused:?}");
+                assert_eq!(shown(session), [r#"user "go""#]);
+                held.gate.open();
+                session.push(Message::user("next")).await?;
+                assert_eq!(shown(session), [r#"user "go""#, r#"user "late""#, r#"user "next""#]);
+                Ok(())
+            }
+            .boxed()
+        }),
+    )
+    .await;
+    assert_eq!(
+        journaled,
+        ["agent_spawned", r#"user "go""#, r#"user "late""#, r#"user "next""#, "finished"]
+    );
 }
 
 #[tokio::test]

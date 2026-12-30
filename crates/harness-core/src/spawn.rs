@@ -161,7 +161,7 @@ pub(crate) async fn abandon(runtime: &Arc<RuntimeShared>, id: AgentId) -> Result
 
 /// Claim `id`, to continue or finish its agent. A start of it that was given up is not in the way
 /// but while it is cleared away, which this waits for. Fails with [`Error::DuplicateAgent`] when
-/// anything else is registered there.
+/// anything else is registered there, and with [`Error::ShutDown`] once a shutdown begins.
 async fn claim(runtime: &Arc<RuntimeShared>, id: AgentId) -> Result<InboxReservation> {
     loop {
         match runtime.reserve_inbox_at(id) {
@@ -174,7 +174,11 @@ async fn claim(runtime: &Arc<RuntimeShared>, id: AgentId) -> Result<InboxReserva
             // It has ended since.
             Err(_) => continue,
         };
-        driver.over.wait().await;
+        tokio::select! {
+            biased;
+            () = runtime.stopping.wait() => return Err(Error::ShutDown),
+            () = driver.over.wait() => {}
+        }
     }
 }
 

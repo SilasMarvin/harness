@@ -16,6 +16,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::poll;
 use harness_core::Agent;
+use harness_core::AgentId;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Executor;
@@ -214,6 +215,26 @@ async fn a_request_that_outlives_its_agent_ends_with_it() {
     let ended = tokio::time::timeout(Duration::from_secs(5), received).await.unwrap().unwrap();
     assert!(matches!(ended, Err(Error::Closed)), "{ended:?}");
     assert!(request.is_withdrawn());
+}
+
+#[tokio::test]
+async fn an_agent_that_has_finished_makes_no_request() {
+    let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
+    let endpoint = harness.endpoint();
+    let kept = Arc::new(Mutex::new(None));
+    let keep = kept.clone();
+    let keeps = policy(move |session| {
+        *keep.lock().unwrap() = Some(session.cx().clone());
+        async { Ok(Arc::new(Message::assistant("done"))) }.boxed()
+    });
+    let handle = harness.spawn(Agent::new(provider([]), keeps)).execute().await.unwrap();
+    handle.join().await.unwrap();
+    let cx = kept.lock().unwrap().take().unwrap();
+    for to in [endpoint.id(), AgentId::new()] {
+        let asked = cx.request(to, text_content("hello?"), Duration::MAX).await;
+        assert!(matches!(asked, Err(Error::Closed)), "{asked:?}");
+    }
+    assert!(endpoint.try_recv().unwrap().is_none(), "nothing was sent");
 }
 
 /// Nobody is left who could answer it, though the recipient runs on.

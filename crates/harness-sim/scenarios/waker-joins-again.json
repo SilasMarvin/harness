@@ -1,0 +1,45 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Do": {
+              "Wait": 20
+            }
+          },
+          "Step"
+        ]
+      }
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Hostile": {
+          "act": {
+            "Join": {
+              "agent": 0,
+              "wait": 100
+            }
+          },
+          "dropped": [
+            {
+              "Join": {
+                "agent": 0,
+                "wait": 1
+              }
+            }
+          ],
+          "after": 10
+        }
+      }
+    ]
+  ]
+}

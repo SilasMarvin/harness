@@ -1,0 +1,42 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          "Step"
+        ]
+      },
+      "replies": [
+        {
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Cancel": "Me"
+                }
+              ]
+            },
+            {
+              "acts": [
+                {
+                  "Wait": 10
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "tools_at_once": 2
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ]
+}

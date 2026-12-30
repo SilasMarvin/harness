@@ -743,6 +743,21 @@ fn a_policy_that_waits_again_and_again_rests_with_its_last_wait() {
 }
 
 #[test]
+fn a_wait_that_is_to_report_an_interrupt_closes_with_the_return_of_the_policy() {
+    let mut state = running(false, vec![user()]);
+    feed(&mut state, [interrupt(2), Input::CloseInbox]);
+    let script = [
+        (receive(3, Receive::Ready), vec![report(2)]),
+        (
+            Input::Returned,
+            vec![reply(3, Err(Error::Closed)), Effect::CloseChildren(Cause::ParentFinished)],
+        ),
+        (DURABLE, vec![reply(2, REPORTED)]),
+    ];
+    expect(&mut state, script);
+}
+
+#[test]
 fn an_interrupt_is_ignored_when_a_write_fails_before_it_is_reported() {
     let failed = || Input::Written(Written::Failed);
     let told = vec![reply(4, IGNORED), reply(3, Err(Error::Journal))];

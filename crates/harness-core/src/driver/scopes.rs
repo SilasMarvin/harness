@@ -126,6 +126,15 @@ impl Scopes {
         }
     }
 
+    /// Cancel the tokens of every scope that is stopped, and add the sub-agents under those to
+    /// `below`.
+    pub(super) fn pass_on(&self, below: &mut Vec<Arc<Driver>>, after: &mut After) {
+        for scope in self.open.values().filter(|scope| scope.stopped.is_some()) {
+            after.cancel_tokens(scope.stop.clone());
+            below.extend(scope.agents.iter().cloned());
+        }
+    }
+
     /// Keep scope `id` and those around it from closing.
     fn hold(&mut self, id: ScopeId) {
         let mut at = Some(id);

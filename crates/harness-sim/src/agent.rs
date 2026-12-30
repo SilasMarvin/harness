@@ -26,10 +26,12 @@ use harness_core::Outcome;
 use harness_core::Policy;
 use harness_core::Provider;
 use harness_core::ProviderError;
+use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::StopReason;
+use harness_core::ToolChoice;
 use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
@@ -53,6 +55,7 @@ use harness_policies::OnMaxTokens;
 use harness_policies::Service;
 use harness_policies::StructuredOutput;
 use harness_policies::Turns;
+use harness_testing::PreservedThinking;
 use serde_json::Value;
 use serde_json::json;
 
@@ -71,7 +74,6 @@ use crate::plan::PolicyPlan;
 use crate::plan::Reply;
 use crate::plan::Seed;
 use crate::plan::Stop;
-use crate::plan::ToolName;
 use crate::policy::Moves;
 use crate::policy::Watched;
 use crate::rules;
@@ -90,6 +92,14 @@ pub fn agent(
 ) -> Agent {
     let plan = &world.plan.agents[entry];
     let provider = SimProvider { world: world.clone(), runtime, entry, label: label.into() };
+    let provider: Arc<dyn Provider> = match plan.reasons {
+        true => Arc::new(Reasoning {
+            world: world.clone(),
+            label: label.into(),
+            inner: PreservedThinking::new(Arc::new(provider)),
+        }),
+        false => Arc::new(provider),
+    };
     let inner = policy(world, runtime, plan, label);
     let dropped = plan.dropped.clone();
     let policy = Watched { world: world.clone(), runtime, inner, dropped, held: Mutex::default() };
@@ -98,7 +108,7 @@ pub fn agent(
         let dropped = OnDrop::alone(Actor::client(world.clone(), runtime), &plan.tools_dropped);
         SimTool { _dropped: Some(dropped), ..SimTool::new(world.clone(), runtime, name) }
     };
-    let mut agent = Agent::new(Arc::new(provider), Arc::new(policy))
+    let mut agent = Agent::new(provider, Arc::new(policy))
         .name(label)
         .tool(Arc::new(tool("act")))
         .tool(Arc::new(tool("finish")))
@@ -156,7 +166,8 @@ fn policy(world: &Arc<World>, runtime: usize, plan: &AgentPlan, label: &str) -> 
             Arc::new(if *finish { policy.finish_on_tool("finish") } else { policy })
         }
         PolicyPlan::Moves(moves) => {
-            Arc::new(Moves { world: world.clone(), runtime, moves: moves.clone(), at_once })
+            let (world, moves, reasons) = (world.clone(), moves.clone(), plan.reasons);
+            Arc::new(Moves { world, runtime, moves, at_once, reasons })
         }
     }
 }
@@ -203,11 +214,11 @@ enum Piece {
 }
 
 impl SimProvider {
-    /// What the model streams for its call number `number`, given what is wrong with it.
-    fn pieces(&self, number: usize, fault: Option<Fault>) -> Vec<Piece> {
+    /// What the model streams for its call number `number`, given what is wrong with it. Its text
+    /// holds `answer`.
+    fn pieces(&self, number: usize, answer: u64, fault: Option<Fault>) -> Vec<Piece> {
         let plan = &self.world.plan.agents[self.entry];
         let reply = plan.replies.get(number).cloned().unwrap_or_default();
-        let answer = self.world.number();
         let mut pieces = Vec::new();
         if let Some(Fault::Error) = fault {
             pieces.push(Piece::Event(ProviderEvent::Error(ProviderError::transport("sim: down"))));
@@ -266,13 +277,8 @@ pub fn answered(
     };
     let mut content = text_content(text);
     for (i, call) in reply.calls.iter().enumerate() {
-        let name = match call.tool {
-            ToolName::Act => "act",
-            ToolName::Finish => "finish",
-            ToolName::Missing => "missing",
-        };
         let input = serde_json::to_value(call).expect("a call is JSON");
-        content.push(ToolUse { id: id(i), name: name.into(), input }.into());
+        content.push(ToolUse { id: id(i), name: call.tool.name().into(), input }.into());
     }
     let stop = match reply.stop {
         Stop::MaxTokens => StopReason::MaxTokens,
@@ -285,6 +291,42 @@ pub fn answered(
     (content, stop, usage)
 }
 
+/// Signs reasoning, and notes when it refuses some.
+struct Reasoning {
+    world: Arc<World>,
+    label: String,
+    inner: PreservedThinking,
+}
+
+impl Provider for Reasoning {
+    fn model(&self) -> &str {
+        self.inner.model()
+    }
+
+    fn complete(&self, request: ModelRequest) -> BoxStream<'static, ProviderEvent> {
+        let (world, agent) = (self.world.clone(), self.world.id(&self.label));
+        let events = quiet(|| self.inner.complete(request));
+        let events = events.inspect(move |event| {
+            if let (Some(agent), ProviderEvent::Error(error)) = (agent, event)
+                && error.kind == ProviderErrorKind::InvalidRequest
+            {
+                world.saw(What::RefusedReasoning { agent, why: error.message.clone() });
+            }
+        });
+        events.boxed()
+    }
+}
+
+/// The names of the tools that `request` lets the model call.
+pub fn offered(request: &ModelRequest) -> Vec<String> {
+    let names = request.tools.iter().map(|tool| tool.name.clone());
+    match &request.params.tool_choice {
+        ToolChoice::None => Vec::new(),
+        ToolChoice::Named(name) => names.filter(|tool| tool == name).collect(),
+        _ => names.collect(),
+    }
+}
+
 impl Provider for SimProvider {
     fn model(&self) -> &str {
         "sim"
@@ -294,14 +336,14 @@ impl Provider for SimProvider {
         let this = Self { world: self.world.clone(), label: self.label.clone(), ..*self };
         let stream = async move {
             let world = this.world.clone();
-            let agent = world.id(&this.label);
+            let (agent, answer) = (world.id(&this.label), world.number());
             if let Some(agent) = agent {
-                let tools = request.tools.iter().map(|tool| tool.name.clone()).collect();
-                world.saw(What::ModelCall { agent, messages: request.messages, tools });
+                let tools = offered(&request);
+                world.saw(What::ModelCall { agent, answer, messages: request.messages, tools });
             }
             let number = world.with(|w| w.model_call(&this.label));
             let fault = world.start(Io::Reply, this.runtime, &this.label, agent).await;
-            let pieces = quiet(|| this.pieces(number, fault));
+            let pieces = quiet(|| this.pieces(number, answer, fault));
             let end = async move {
                 this.world.end(fault, this.runtime, agent).await;
                 None

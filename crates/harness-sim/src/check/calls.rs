@@ -75,6 +75,7 @@ impl Checker<'_> {
         self.invocations(&tools, &mut found);
         self.stopped_calls(&tools, &mut found);
         self.layers_wait(&mut found);
+        self.reasoning(&mut found);
         for (call, tool) in &tools {
             let returned = matches!(tool.result, Some(Ok(text) | Err(text)) if text != "panicked");
             let Some(life) = self.life_of(tool.agent, tool.begun) else { continue };
@@ -91,9 +92,28 @@ impl Checker<'_> {
                 found.push(("tool", "stopped", detail));
             }
         }
+        let mut narrowed = BTreeMap::new();
         for what in self.w.seen.iter().map(|seen| &seen.what) {
-            let What::ModelCall { agent, tools, .. } = what else { continue };
-            if *tools != TOOLS {
+            let (agent, tools) = match what {
+                What::ModelCall { agent, tools, .. } => (agent, tools),
+                What::Offering { agent, tools } => {
+                    narrowed.insert(*agent, tools);
+                    continue;
+                }
+                What::Session { agent, call: "build_request", .. } => {
+                    narrowed.remove(agent);
+                    continue;
+                }
+                _ => continue,
+            };
+            if self.shared.contains(agent) {
+                continue;
+            }
+            let good = match narrowed.get(agent) {
+                Some(narrowed) => tools == *narrowed,
+                None => *tools == TOOLS,
+            };
+            if !good {
                 let detail = format!("{} offers the model {tools:?}", self.name(*agent));
                 found.push(("model", "tools", detail));
             }
@@ -172,6 +192,40 @@ impl Checker<'_> {
             .filter(move |reply| is_assistant(reply.message))
     }
 
+    /// What came before reasoning that a model bound to it stays as it was. Only a policy that sent
+    /// a request of a history that had changed since has a reply bound to another.
+    fn reasoning(&self, found: &mut Found) {
+        for (i, seen) in self.w.seen.iter().enumerate() {
+            let What::RefusedReasoning { agent, why } = &seen.what else { continue };
+            let stale = self.between(0, i).any(|(at, what)| match what {
+                What::ModelCall { agent: a, messages, .. } if a == agent => {
+                    texts(messages) != texts(&replay(self.records_at(*agent, at)).history)
+                }
+                _ => false,
+            });
+            if !stale && !self.shared.contains(agent) {
+                let detail = format!("{} at #{i}: {why}", self.name(*agent));
+                found.push(("model", "reasoning", detail));
+            }
+        }
+    }
+
+    /// The tools that the request `reply` answers let the model call. One that no call of this run
+    /// gave may call every tool.
+    fn offered(&self, life: &Life, reply: &Message) -> Vec<&str> {
+        let answer = reply.text().rsplit(' ').next().and_then(|number| number.parse::<u64>().ok());
+        let calls = self.between(life.from, life.to).filter(|_| !is_elsewhere(reply));
+        let offered = calls.filter_map(|(_, what)| match what {
+            What::ModelCall { agent, answer: a, tools, .. }
+                if *agent == life.agent && Some(*a) == answer =>
+            {
+                Some(tools.iter().map(String::as_str).collect())
+            }
+            _ => None,
+        });
+        offered.last().unwrap_or(TOOLS.to_vec())
+    }
+
     /// Each tool use of a reply runs once, with its input, once the reply is journaled, as many at
     /// a time as the policy says and no more, and its result is appended as soon as it is there.
     fn dispatches(&self, life: &Life, tools: &Tools<'_>, found: &mut Found) {
@@ -228,7 +282,8 @@ impl Checker<'_> {
                         let Event::MessageAppended(m) = &**event else { continue };
                         if m.message.role == Role::Assistant {
                             uses = m.message.tool_uses().iter().map(|u| &*u.name).collect();
-                            uses.retain(|name| TOOLS.contains(name));
+                            let offered = self.offered(life, &m.message);
+                            uses.retain(|name| offered.contains(name));
                             left.extend(open.iter().copied());
                             (begun, over, answered) = (0, 0, 0);
                         }
@@ -263,6 +318,15 @@ impl Checker<'_> {
                         found.push(("tool", "unasked", detail));
                         continue;
                     };
+                    let offered = reply.append.map(|_| self.offered(life, reply.message));
+                    let is_offered = |tool_use: &ToolUse| {
+                        offered.as_ref().is_none_or(|offered| offered.contains(&&*tool_use.name))
+                    };
+                    if !reply.uses(id).any(is_offered) {
+                        let detail =
+                            format!("{name}: call {call} runs a tool the model was not offered");
+                        found.push(("tool", "unoffered", detail));
+                    }
                     let append = reply.append.map(|append| append.seen);
                     let runs = runs.entry((append, id)).or_default();
                     *runs = if again { 1 } else { *runs + 1 };
@@ -297,9 +361,14 @@ impl Checker<'_> {
             });
             for result in messages.flat_map(|m| &m.content).filter_map(|b| b.as_tool_result()) {
                 let text = render_text(&result.content);
-                let uses = self.replies(life, at).next();
-                let uses = uses.iter().flat_map(|reply| reply.uses(&result.id));
-                let is_missing = uses.map(|tool_use| &*tool_use.name).any(|tool| tool == "missing");
+                let reply = self.replies(life, at).next();
+                let is_missing = reply.iter().any(|reply| {
+                    let offered = match reply.append {
+                        Some(_) => self.offered(life, reply.message),
+                        None => TOOLS.to_vec(),
+                    };
+                    reply.uses(&result.id).any(|tool_use| !offered.contains(&&*tool_use.name))
+                });
                 let mine = |tool: &&Tool<'_>| {
                     tool.agent == life.agent && tool.id == Some(&result.id) && !tool.invoked
                 };
@@ -339,9 +408,7 @@ impl Checker<'_> {
                     text if text.starts_with("tool panicked: sim: ") => {
                         result.is_error && ran("panicked", false)
                     }
-                    text if text.starts_with("unknown tool: missing") => {
-                        result.is_error && is_missing
-                    }
+                    text if text.starts_with("unknown tool: ") => result.is_error && is_missing,
                     text => ran(text, !result.is_error),
                 };
                 if !good {

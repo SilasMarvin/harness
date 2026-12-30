@@ -178,7 +178,7 @@ impl Router {
     /// Cancel agent `to` and its descendants. Fails with [`Error::Unreachable`] when no agent is
     /// running at `to`.
     pub(crate) fn cancel(&self, to: AgentId) -> Result<()> {
-        self.agent(to)?.stop(Cause::Cancelled);
+        self.agent(to)?.cancel();
         Ok(())
     }
 

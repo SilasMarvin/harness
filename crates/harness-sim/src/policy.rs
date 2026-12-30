@@ -20,6 +20,7 @@ use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
+use harness_core::ToolChoice;
 use harness_core::ToolResult;
 use harness_core::text_content;
 
@@ -30,6 +31,7 @@ use crate::act::await_delivery;
 use crate::act::took;
 use crate::agent::answered;
 use crate::agent::deep_message;
+use crate::agent::offered;
 use crate::agent::race;
 use crate::agent::user;
 use crate::plan::Act;
@@ -64,6 +66,7 @@ pub fn live(session: &Session) -> Live {
         turn: session.cx().turn(),
         restored: session.restored_len(),
         interrupted: session.is_interrupted(),
+        inbox_closed: session.is_inbox_closed(),
         history,
     }
 }
@@ -119,6 +122,8 @@ pub struct Moves {
     pub runtime: usize,
     pub moves: Vec<Move>,
     pub at_once: NonZeroUsize,
+    /// See [`AgentPlan::reasons`](crate::plan::AgentPlan::reasons).
+    pub reasons: bool,
 }
 
 /// Notes the end of a session call, or that it was dropped.
@@ -238,6 +243,21 @@ impl Moves {
         let (world, agent) = (&self.world, session.cx().agent_id());
         match made {
             Move::Step => self.step(session).await?,
+            Move::StepOnly(tool) => {
+                let mut request = self.request(session).await?;
+                // Its reasoning is bound to the tools listed, and not to the choice among them.
+                if self.reasons {
+                    let has = request.tools.iter().any(|spec| spec.name == tool.name());
+                    request.params.tool_choice = match has {
+                        true => ToolChoice::Named(tool.name().into()),
+                        false => ToolChoice::None,
+                    };
+                } else {
+                    request.tools.retain(|spec| spec.name == tool.name());
+                }
+                world.saw(What::Offering { agent, tools: offered(&request) });
+                self.call(agent, "step", session.step(request, self.at_once)).await?;
+            }
             Move::StepFor(patience) => {
                 let patience = world.sim().wait(*patience);
                 if let Some(stepped) = race(self.step(session), patience).await {
@@ -313,6 +333,21 @@ impl Moves {
                     session.discard(delivery.give());
                     world.saw(What::Discarded { agent, token });
                 }
+            }
+            Move::HandOff { wait, after } => {
+                let Some(mut delivery) = self.delivery(session, *wait).await? else {
+                    return Ok(());
+                };
+                let (world, cx, after) = (world.clone(), session.cx().clone(), *after);
+                world.clone().sim().spawn_task(async move {
+                    world.wait(after).await;
+                    let token = delivery.get().text();
+                    if delivery.get().is_request() {
+                        let answer = text_content(format!("re {token}"));
+                        let ok = delivery.answer(|delivery| cx.reply(delivery, answer));
+                        world.saw(What::Replied { token, ok });
+                    }
+                });
             }
             Move::PushUser => {
                 let text = format!("prompt {}", world.number());

@@ -344,7 +344,8 @@ impl Checker<'_> {
             }
             let name = self.name(message.to);
             if queued {
-                let closed = self.closes(message.to, message.phase, message.begun);
+                let closed =
+                    self.closes(message.to, (message.phase, message.runtime), message.begun);
                 let mut closed = closed.filter_map(|(begun, done)| Some((begun, done?)));
                 if let Some((begun, closed)) = closed.rfind(|(_, done)| *done < message.begun)
                     && !self.registers(message.to, begun, ended)
@@ -359,7 +360,9 @@ impl Checker<'_> {
                 Some(Outcome::Err(Error::Unreachable(_))) | None => true,
                 Some(_) => false,
             };
-            if !refused || self.closes(message.to, message.phase, ended).next().is_some() {
+            if !refused
+                || self.closes(message.to, (message.phase, message.runtime), ended).next().is_some()
+            {
                 continue;
             }
             let up = self.lives.iter().any(|life| {
@@ -426,7 +429,7 @@ impl Checker<'_> {
                             returned.last().is_some_and(|(returned, _)| {
                                 self.at(returned) == self.at(taken)
                                     && self.at(returned) <= self.at(i)
-                                    && self.received_from(returned).is_some_and(|from| from < i)
+                                    && self.begun(returned, &["recv"]).is_some_and(|from| from < i)
                             })
                         })
                     };
@@ -462,9 +465,9 @@ impl Checker<'_> {
                 What::Tried { agent, took: false } => (*agent, None),
                 _ => continue,
             };
-            let Some(life) = self.life_of(agent, i).filter(|life| self.is_sound(life)) else {
-                continue;
-            };
+            // One that is over may be seen to be only once the agent runs again.
+            let life = self.life_of(agent, begun.unwrap_or(i));
+            let Some(life) = life.filter(|life| self.is_sound(life)) else { continue };
             let mut mine = messages.values().filter(|message| {
                 (message.to, message.runtime, message.phase) == (agent, life.runtime, life.phase)
                     && message.begun < i
@@ -504,17 +507,18 @@ impl Checker<'_> {
         }
     }
 
-    /// The closes of the inbox of `agent` in `phase` that began before `before`: where each began
-    /// and where it returned.
+    /// The closes of the inbox `agent` has in `runtime` that began in `phase` and before `before`:
+    /// where each began and where it returned.
     pub(super) fn closes(
         &self,
         agent: AgentId,
-        phase: usize,
+        (phase, runtime): (usize, usize),
         before: usize,
     ) -> impl DoubleEndedIterator<Item = (usize, Option<usize>)> {
         let mut closes = Vec::new();
         for (i, what) in self.between(0, before) {
-            if matches!(what, What::Stopping { stop: Stopping::CloseInbox(a), .. } if *a == agent)
+            if matches!(what, What::Stopping { runtime: r, stop: Stopping::CloseInbox(a) }
+                if (*r, *a) == (runtime, agent))
                 && self.w.seen[i].phase == phase
             {
                 closes.push((i, self.stopped_at(i)));
@@ -728,6 +732,21 @@ impl Checker<'_> {
             return wrong("outlasts-requester", format!("its sender finished at #{finished}"));
         }
         let ended = message.ended?;
+        let gone = requester.and_then(|life| life.finish).is_some_and(|finish| {
+            let done = self.appends[&finish].done;
+            done.is_some_and(|(finished, ok)| ok && self.at(finished) < begun)
+        });
+        if gone && message.to != message.from && !self.shared.contains(&message.from) {
+            let refused =
+                matches!(request.result, Some(Outcome::Err(Error::Closed) | Outcome::Dropped));
+            if !refused || message.taken.is_some() {
+                let detail = format!(
+                    "its sender had finished, it got {:?}, and it was taken at {:?}",
+                    request.result, message.taken
+                );
+                return wrong("of-finished", detail);
+            }
+        }
         let error = match request.result? {
             Outcome::Err(error) => error,
             Outcome::Ok(_) if message.to == message.from && requester.is_some() => {

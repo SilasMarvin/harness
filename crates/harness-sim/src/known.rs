@@ -29,32 +29,7 @@ macro_rules! known {
 }
 
 /// Every known bug.
-pub const KNOWN: &[Known] = known! {
-    "wait-dropped-by-nobody"
-    "A wait for input through the policy's own `Cx` fails as a dropped call would, when the policy \
-     returns while the interrupt the wait is to report is being journaled."
-    ["error/wait-dropped-by-nobody"]
-
-    "cancel-late"
-    "`cancel` can return before the tokens of a descendant are cancelled, when another task was \
-     passing the same stop on to it."
-    ["cancel/late"]
-
-    "resume-outlasts-shutdown"
-    "A resume that waits for the end of an earlier start of its agent, which failed or was given \
-     up, does not fail when the harness shuts down, but once that end is journaled."
-    ["start/claim-outlasts-stop"]
-
-    "failed-start-drops-in-silence"
-    "What was sent to an agent whose spawn could not be journaled is dropped with no \
-     `DeliveryDropped`, when its finish is."
-    ["message/lost-by-failed-start"]
-
-    "failed-resume-after-finish"
-    "A resume or abandon that fails publishes `DeliveryDropped` for what was sent to it, after the \
-     `AgentFinished` of the run before and with no `AgentSpawned` between them."
-    ["emitted/unspawned"]
-};
+pub const KNOWN: &[Known] = known! {};
 
 impl Known {
     pub fn plan(&self) -> Plan {
