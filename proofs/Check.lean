@@ -47,7 +47,7 @@ def exported : List Name := [
   ``Machine.interrupt_answered, ``Machine.wait_answered,
   -- 7. Calls.
   ``Machine.call_starts, ``Machine.call_results, ``Machine.calls_limited,
-  ``Machine.calls_in_order, ``Machine.dropped_answers,
+  ``Machine.calls_in_order, ``Machine.dropped_answers, ``Machine.dropped_reply_answers,
   -- 8. Deliveries.
   ``Machine.deliveries_in_order,
   -- 9. Progress.

@@ -1,6 +1,7 @@
 import History.Theorems
 import Machine.Answers
 import Machine.Calls
+import Machine.Carried
 import Machine.Cleared
 import Machine.Deliveries
 import Machine.Ends
@@ -447,6 +448,40 @@ theorem dropped_answers (r : Run keepParked run g) (b : Bounded (View.log run)) 
   refine ⟨fun past items rest e => f.writes past items rest (by simpa using e), fun a h1 h2 => ?_⟩
   simpa using f.rests (o.rests k.good (by simpa using a)) c.outside (by simpa using h1)
     (by simpa using h2)
+
+/-- A call to the model that is dropped, or that the policy returns from, leaves none of the tool
+calls open that its reply asks for. `op` may be a step, which is dropped as well while it waits for
+its dispatch. The reply may be durable by then, or in flight, or wait to be written. Each call that
+it asks for is answered by an entry that follows it. That entry is durable, or in the write itself,
+once
+
+- a write finishes the agent, or
+- the driver has answered all it was asked for,
+
+unless a write failed before. A shutdown is no exception: no call of the reply was parked. -/
+theorem dropped_reply_answers (r : Run keepParked run g) (b : Bounded (View.log run))
+    {before more : List Event} {i : Input} {op : Nat}
+    (e : View.log run = before ++ .input i :: more) (d : AbandonsCall before op i)
+    {past rest : List Event} {items : List Item} {reply : History.Msg} {call : Nat}
+    (w : View.log run = past ++ .effect (.write items) :: rest)
+    (h : ⟨.message reply true, .given op⟩ ∈ items) (hc : call ∈ reply.uses) :
+    EachWrite (fun past' items' => before.length < past'.length → past.length < past'.length →
+      (∃ cause, .finished cause ∈ items'.map (·.entry)) → ¬ Failed past' →
+        AnsweredSince (durable past ++ items.map (·.entry)) call
+          (durable past' ++ items'.map (·.entry))) (View.log run) ∧
+    (Answered.All (View.log run) → ¬ Failed (View.log run) →
+      AnsweredSince (durable past ++ items.map (·.entry)) call (durable (View.log run))) := by
+  obtain ⟨k, o, c⟩ := r.model (P := fun s => s.Owing ∧ s.Redeeming) b
+    ⟨.new _, .new _⟩ fun _ _ k c p => ⟨p.1.step k.good c, p.2.step k.good c⟩
+  have f := c.drops before i more op (by simpa using e) d
+  have writes := c.outside.ordered.disciplined
+  refine ⟨fun past' items' rest' e' h1 h2 h3 h4 => ?_, fun a h1 => ?_⟩
+  · rcases State.split_append (es := .effect (.write items') :: rest') (e'.symm.trans w) with
+      ⟨mid, rfl, -⟩ | ⟨mid, h5, -⟩
+    · exact f.finishes writes.writes (by simpa using e') ⟨reply, h, hc⟩ h1 h3 h4
+    · simp [h5] at h2
+  · simpa using f.rests (o.rests k.good (by simpa using a)) writes (by simpa using h1)
+      (by simpa using w) ⟨reply, h, hc⟩
 
 /-! ## 8. Deliveries -/
 
