@@ -88,6 +88,9 @@ Stops and interrupts:
   After a `Call` the policy is free to wait, as for an approval, before it dispatches.
   Such a wait forgets a pending interrupt, but for one that finds the inbox closed: it reports the
   interrupt instead, once a dropped operation has settled.
+  A wait beside an operation that was not dropped does neither, even if that operation learns of
+  another interrupt or of none: it may be answered `Closed` or `Ready`, and the interrupt stays
+  pending for the next operation or wait.
 - The agent then rests, and an interrupt finds no work, until the policy takes a delivery or begins
   an operation. Without either it rests no longer once its wait is answered `Closed`, or the last of
   its waits is dropped before it returned. A wait that finds a delivery queued takes the place of

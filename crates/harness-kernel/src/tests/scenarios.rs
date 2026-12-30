@@ -544,6 +544,38 @@ fn reporting() -> State {
 }
 
 #[test]
+fn a_wait_beside_a_push_is_told_that_the_inbox_is_closed_and_the_return_ignores_the_interrupt() {
+    let mut state = running(false, vec![user()]);
+    let given = Entry::Message { message: user(), reply: false };
+    let pushed = vec![Item { entry: given, source: Source::Given(2) }];
+    let script = [
+        (Input::CloseInbox, vec![]),
+        (begin(2, Request::Push(vec![user()])), vec![Effect::Write(pushed)]),
+        (interrupt(3), vec![]),
+        (receive(4, Receive::Ready), vec![reply(4, Err(Error::Closed))]),
+        (DURABLE, vec![reply(2, DONE)]),
+        (Input::Returned, vec![reply(3, IGNORED), Effect::CloseChildren(Cause::ParentFinished)]),
+    ];
+    expect(&mut state, script);
+}
+
+#[test]
+fn a_wait_beside_a_call_told_of_one_interrupt_leaves_the_next_to_the_wait_after_it() {
+    let mut state = reporting();
+    let script = [
+        (receive(8, Receive::Take), vec![reply(8, Ok(Outcome::Took(2)))]),
+        (receive(9, Receive::Take), vec![reply(9, Ok(Outcome::Took(3)))]),
+        (Input::CloseInbox, vec![]),
+        (interrupt_delivery(10, 3), vec![]),
+        (receive(11, Receive::Ready), vec![reply(11, Err(Error::Closed))]),
+        (DURABLE, vec![reply(4, REPORTED), reply(3, INTERRUPTED)]),
+        (receive(12, Receive::Ready), vec![report(10)]),
+        (DURABLE, vec![reply(10, REPORTED), reply(12, INTERRUPTED)]),
+    ];
+    expect(&mut state, script);
+}
+
+#[test]
 fn an_interrupt_ends_the_work_it_found_once_and_the_next_belongs_to_what_follows() {
     let mut state = reporting();
     let script = [
