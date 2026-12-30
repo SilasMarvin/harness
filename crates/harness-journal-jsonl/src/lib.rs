@@ -4,9 +4,9 @@
 //!
 //! # What an append guarantees
 //!
-//! - **`Ok` means durable.** The events are written and `fsync`ed first, and the name of a file the
-//!   journal created is synced when it is opened. This is as strong as the file system's and the
-//!   device's own promise to have stored what they synced.
+//! - **`Ok` means durable.** The events are written and `fsync`ed first, and the names of the file
+//!   and of the directories it is in are synced when a file with no content is opened. This is as
+//!   strong as the file system's and the device's own promise to have stored what they synced.
 //! - **All or nothing.** The records of an append of several events each say `"batch":[i,n]`,
 //!   record `i` of `n`. If the process or the machine stops during an append, the next open finds
 //!   either all of its events or none of them.
