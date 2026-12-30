@@ -34,7 +34,19 @@ pub struct Watched {
     pub inner: Arc<dyn Policy>,
 }
 
+/// What `session` holds at one point, though an operation it dropped may be changing it.
 pub fn live(session: &Session) -> Live {
+    loop {
+        let (live, again) = (read(session), read(session));
+        let same = live.history.len() == again.history.len()
+            && (live.turn, live.interrupted) == (again.turn, again.interrupted);
+        if same {
+            return live;
+        }
+    }
+}
+
+fn read(session: &Session) -> Live {
     let history = session.history().to_vec();
     let last = session.last_reply().map(|reply| {
         let ends = history.last().is_some_and(|m| Arc::ptr_eq(m, &reply.outcome.message));

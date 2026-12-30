@@ -812,10 +812,20 @@ impl Checker<'_> {
             let end = life.ended.unwrap_or(life.to).max(life.from);
             let mut asked = None;
             let mut sent = None;
+            let mut built = None;
+            let mut samples = false;
             for (i, what) in self.between(life.from, end) {
                 match what {
                     What::ContextUpdate { agent } if *agent == life.agent => asked = Some(i),
-                    What::Session { agent, .. } if *agent == life.agent => asked = Some(i),
+                    What::Session { agent, call } if *agent == life.agent => {
+                        asked = Some(i);
+                        samples = *call == "sample";
+                    }
+                    What::SessionEnded { agent, call: "build_request", error: None }
+                        if *agent == life.agent =>
+                    {
+                        built = Some(i);
+                    }
                     What::ModelCall { agent, messages } if *agent == life.agent => {
                         let name = self.name(life.agent);
                         let tag = self.tag(life.agent);
@@ -835,7 +845,9 @@ impl Checker<'_> {
                             );
                             found.push(("model-call-after-failure", String::new(), detail));
                         }
-                        let expected = replay(self.records_at(life.agent, i)).history;
+                        let at = |at| texts(&replay(self.records_at(life.agent, at)).history);
+                        // An interrupt's note may have followed the request that it samples.
+                        let sampled = samples.then_some(built).flatten();
                         let request = texts(messages);
                         // A policy may send a request again.
                         let again =
@@ -843,7 +855,8 @@ impl Checker<'_> {
                         if life.failure.is_none_or(|f| f > i)
                             && life.dropped.is_none()
                             && !again
-                            && texts(&expected) != request
+                            && at(i) != request
+                            && sampled.is_none_or(|built| at(built) != request)
                         {
                             let detail =
                                 format!("{name}: the request at #{i} is not the journaled history");
