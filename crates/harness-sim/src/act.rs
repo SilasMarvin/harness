@@ -21,10 +21,12 @@ use serde::Serialize;
 
 use crate::agent;
 use crate::agent::SimTool;
+use crate::agent::race;
 use crate::plan::Act;
 use crate::plan::Call;
 use crate::plan::Micros;
 use crate::plan::To;
+use crate::rules;
 use crate::world::Held;
 use crate::world::Outcome;
 use crate::world::Stopping;
@@ -41,6 +43,14 @@ impl CustomEvent for Mark {
     const KIND: &'static str = "sim.mark";
 }
 
+/// An event that nests too deep to be kept.
+#[derive(Serialize, Deserialize)]
+struct TooDeep(serde_json::Value);
+
+impl CustomEvent for TooDeep {
+    const KIND: &'static str = "sim.too-deep";
+}
+
 /// Someone who acts.
 #[derive(Clone)]
 pub struct Actor {
@@ -48,6 +58,8 @@ pub struct Actor {
     pub runtime: usize,
     /// `None` for a client.
     pub cx: Option<Cx>,
+    /// The run of the agent it has that from: where its policy was seen to start.
+    pub run: usize,
     /// The call of a tool or of middleware it acts in.
     pub call: Option<u64>,
     /// It acts on a task of its own.
@@ -83,11 +95,12 @@ impl Drop for Waiting<'_> {
 
 impl Actor {
     pub fn client(world: Arc<World>, runtime: usize) -> Self {
-        Self { world, runtime, cx: None, call: None, apart: false }
+        Self { world, runtime, cx: None, run: 0, call: None, apart: false }
     }
 
     pub fn holding(world: Arc<World>, runtime: usize, cx: Cx) -> Self {
-        Self { world, runtime, cx: Some(cx), call: None, apart: false }
+        let run = world.run_of(cx.agent_id());
+        Self { world, runtime, cx: Some(cx), run, call: None, apart: false }
     }
 
     pub async fn all(&self, acts: &[Act]) -> Result<(), Halt> {
@@ -116,11 +129,45 @@ impl Actor {
                     let ok = cx.record(&mark).await.is_ok();
                     self.world.saw(What::Recorded { agent, number, ok });
                 }
+                Act::RecordTooDeep => {
+                    let Some(cx) = &self.cx else { return Ok(()) };
+                    let agent = cx.agent_id();
+                    let error = cx.emit(&TooDeep(rules::too_deep())).err();
+                    self.world.saw(What::TookTooDeep { agent, error });
+                    let error = cx.record(&TooDeep(rules::too_deep())).await.err();
+                    self.world.saw(What::TookTooDeep { agent, error });
+                }
+                Act::Sleep(micros) => {
+                    let Some(cx) = &self.cx else { return Ok(()) };
+                    let sleep = self.world.number();
+                    self.world.saw(What::Sleeping { sleep, micros: *micros });
+                    let dropped = Some(What::Slept { sleep, over: false });
+                    let waiting = Waiting { world: &self.world, dropped };
+                    cx.sleep(Duration::from_micros(*micros)).await;
+                    waiting.ended(What::Slept { sleep, over: true });
+                }
+                Act::AwaitDelivery(patience) => {
+                    let Some(cx) = &self.cx else { return Ok(()) };
+                    let own = self.call.is_none();
+                    let waited = await_delivery(&self.world, cx, self.run, own);
+                    race(waited, self.world.sim().wait(*patience)).await;
+                }
+                Act::Park { acts, give_up } => self.park(acts, *give_up).await,
                 Act::Send(to) => self.send(*to),
                 Act::Request { to, wait } => self.request(*to, *wait).await,
                 Act::Interrupt { to, note } => {
                     if let Some(id) = self.agent(*to) {
-                        self.world.interrupt(self.runtime, id, *note);
+                        self.world.interrupt(self.runtime, id, *note, None);
+                    }
+                }
+                Act::InterruptDelivery { to, back, note } => {
+                    let Some(id) = self.agent(*to) else { return Ok(()) };
+                    let accepted = self.world.with(|w| {
+                        let accepted = w.accepted.get(&id)?;
+                        accepted.len().checked_sub(back + 1).map(|at| accepted[at].0)
+                    });
+                    if let Some(delivery) = accepted {
+                        self.world.interrupt(self.runtime, id, *note, Some(delivery));
                     }
                 }
                 Act::Cancel(to) => {
@@ -155,7 +202,11 @@ impl Actor {
                     let invoked = cx.invoke_tool(tools, "act", input);
                     if let Some(result) = self.world.until(None, invoked).await {
                         let result = result.map(|v| v.to_string()).map_err(|e| e.to_string());
-                        self.world.saw(What::Invoked { agent: cx.agent_id(), result });
+                        self.world.saw(What::Invoked {
+                            agent: cx.agent_id(),
+                            run: self.run,
+                            result,
+                        });
                     }
                 }
                 Act::HoldToken => self.hold_token(),
@@ -232,7 +283,32 @@ impl Actor {
             Some(cx) => cx.send(to, content),
             None => self.world.sim().hot(|| endpoint.send(to, content)),
         };
-        self.world.saw(What::Sent { token, ok: sent.is_ok() });
+        let id = sent.ok();
+        if let Some(id) = id {
+            self.world.with(|w| w.accepted.entry(to).or_default().push((id, token.clone())));
+        }
+        self.world.saw(What::Sent { token, id });
+    }
+
+    /// Does `acts` with the call it acts in parked.
+    async fn park(&self, acts: &[Act], give_up: Option<Micros>) {
+        let Some(cx) = &self.cx else { return };
+        let (world, park) = (&self.world, self.world.number());
+        world.saw(What::Parking { agent: cx.agent_id(), call: self.call, park });
+        let dropped = What::ParkEnded { park, result: Outcome::Dropped };
+        let waiting = Waiting { world, dropped: Some(dropped) };
+        let guarded = async {
+            world.saw(What::ParkBegun { park });
+            // What it does then makes no difference to the park.
+            let _ = self.all(acts).await;
+            world.saw(What::ParkOver { park });
+        };
+        let Some(result) = world.until(give_up, cx.parked(guarded)).await else { return };
+        let result = match result {
+            Ok(()) => Outcome::Ok(()),
+            Err(error) => Outcome::Err(error),
+        };
+        waiting.ended(What::ParkEnded { park, result });
     }
 
     async fn request(&self, to: To, wait: Option<Micros>) {
@@ -425,6 +501,26 @@ impl Actor {
     }
 }
 
+/// Waits for a delivery to the agent of `cx`, which is its policy's `own` or that of a call.
+pub async fn await_delivery(
+    world: &World,
+    cx: &Cx,
+    run: usize,
+    own: bool,
+) -> harness_core::Result<()> {
+    let (agent, wait) = (cx.agent_id(), world.number());
+    world.saw(What::Awaiting { agent, run, own, wait });
+    let dropped = What::Awaited { agent, run, wait, result: Outcome::Dropped };
+    let waiting = Waiting { world, dropped: Some(dropped) };
+    let waited = cx.wait_for_delivery().await;
+    let result = match &waited {
+        Ok(()) => Outcome::Ok(()),
+        Err(error) => Outcome::Err(error.clone()),
+    };
+    waiting.ended(What::Awaited { agent, run, wait, result });
+    waited
+}
+
 /// Notes that `agent` received `delivery`.
 pub fn took(world: &World, agent: AgentId, delivery: &Delivery) {
     world.saw(What::Took {
@@ -433,6 +529,7 @@ pub fn took(world: &World, agent: AgentId, delivery: &Delivery) {
         from: delivery.from(),
         request: delivery.is_request(),
         withdrawn: delivery.is_withdrawn(),
+        id: delivery.id(),
     });
 }
 

@@ -8,9 +8,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::FutureExt;
 use harness_core::AgentId;
+use harness_core::Block;
 use harness_core::Delivery;
 use harness_core::Error;
 use harness_core::Message;
+use harness_core::Outcome;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Role;
@@ -19,11 +21,15 @@ use harness_core::ToolResult;
 use harness_core::text_content;
 
 use crate::act::Actor;
+use crate::act::await_delivery;
 use crate::act::took;
+use crate::agent::answered;
+use crate::agent::deep_message;
 use crate::agent::race;
 use crate::agent::user;
 use crate::plan::Micros;
 use crate::plan::Move;
+use crate::plan::Reply;
 use crate::rules;
 use crate::world::Live;
 use crate::world::What;
@@ -62,7 +68,8 @@ impl Policy for Watched {
         let (runtime, agent) = (self.runtime, session.cx().agent_id());
         let token = session.cx().cancel_token();
         self.world.with(|w| w.tokens.insert(agent, token));
-        self.world.saw(What::PolicyStarted { runtime, agent, state: live(session) });
+        let run = self.world.saw(What::PolicyStarted { runtime, agent, state: live(session) });
+        self.world.with(|w| w.runs.insert(agent, run));
         let run = AssertUnwindSafe(self.inner.run(session)).catch_unwind().await;
         let state = live(session);
         let cause = session.cx().cancel_cause();
@@ -84,8 +91,11 @@ impl Policy for Watched {
 /// What a run calls the push of a message that no history may hold.
 pub const REFUSED_PUSH: &str = "refused push";
 
-/// What a run calls a wait through the agent's `Cx`, which is no operation of its session.
-pub const WAIT: &str = "wait";
+/// What a run calls `Session::try_recv`, which waits for nothing.
+pub const TRY: &str = "try_recv";
+
+/// How the text of a reply begins that no model call of the agent gave.
+pub const ELSEWHERE: &str = "elsewhere ";
 
 /// Makes the moves of a plan.
 pub struct Moves {
@@ -100,13 +110,18 @@ struct Calling<'a> {
     world: &'a World,
     agent: AgentId,
     call: &'static str,
+    op: u64,
     ended: bool,
 }
 
 impl Drop for Calling<'_> {
     fn drop(&mut self) {
         if !self.ended {
-            self.world.saw(What::SessionDropped { agent: self.agent, call: self.call });
+            self.world.saw(What::SessionDropped {
+                agent: self.agent,
+                call: self.call,
+                op: self.op,
+            });
         }
     }
 }
@@ -118,20 +133,28 @@ impl Moves {
         call: &'static str,
         run: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        self.world.saw(What::Session { agent, call });
+        let op = self.world.number();
+        self.world.saw(What::Session { agent, call, op });
         let run = std::pin::pin!(run);
         // Dropped before `run`, so the drop is seen before what it causes.
-        let mut calling = Calling { world: &self.world, agent, call, ended: false };
+        let mut calling = Calling { world: &self.world, agent, call, op, ended: false };
         let result = run.await;
         calling.ended = true;
         let error = result.as_ref().err().cloned();
-        self.world.saw(What::SessionEnded { agent, call, error });
+        self.world.saw(What::SessionEnded { agent, call, op, error });
         result
     }
 
+    /// A step, once the calls that an earlier one, dropped, left parked are dispatched again.
     async fn step(&self, session: &mut Session) -> Result<()> {
         let agent = session.cx().agent_id();
-        let request = self.call(agent, "build_request", session.build_request()).await?;
+        let request = match self.call(agent, "build_request", session.build_request()).await {
+            Err(Error::UnansweredToolUses(_)) => {
+                self.call(agent, "dispatch", session.dispatch(self.at_once)).await?;
+                self.call(agent, "build_request", session.build_request()).await?
+            }
+            request => request?,
+        };
         self.call(agent, "step", session.step(request, self.at_once)).await?;
         Ok(())
     }
@@ -166,6 +189,18 @@ impl Moves {
             self.world.saw(What::Replied { token: token.clone(), ok });
         }
         self.push(session, user(token)).await
+    }
+
+    /// Append `reply` as that of a call made elsewhere, then dispatch its tool uses.
+    async fn append_reply(&self, session: &mut Session, reply: &Reply) -> Result<()> {
+        let agent = session.cx().agent_id();
+        let number = self.world.number();
+        let (mut content, stop, usage) = answered(reply, number, |i| format!("e{number}.{i}"));
+        content[0] = Block::text(format!("{ELSEWHERE}{number}"));
+        let message = Arc::new(Message::new(Role::Assistant, content));
+        let outcome = Outcome::new(message, stop, usage);
+        self.call(agent, "append_reply", session.append_reply(outcome)).await?;
+        self.call(agent, "dispatch", session.dispatch(self.at_once)).await
     }
 
     async fn make(&self, session: &mut Session, made: &Move) -> Result<()> {
@@ -206,7 +241,8 @@ impl Moves {
             Move::StepAndWatch(wait) => {
                 let request = self.call(agent, "build_request", session.build_request()).await?;
                 let cx = session.cx().clone();
-                let watch = race(self.call(agent, WAIT, cx.wait_for_delivery()), world.wait(*wait));
+                let watch =
+                    race(await_delivery(world, &cx, world.run_of(agent), true), world.wait(*wait));
                 let step = self.call(agent, "step", session.step(request, self.at_once));
                 futures::join!(step, watch).0?;
             }
@@ -222,6 +258,21 @@ impl Moves {
                 let text = format!("prompt {}", world.number());
                 self.push(session, user(text)).await?;
             }
+            Move::PushTooDeep => self.push_refused(session, deep_message()).await,
+            Move::TryReceive(most) => {
+                for _ in 0..*most {
+                    let op = world.number();
+                    world.saw(What::Session { agent, call: TRY, op });
+                    let tried = session.try_recv();
+                    let error = tried.as_ref().err().cloned();
+                    world.saw(What::Tried { agent, took: matches!(tried, Ok(Some(_))) });
+                    world.saw(What::SessionEnded { agent, call: TRY, op, error });
+                    let Some(delivery) = tried? else { break };
+                    took(world, agent, &delivery);
+                    self.push(session, user(delivery.text())).await?;
+                }
+            }
+            Move::AppendReply(reply) => self.append_reply(session, reply).await?,
             Move::PushOrphanResult => {
                 let content = text_content("orphan");
                 let result = ToolResult { id: "orphan".into(), content, is_error: false };
@@ -232,16 +283,16 @@ impl Moves {
             }
             Move::WaitThroughCx(patience) => {
                 let cx = session.cx().clone();
-                let waited = self.call(agent, WAIT, cx.wait_for_delivery());
+                let waited = await_delivery(world, &cx, world.run_of(agent), true);
                 if let Some(waited) = race(waited, world.sim().wait(*patience)).await {
                     waited?;
                 }
             }
             Move::Compact => self.compact(session).await?,
             Move::CompactAndWatch(wait) => {
-                let agent = session.cx().agent_id();
                 let cx = session.cx().clone();
-                let watch = race(self.call(agent, WAIT, cx.wait_for_delivery()), world.wait(*wait));
+                let watch =
+                    race(await_delivery(world, &cx, world.run_of(agent), true), world.wait(*wait));
                 futures::join!(self.compact(session), watch).0?;
             }
             Move::IgnoreInterrupts => {}
@@ -276,6 +327,13 @@ impl Policy for Moves {
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let ignores = self.moves.contains(&Move::IgnoreInterrupts);
+        if !session.unanswered_tool_uses().is_empty() {
+            let agent = session.cx().agent_id();
+            match self.call(agent, "dispatch", session.dispatch(self.at_once)).await {
+                Err(Error::Interrupted) if ignores => {}
+                dispatched => dispatched?,
+            }
+        }
         for made in &self.moves {
             match self.make(session, made).await {
                 Err(Error::Interrupted) if ignores => {}

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use harness_core::AgentId;
+use harness_core::DeliveryId;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Lifetime;
@@ -125,12 +126,18 @@ impl Checker<'_> {
                 }
                 let before = replay(earlier);
                 let after = replay(self.records_to(life.agent, life.from));
+                let kept = self.kept_parked(life.agent, life.from - 1);
                 let first = after.history.first().filter(|first| first.role == Role::System);
-                if instructions.is_some() && first.map(|first| first.text()) != *instructions {
+                if let Some(instructions) = instructions.as_ref().filter(|_| !kept.is_empty()) {
+                    if let Some(detail) = self.instructs_later(life, instructions) {
+                        wrong("instructions", detail);
+                    }
+                } else if instructions.is_some() && first.map(|first| first.text()) != *instructions
+                {
                     let detail = format!("resumed with {instructions:?}, it starts with {first:?}");
                     wrong("instructions", detail);
                 }
-                let repairs = rules::check(&before.history).1 > 0;
+                let repairs = rules::check(&before.history).1 > kept.len();
                 // Into an empty history they go as its first message.
                 let leads = instructions.is_some() && before.history.is_empty();
                 let last = history.last().map(|last| last.text());
@@ -144,6 +151,7 @@ impl Checker<'_> {
                 }
                 let first = before.history.first().filter(|first| first.role == Role::System);
                 let changes = !leads
+                    && kept.is_empty()
                     && instructions.is_some()
                     && first.map(|first| first.text()) != *instructions;
                 let checkpoints = append
@@ -170,7 +178,7 @@ impl Checker<'_> {
                         wrong("restored", detail);
                     }
                 }
-                self.recovered(life, &before.history, found);
+                self.recovered(life, &before.history, &kept, found);
             }
             _ => {}
         }
@@ -308,6 +316,11 @@ impl Checker<'_> {
                     What::Spawning { lifetime, call, parent, seed, .. } => {
                         *lifetime == Lifetime::Call && call.is_none() && parent.is_some()
                             || rules::check(seed).0.is_some()
+                            || seed.iter().any(|message| rules::is_too_deep(message))
+                    }
+                    // It cannot follow a call that stays open.
+                    What::Resuming { agent, prompt, .. } => {
+                        prompt.is_some() && !self.kept_parked(*agent, i).is_empty()
                     }
                     _ => false,
                 },
@@ -387,7 +400,7 @@ impl Checker<'_> {
             };
             let What::Stopping { runtime, stop: of } = &self.w.seen[stop].what else { continue };
             let (Stopping::Cancel(agent)
-            | Stopping::Interrupt(agent, _)
+            | Stopping::Interrupt(agent, ..)
             | Stopping::CloseInbox(agent)) = of
             else {
                 continue;
@@ -403,12 +416,23 @@ impl Checker<'_> {
             });
             let may_run = || self.is_registered(*agent, *runtime, stop, i);
             let noted = match of {
-                Stopping::Interrupt(_, Some(note)) => !note.tool_uses().is_empty(),
+                Stopping::Interrupt(_, Some(note), _) => {
+                    !note.tool_uses().is_empty() || rules::is_too_deep(note)
+                }
                 _ => false,
+            };
+            // Whether an interrupt names a delivery that its agent's inbox took, if that is known.
+            let named = match of {
+                Stopping::Interrupt(_, _, Some(of)) => {
+                    self.has_accepted(*agent, *runtime, *of, stop, i)
+                }
+                _ => Some(true),
             };
             let tag = match (ok, listed) {
                 (Some(true), _) if noted => "takes-a-bad-note",
                 (Some(false), _) if noted => continue,
+                (Some(false), _) if named != Some(true) => continue,
+                (Some(true), _) if named == Some(false) => "takes-an-unknown-delivery",
                 (Some(false), _) if runs => "refused",
                 (Some(true), _) if !may_run() => "accepted",
                 (_, Some(false)) if runs => "unlisted",
@@ -421,6 +445,68 @@ impl Checker<'_> {
         for (check, tag, detail) in found {
             self.broke(check, tag, detail);
         }
+    }
+
+    /// Whether the inbox `agent` has from `stop` to `at` had accepted the delivery `of`, if that
+    /// is sure.
+    fn has_accepted(
+        &self,
+        agent: AgentId,
+        runtime: usize,
+        of: DeliveryId,
+        stop: usize,
+        at: usize,
+    ) -> Option<bool> {
+        let life = self.life_of(agent, stop).filter(|life| {
+            life.runtime == runtime
+                && life.started.is_some_and(|started| started < stop)
+                && life.ended.is_none_or(|ended| ended > at)
+                && self.is_sound(life)
+        })?;
+        let from = self.has_inbox_from(life);
+        let to_it = |token: &str| {
+            self.between(from, at).any(|(_, what)| {
+                matches!(what, What::Sending { token: t, to, .. }
+                    | What::Requesting { token: t, to, .. } if t == token && *to == agent)
+            })
+        };
+        let took = self.between(from, at).any(|(_, what)| match what {
+            What::Sent { token, id } => *id == Some(of) && to_it(token),
+            What::Took { agent: a, id, .. } => *a == agent && *id == of,
+            _ => false,
+        });
+        // The id of one that is still being sent, or of a request, is not seen until it is taken.
+        let unseen = self.between(life.asked, at).any(|(_, what)| match what {
+            What::Requesting { to, .. } => *to == agent,
+            What::Sending { token, to, .. } => {
+                *to == agent
+                    && !self
+                        .between(from, at)
+                        .any(|(_, what)| matches!(what, What::Sent { token: t, .. } if t == token))
+            }
+            _ => false,
+        });
+        match took {
+            true => Some(true),
+            false if unseen => None,
+            false => Some(false),
+        }
+    }
+
+    /// Instructions that a resume could not put before calls it left open lead the first request.
+    fn instructs_later(&self, life: &Life, instructions: &str) -> Option<String> {
+        let end = life.ended.unwrap_or(life.to).max(life.from);
+        let first = self.between(life.from, end).find_map(|(i, what)| match what {
+            What::ModelCall { agent, messages, .. } if *agent == life.agent => {
+                Some((i, messages.first()))
+            }
+            _ => None,
+        });
+        let (at, first) = first?;
+        let good = first.is_some_and(|m| m.role == Role::System && m.text() == instructions);
+        (!good).then(|| {
+            format!("resumed with {instructions:?}, its request at #{at} starts with {first:?}")
+        })
     }
 
     /// Only an agent that is open in the journal and does not run is abandoned.

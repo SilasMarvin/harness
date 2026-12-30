@@ -1,0 +1,11 @@
+{
+  "agents": [
+    {"policy": {"Moves": ["IgnoreInterrupts", {"AppendReply": {"calls": [{"acts": [{"Sleep": 10}, "RecordTooDeep"]}]}},
+                          "PushTooDeep", {"AppendReply": {}}, "Step"]}}
+  ],
+  "clients": [
+    [{"Spawn": {"agent": 0, "lifetime": "detached"}}, {"Wait": 5},
+     {"Interrupt": {"to": {"Agent": 0}, "note": "Text"}}, {"Wait": 1},
+     {"Interrupt": {"to": {"Agent": 0}, "note": "TooDeep"}}]
+  ]
+}

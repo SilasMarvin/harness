@@ -11,7 +11,8 @@ macro_rules! scenarios {
 
 const SCENARIOS: &[(&str, &str)] = scenarios!["tools" "same-ids" "crash" "conversation" "sub-agents" "shutdown" "cancel" "steps"
                "dropped-step" "requests" "waiting" "layers" "compaction" "two-runtimes" "cycle"
-               "interrupts" "deliveries" "invoked"];
+               "interrupts" "deliveries" "invoked" "parked" "parked-stops"
+               "interrupted-deliveries" "elsewhere"];
 
 /// Each scenario and its name.
 pub fn scenarios() -> impl Iterator<Item = (&'static str, Plan)> {

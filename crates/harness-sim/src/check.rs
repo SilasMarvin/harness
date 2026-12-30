@@ -22,8 +22,9 @@ use crate::plan::Io;
 use crate::plan::Micros;
 use crate::plan::Plan;
 use crate::plan::PolicyPlan;
+use crate::policy::ELSEWHERE;
 use crate::policy::REFUSED_PUSH;
-use crate::policy::WAIT;
+use crate::policy::TRY;
 use crate::rules;
 use crate::run::Probe;
 use crate::sched::End;
@@ -40,6 +41,7 @@ use crate::world::message;
 mod calls;
 mod interrupts;
 mod messages;
+mod parks;
 mod reports;
 mod starts;
 
@@ -164,6 +166,11 @@ impl Replayed {
             self.broken = Some((format!("{}/{}", breach.name(), source.name()), append));
         }
     }
+}
+
+/// Whether `message` is a reply that the simulator's policy did not get from its model.
+fn is_elsewhere(message: &Message) -> bool {
+    message.role == Role::Assistant && message.text().starts_with(ELSEWHERE)
 }
 
 fn texts(history: &[Arc<Message>]) -> Vec<String> {
@@ -292,6 +299,7 @@ pub fn all(
     checker.messages();
     checker.tools();
     checker.calls();
+    checker.parks();
     checker.sub_agents();
     checker.subscriptions();
     checker.usage();
@@ -799,8 +807,11 @@ impl Checker<'_> {
                     found.push(("restored", String::new(), detail));
                 }
                 let open = rules::check(&state.history).1;
-                if Some(at) == life.started && life.resumed && open > 0 {
-                    let detail = format!("{name} was resumed at #{at} with {open} calls open");
+                let kept = self.kept_parked(life.agent, life.from).len();
+                if Some(at) == life.started && life.resumed && open != kept {
+                    let detail = format!(
+                        "{name} was resumed at #{at} with {open} calls open, and keeps {kept}"
+                    );
                     found.push(("resumed-with-open-calls", String::new(), detail));
                 }
             }
@@ -899,14 +910,15 @@ impl Checker<'_> {
     /// When the session of `agent` last had to show the history as it was, before `at`. `None` if
     /// its policy is not the simulator's own.
     fn shown(&self, agent: AgentId, at: usize) -> Option<usize> {
-        let mut own = false;
+        if !self.is_moves(agent) {
+            return None;
+        }
         for (i, seen) in self.w.seen[..at].iter().enumerate().rev() {
             match &seen.what {
-                What::SessionEnded { agent: a, call, .. } if *a == agent && *call != WAIT => {
+                What::SessionEnded { agent: a, call, .. } if *a == agent && *call != TRY => {
                     return Some(i);
                 }
-                What::PolicyStarted { agent: a, .. } if *a == agent => return own.then_some(i),
-                What::Session { agent: a, .. } if *a == agent => own = true,
+                What::PolicyStarted { agent: a, .. } if *a == agent => return Some(i),
                 _ => {}
             }
         }
@@ -918,7 +930,7 @@ impl Checker<'_> {
     fn seen_for_checkpoint(&self, agent: AgentId, at: usize) -> Option<usize> {
         let before = self.w.seen[..at].iter().enumerate();
         let (asked, call) = before.rev().find_map(|(i, seen)| match &seen.what {
-            What::Session { agent: a, call } if *a == agent => Some((i, *call)),
+            What::Session { agent: a, call, .. } if *a == agent => Some((i, *call)),
             What::ContextUpdate { agent: a } if *a == agent => Some((i, "context")),
             _ => None,
         })?;
@@ -938,7 +950,8 @@ impl Checker<'_> {
         }
         let state = replay(self.records_at(life.agent, finish.done?.0));
         let open = rules::check(&state.history).1;
-        if open == 0 {
+        // Their records end with this append.
+        if open == self.kept_parked(life.agent, finish.seen).len() {
             return None;
         }
         let What::PolicyEnded { cause, panicked, result, .. } = &self.w.seen[ended].what else {
@@ -966,11 +979,11 @@ impl Checker<'_> {
             for (i, what) in self.between(life.from, end) {
                 match what {
                     What::ContextUpdate { agent } if *agent == life.agent => asked = Some(i),
-                    What::Session { agent, call } if *agent == life.agent => {
+                    What::Session { agent, call, .. } if *agent == life.agent => {
                         asked = Some(i);
                         samples = *call == "sample";
                     }
-                    What::SessionEnded { agent, call: "build_request", error: None }
+                    What::SessionEnded { agent, call: "build_request", error: None, .. }
                         if *agent == life.agent =>
                     {
                         built = Some(i);
@@ -1214,7 +1227,7 @@ impl Checker<'_> {
             What::ToolEnded { call: c, stopped: false, .. } => *c == call,
             What::LayerEnded { call: c, returned: true } => *c == call,
             What::SessionDropped { agent, .. } => *agent == parent,
-            What::Stopping { stop: Stopping::Interrupt(agent, _), .. } => *agent == parent,
+            What::Stopping { stop: Stopping::Interrupt(agent, ..), .. } => *agent == parent,
             // Its result could not be journaled, or another call's could not.
             What::Appended { append, ok: false } => self.appends[append].agent == parent,
             _ => false,
@@ -1244,7 +1257,7 @@ impl Checker<'_> {
     fn errors(&mut self) {
         let mut found = Vec::new();
         for (i, seen) in self.w.seen.iter().enumerate() {
-            let mut waits = false;
+            let (mut waits, mut of_run) = (false, None);
             let (agent, error) = match &seen.what {
                 What::PolicyEnded { agent, result: Err(error), panicked: false, .. } => {
                     // Its last session call failed with the error, if it is known.
@@ -1257,11 +1270,24 @@ impl Checker<'_> {
                 // The checks of the journal and of the live history see that it changed neither.
                 What::SessionEnded {
                     call: REFUSED_PUSH, error: Some(Error::Failed(why)), ..
-                } if why.starts_with("the message cannot be appended: ") => {
+                } if why.starts_with("the message cannot be appended: ")
+                    || why.starts_with("the message nests more than ") =>
+                {
                     continue;
                 }
-                What::SessionEnded { agent, call, error: Some(error) } => {
+                What::SessionEnded { agent, call, error: Some(error), .. } => {
                     waits = *call == "recv";
+                    (*agent, error.clone())
+                }
+                What::Awaited { agent, run, wait, result: Outcome::Err(error) } => {
+                    let own = self.w.seen[..i].iter().any(|seen| {
+                        matches!(seen.what, What::Awaiting { wait: w, own: true, .. } if w == *wait)
+                    });
+                    if !own && matches!(error, Error::Interrupted) {
+                        let detail = format!("a call of {} at #{i}", self.name(*agent));
+                        found.push(("error", "interrupted-elsewhere".into(), detail));
+                    }
+                    of_run = Some(*run);
                     (*agent, error.clone())
                 }
                 What::Answered { token, result: Outcome::Err(Error::ErrorReply(error)) } => {
@@ -1276,11 +1302,12 @@ impl Checker<'_> {
                 }
                 _ => continue,
             };
-            let Some(life) = self
-                .lives
-                .iter()
-                .rfind(|life| life.agent == agent && life.phase == seen.phase && life.from < i)
-            else {
+            let Some(life) = self.lives.iter().rfind(|life| {
+                life.agent == agent
+                    && life.phase == seen.phase
+                    && life.from < i
+                    && of_run.is_none_or(|run| life.started == Some(run))
+            }) else {
                 continue;
             };
             if !self.is_sound(life) {
@@ -1310,17 +1337,19 @@ impl Checker<'_> {
         // A resumed policy may act on the reply its history ends with.
         let replied = |stop: &StopReason| {
             let appends = self.appends.range(..at).filter(|(_, append)| append.agent == agent);
-            appends.flat_map(|(_, append)| &append.events).any(
-                |event| matches!(&**event, Event::ModelCallCompleted(call) if call.stop == *stop),
-            )
+            appends.flat_map(|(_, append)| &append.events).any(|event| match &**event {
+                Event::ModelCallCompleted(call) => call.stop == *stop,
+                Event::MessageAppended(m) => m.stop.as_ref() == Some(stop),
+                _ => false,
+            })
         };
-        let refused_reply =
-            fired(Io::Reply, &[Fault::SameIds]) || fired(Io::Model, &[Fault::OtherRole]);
+        let refused_reply = fired(Io::Reply, &[Fault::SameIds, Fault::TooDeep])
+            || fired(Io::Model, &[Fault::OtherRole]);
         match error {
             Error::Cancelled | Error::ShutDown if stopped => None,
             Error::Interrupted => {
                 let interrupted = self.between(life.asked, at).any(|(_, what)| {
-                    matches!(what, What::Stopping { stop: Stopping::Interrupt(a, _), .. } if *a == agent)
+                    matches!(what, What::Stopping { stop: Stopping::Interrupt(a, ..), .. } if *a == agent)
                 });
                 (!interrupted && !self.resumes_interrupted(life))
                     .then(|| "interrupted-by-nobody".into())
@@ -1352,7 +1381,18 @@ impl Checker<'_> {
             }
             // `replacements` checks each refusal.
             Error::StaleCheckpoint if self.is_moves(agent) => None,
-            Error::Failed(why) if refused_reply && why.starts_with("invalid model reply: ") => None,
+            Error::UnansweredToolUses(open)
+                if self.kept_parked(agent, at).iter().eq(open.iter().collect::<BTreeSet<_>>()) =>
+            {
+                None
+            }
+            Error::Failed(why)
+                if refused_reply
+                    && (why.starts_with("invalid model reply: ")
+                        || why.starts_with("the reply nests more than ")) =>
+            {
+                None
+            }
             _ => Some("unexplained".into()),
         }
     }
@@ -1379,7 +1419,7 @@ impl Checker<'_> {
                 .filter(|r| matches!(&*r.event, Event::AgentInterrupted(_)))
                 .count();
             let asked = self.w.seen.iter().filter(|s| {
-                matches!(&s.what, What::Stopping { stop: Stopping::Interrupt(a, _), .. } if *a == agent)
+                matches!(&s.what, What::Stopping { stop: Stopping::Interrupt(a, ..), .. } if *a == agent)
             });
             if journaled > asked.count() {
                 let detail = format!("{}: more interrupts journaled than made", self.name(agent));
@@ -1442,6 +1482,7 @@ impl Checker<'_> {
                         && !nested.contains(call)
                         && !answer.starts_with("result ")
                         && text != "panicked"
+                        && answer != *text
                     {
                         let name = self.name(*agent);
                         let detail =
@@ -1606,7 +1647,7 @@ impl Checker<'_> {
                 continue;
             }
             let journaled = self.completed(life, i).fold((0, 0), |(calls, tokens), completed| {
-                (calls + 1, tokens + completed.usage.input_tokens)
+                (calls + 1, tokens + completed.input_tokens)
             });
             if journaled != (model_calls, input_tokens) {
                 let detail = format!(

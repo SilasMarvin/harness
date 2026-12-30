@@ -1,0 +1,11 @@
+{
+  "agents": [
+    {"policy": {"Moves": ["Step", "Step"]}, "keeps_parked": true, "tools_at_once": 2, "instructions": 0,
+     "replies": [{"calls": [{"acts": [{"Park": {"acts": [{"Wait": 20}]}}]}, {"acts": [{"Wait": 5}]}]}]}
+  ],
+  "clients": [
+    [{"Spawn": {"agent": 0, "lifetime": "detached"}}, {"Wait": 10}, "Shutdown",
+     {"Resume": {"agent": 0, "elsewhere": true, "instructions": 1, "prompt": true}},
+     {"Resume": {"agent": 0, "elsewhere": true, "instructions": 1}}]
+  ]
+}

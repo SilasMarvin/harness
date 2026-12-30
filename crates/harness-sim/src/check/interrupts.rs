@@ -1,7 +1,9 @@
 //! What whoever interrupts an agent is promised.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use harness_core::DeliveryId;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Role;
@@ -9,16 +11,25 @@ use harness_core::StopReason;
 
 use super::Checker;
 use super::Life;
-use crate::policy::WAIT;
+use super::is_elsewhere;
+use crate::policy::REFUSED_PUSH;
+use crate::policy::TRY;
+use crate::world::Outcome;
 use crate::world::Stopping;
 use crate::world::What;
 use crate::world::message;
 
-/// An interrupt of an agent that ran.
+/// What a run calls a wait through the `Cx` of a policy, which is no operation of its session.
+const WAIT: &str = "wait";
+
+/// An interrupt of an agent that ran. One that names a delivery the agent takes later comes when
+/// that is taken.
 struct Interrupt {
     begun: usize,
-    /// Whether it came while its policy surely ran.
+    /// Whether it came while its policy surely ran, and at the work it is for.
     sure: bool,
+    /// Whether the work it is for was surely over.
+    late: bool,
     ended: usize,
     note: Option<String>,
     /// Whether the agent was listed as waiting for input when it came.
@@ -50,6 +61,17 @@ impl Op<'_> {
     }
 }
 
+/// Whether the work an interrupt finds serves the delivery it names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Serves {
+    Now,
+    /// It will once the delivery is taken, seen here.
+    From(usize),
+    /// It did, and is over.
+    Over,
+    Unsure,
+}
+
 type Found = Vec<(&'static str, String)>;
 
 impl Checker<'_> {
@@ -57,8 +79,8 @@ impl Checker<'_> {
         let mut found = Found::new();
         for life in self.sound() {
             let (Some(started), Some(ended)) = (life.started, life.ended) else { continue };
-            let interrupts = self.interrupts_of(life, started, ended);
             let ops = self.ops(life);
+            let interrupts = self.interrupts_of(life, &ops, started, ended);
             self.notes(life, &interrupts, &ops, &mut found);
             self.cut_off_replies(life, &ops, &mut found);
             if self.is_moves(life.agent) {
@@ -78,11 +100,18 @@ impl Checker<'_> {
     }
 
     /// The interrupts of `life`, whose policy ran from `started` to `ended`.
-    fn interrupts_of(&self, life: &Life, started: usize, ended: usize) -> Vec<Interrupt> {
+    fn interrupts_of(
+        &self,
+        life: &Life,
+        ops: &[Op<'_>],
+        started: usize,
+        ended: usize,
+    ) -> Vec<Interrupt> {
         let mut interrupts = Vec::new();
         // One can come as soon as the agent is being started.
         for (begun, what) in self.between(life.asked, ended) {
-            let What::Stopping { runtime, stop: Stopping::Interrupt(agent, note) } = what else {
+            let What::Stopping { runtime, stop: Stopping::Interrupt(agent, note, of) } = what
+            else {
                 continue;
             };
             if *agent == life.agent && *runtime == life.runtime {
@@ -93,9 +122,17 @@ impl Checker<'_> {
                         What::Interrupted { stop, waiting, .. } if *stop == begun => Some(*waiting),
                         _ => None,
                     });
+                let serves = of.map_or(Serves::Now, |of| self.serves_then(life, ops, of, begun));
+                let (at, returned) = match serves {
+                    Serves::From(taken) => (taken, taken),
+                    _ => (begun, returned),
+                };
                 interrupts.push(Interrupt {
-                    begun,
-                    sure: begun > started && returned < ended,
+                    begun: at,
+                    sure: at > started
+                        && returned < ended
+                        && matches!(serves, Serves::Now | Serves::From(_)),
+                    late: serves == Serves::Over,
                     ended: returned,
                     note: note.as_ref().map(|note| message(note)),
                     waiting: waiting.flatten(),
@@ -106,25 +143,79 @@ impl Checker<'_> {
     }
 
     fn ops(&self, life: &Life) -> Vec<Op<'_>> {
+        let end = life.ended.unwrap_or(life.to).max(life.from);
         let mut ops: Vec<Op<'_>> = Vec::new();
-        for (i, what) in self.between(life.from, life.ended.unwrap_or(life.to).max(life.from)) {
-            let (agent, call, error, dropped) = match what {
-                What::Session { agent, call } if *agent == life.agent => {
-                    ops.push(Op { call, begun: i, ended: None, error: None, dropped: false });
+        let mut numbers: BTreeMap<u64, usize> = BTreeMap::new();
+        for (i, what) in self.between(life.from, end) {
+            let begins = |call| Op { call, begun: i, ended: None, error: None, dropped: false };
+            let (op, error, dropped) = match what {
+                What::Session { agent, call, op } if *agent == life.agent && *call != TRY => {
+                    numbers.insert(*op, ops.len());
+                    ops.push(begins(*call));
                     continue;
                 }
-                What::SessionEnded { agent, call, error } => (agent, call, error.as_ref(), false),
-                What::SessionDropped { agent, call } => (agent, call, None, true),
+                What::Awaiting { run, own: true, wait, .. } if Some(*run) == life.started => {
+                    numbers.insert(*wait, ops.len());
+                    ops.push(begins(WAIT));
+                    continue;
+                }
+                What::SessionEnded { op, error, .. } => (op, error.as_ref(), false),
+                What::SessionDropped { op, .. } => (op, None, true),
+                What::Awaited { wait, result, .. } => match result {
+                    Outcome::Ok(()) => (wait, None, false),
+                    Outcome::Err(error) => (wait, Some(error), false),
+                    Outcome::Dropped => (wait, None, true),
+                },
                 _ => continue,
             };
-            let open = |op: &&mut Op<'_>| op.call == *call && op.ended.is_none();
-            if *agent == life.agent
-                && let Some(op) = ops.iter_mut().find(open)
-            {
+            if let Some(op) = numbers.get(op).map(|at| &mut ops[*at]) {
                 (op.ended, op.error, op.dropped) = (Some(i), error, dropped);
             }
         }
         ops
+    }
+
+    /// Whether the work of `life` that an interrupt at `at` finds serves the delivery `of`. Only
+    /// the policies of the simulator show when their work ends.
+    fn serves_then(&self, life: &Life, ops: &[Op<'_>], of: DeliveryId, at: usize) -> Serves {
+        let end = life.ended.unwrap_or(life.to).max(life.from);
+        let taken = self.between(life.from, end).find_map(|(i, what)| match what {
+            What::Took { agent, id, .. } => (*agent == life.agent && *id == of).then_some(i),
+            _ => None,
+        });
+        let Some(taken) = taken.filter(|_| self.is_moves(life.agent)) else {
+            return Serves::Unsure;
+        };
+        if taken > at {
+            // It may have been taken just before the interrupt, which is seen a little later.
+            let taking = |what: &What| {
+                matches!(what, What::SessionEnded { agent, call: "recv", .. }
+                    | What::Session { agent, call: TRY, .. } if *agent == life.agent)
+            };
+            let took = self.between(life.from, taken).filter(|(_, what)| taking(what)).last();
+            let sure = took.is_some_and(|(took, _)| {
+                self.stopped_at(at).is_some_and(|returned| returned < took)
+            });
+            return if sure { Serves::From(taken) } else { Serves::Unsure };
+        }
+        let since = || ops.iter().filter(|op| op.ended.is_none_or(|ended| ended > taken));
+        let ends = |op: &Op<'_>| op.is_wait() || op.is_interrupted();
+        if !since().any(|op| ends(op) && op.begun < at) {
+            return Serves::Now;
+        }
+        // Beside an operation a wait ends no work.
+        let over = since().any(|op| {
+            let alone = |at| !ops.iter().any(|op| !op.is_wait() && op.overlaps(at, at + 1));
+            let waited = op.is_wait() && op.begun > taken && alone(op.begun);
+            (waited || op.is_interrupted()) && op.ended.is_some_and(|ended| ended < at)
+        });
+        if over { Serves::Over } else { Serves::Unsure }
+    }
+
+    /// Whether the interrupt seen at `at`, if it was for one delivery, surely came at the work
+    /// that serves it.
+    pub(super) fn is_for_its_work(&self, life: &Life, of: Option<DeliveryId>, at: usize) -> bool {
+        of.is_none_or(|of| self.serves_then(life, &self.ops(life), of, at) == Serves::Now)
     }
 
     /// Whether something else than an interrupt may have ended the work of `life` before `at`: a
@@ -162,7 +253,8 @@ impl Checker<'_> {
             _ => false,
         };
         ops.iter().any(|op| {
-            let begins = !op.is_wait() && op.begun < at;
+            // A push that is refused at once begins nothing.
+            let begins = !op.is_wait() && op.call != REFUSED_PUSH && op.begun < at;
             let goes_on = op.ended.is_none_or(|ended| ended > over);
             // An operation begins some time after it is seen to.
             let begun = op.ended.is_some_and(|ended| ended < at)
@@ -212,7 +304,7 @@ impl Checker<'_> {
                         }
                         true
                     }
-                    "build_request" | "call" | "step" | "sample" => {
+                    "build_request" | "call" | "append_reply" | "step" | "sample" => {
                         !matches!(op.error, Some(Error::UnansweredToolUses(_)))
                     }
                     "dispatch" => runs_tool(),
@@ -253,10 +345,18 @@ impl Checker<'_> {
                 op.is_wait()
                     && self.at(op.begun) < self.at(it.begun)
                     && op.ended.is_none_or(|ended| self.at(ended) > self.at(it.ended))
+                    && !self.between(op.begun, it.ended).any(|(_, what)| {
+                        // Something to receive ends it too.
+                        matches!(what, What::Sending { to, .. } | What::Requesting { to, .. }
+                            if *to == life.agent)
+                    })
             };
             // Beside an operation it waits, and has work.
             let works = |op: &&Op<'_>| !op.is_wait() && op.overlaps(it.begun, it.ended);
-            let sure = ops.iter().any(|op| waits(&op)) && !ops.iter().any(|op| works(&op));
+            // A wait is over once the inbox is closed, whenever its policy learns of it.
+            let closed = self.closes(life.agent, life.phase, it.ended).next().is_some();
+            let sure =
+                !closed && ops.iter().any(|op| waits(&op)) && !ops.iter().any(|op| works(&op));
             // It was asked just before the interrupt, and again just after.
             let maybe = ops.iter().any(|op| {
                 op.is_wait()
@@ -302,24 +402,30 @@ impl Checker<'_> {
         }
     }
 
-    /// Only `call` and `step` append a reply: one if it returns, and if it fails none but the one
-    /// an interrupt cut off.
+    /// Only `call`, `append_reply` and `step` append a reply: one if it returns, and if it fails
+    /// none but the one an interrupt cut off.
     fn replies_asked(&self, life: &Life, ops: &[Op<'_>], found: &mut Found) {
-        let replies: Vec<(usize, &StopReason)> = self
+        let replies: Vec<(usize, &StopReason, bool)> = self
             .appends_of(life)
             .flat_map(|(at, append)| append.events.iter().map(move |event| (at, &**event)))
             .filter_map(|(at, event)| match event {
-                Event::MessageAppended(m) => m.stop.as_ref().map(|stop| (at, stop)),
+                Event::MessageAppended(m) => {
+                    m.stop.as_ref().map(|stop| (at, stop, is_elsewhere(&m.message)))
+                }
                 _ => None,
             })
             .collect();
-        let calls = || ops.iter().filter(|op| matches!(op.call, "call" | "step"));
+        let calls = || ops.iter().filter(|op| matches!(op.call, "call" | "append_reply" | "step"));
         let within = |op: &Op<'_>, at: usize| {
             // The reply of a dropped call may be journaled until the next operation goes on.
             let next = || {
-                let after = ops
-                    .iter()
-                    .filter(|next| !next.is_wait() && next.begun > op.begun && !next.dropped);
+                // A push that is refused at once begins none.
+                let after = ops.iter().filter(|next| {
+                    !next.is_wait()
+                        && next.begun > op.begun
+                        && !next.dropped
+                        && next.call != REFUSED_PUSH
+                });
                 after.filter_map(|next| next.ended).min()
             };
             let end = if op.dropped { next() } else { op.ended };
@@ -327,7 +433,7 @@ impl Checker<'_> {
         };
         let name = self.name(life.agent);
         let fails = life.failure.unwrap_or(usize::MAX);
-        for (at, stop) in replies.iter().filter(|(at, _)| *at < fails) {
+        for (at, stop, _) in replies.iter().filter(|(at, ..)| *at < fails) {
             if !calls().any(|op| within(op, *at)) {
                 let detail =
                     format!("{name}: append #{at} holds a reply, {stop:?}, no call asked for");
@@ -336,14 +442,19 @@ impl Checker<'_> {
         }
         for op in calls().filter(|op| !op.dropped) {
             let Some(ended) = op.ended.filter(|ended| *ended < fails) else { continue };
-            let mut mine = replies.iter().filter(|(at, _)| within(op, *at));
+            // The one a dropped call left may be journaled at the start of the next.
+            let elsewhere = op.call == "append_reply";
+            let mut mine = replies.iter().filter(|(at, _, of)| within(op, *at) && *of == elsewhere);
             let good = match op.error {
                 None => {
-                    mine.clone().count() == 1 && mine.all(|(_, s)| **s != StopReason::Interrupted)
+                    mine.clone().count() == 1
+                        && mine.all(|(_, s, _)| **s != StopReason::Interrupted)
                 }
-                Some(Error::Interrupted) => mine.count() <= 1,
+                Some(Error::Interrupted) => mine.count() <= usize::from(!elsewhere),
                 // The dispatch of a step can fail once its reply is there.
-                Some(_) if op.call == "step" => mine.all(|(_, s)| **s != StopReason::Interrupted),
+                Some(_) if op.call == "step" => {
+                    mine.all(|(_, s, _)| **s != StopReason::Interrupted)
+                }
                 Some(_) => mine.next().is_none(),
             };
             if !good {
@@ -352,7 +463,7 @@ impl Checker<'_> {
                     op.call,
                     op.begun,
                     op.error,
-                    replies.iter().filter(|(at, _)| within(op, *at)).collect::<Vec<_>>()
+                    replies.iter().filter(|(at, ..)| within(op, *at)).collect::<Vec<_>>()
                 );
                 found.push(("reply-unasked", detail));
             }
@@ -463,7 +574,7 @@ impl Checker<'_> {
                 let mut earlier = interrupts.iter().filter(|it| it.begun < at);
                 let of = match &note {
                     Some(note) => earlier.find(|it| it.note.as_ref() == Some(note)),
-                    None => earlier.clone().find(|it| it.note.is_none()),
+                    None => earlier.clone().find(|it| it.note.is_none() && !it.late),
                 };
                 match of {
                     None if earlier.next().is_none() && note.is_none() => {}
@@ -476,6 +587,14 @@ impl Checker<'_> {
                         let detail =
                             format!("{name}: no interrupt before append #{at} had note {note:?}");
                         found.push(("note", detail));
+                    }
+                    Some(of) if of.late => {
+                        let detail = format!(
+                            "{name}: append #{at} holds the note of the interrupt at #{}, whose \
+                             work was over",
+                            of.begun
+                        );
+                        found.push(("of-ended-work", detail));
                     }
                     Some(of) if note.is_some() => {
                         if used.contains(&of.begun) {

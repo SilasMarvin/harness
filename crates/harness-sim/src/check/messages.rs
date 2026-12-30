@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use harness_core::AgentId;
+use harness_core::DeliveryId;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Lifetime;
@@ -14,7 +15,7 @@ use super::Life;
 use crate::plan::Fault;
 use crate::plan::Io;
 use crate::plan::Micros;
-use crate::policy::WAIT;
+use crate::policy::TRY;
 use crate::sched::End;
 use crate::world::Outcome;
 use crate::world::Stopping;
@@ -33,6 +34,8 @@ struct Message<'a> {
     queued: Option<bool>,
     request: Option<Request<'a>>,
     taken: Option<usize>,
+    /// What the send returned.
+    id: Option<DeliveryId>,
 }
 
 struct Request<'a> {
@@ -73,6 +76,7 @@ impl Checker<'_> {
         self.closed_inboxes(&messages, &mut found);
         self.delays(&messages, &mut found);
         self.closed_early(&messages, &mut found);
+        self.looks(&messages, &mut found);
         let found = found.into_iter().map(|(tag, detail)| ("message", tag, detail));
         let mut found: Vec<_> = found.collect();
         for (token, message) in messages.iter().filter(|(_, message)| message.request.is_some()) {
@@ -110,12 +114,14 @@ impl Checker<'_> {
                         queued: None,
                         request,
                         taken: None,
+                        id: None,
                     };
                     messages.insert(token, message);
                 }
-                What::Sent { token, ok } => {
+                What::Sent { token, id } => {
                     if let Some(message) = messages.get_mut(token.as_str()) {
-                        (message.ended, message.queued) = (Some(i), Some(*ok));
+                        (message.ended, message.queued) = (Some(i), Some(id.is_some()));
+                        message.id = *id;
                     }
                 }
                 What::Answered { token, result } => {
@@ -148,7 +154,7 @@ impl Checker<'_> {
     fn takes(&self, messages: &Messages<'_>, found: &mut Vec<(String, String)>) {
         let mut taken = BTreeSet::new();
         for (i, seen) in self.w.seen.iter().enumerate() {
-            let What::Took { agent, token, from, request, withdrawn } = &seen.what else {
+            let What::Took { agent, token, from, request, withdrawn, id } = &seen.what else {
                 continue;
             };
             let name = self.name(*agent);
@@ -162,6 +168,10 @@ impl Checker<'_> {
             }
             if message.to != *agent || message.queued == Some(false) {
                 wrong("unsent", format!("{name} received {token}, which was not accepted for it"));
+            }
+            if message.id.is_some_and(|sent| sent != *id) {
+                let detail = format!("{name} received {token} as {}", self.w.token(*id));
+                wrong("id", detail);
             }
             if message.from != *from || message.request.is_some() != *request {
                 let detail = format!(
@@ -367,11 +377,21 @@ impl Checker<'_> {
                 What::EndpointClosed { runtime } => left(&|message| {
                     message.runtime == *runtime && self.name(message.to) == "clients"
                 }),
-                What::SessionEnded { agent, call: "recv" | WAIT, error: Some(Error::Closed) } => {
-                    let Some(life) = self.life_of(*agent, i).filter(|life| self.is_sound(life))
-                    else {
+                What::SessionEnded {
+                    agent,
+                    call: "recv" | TRY,
+                    error: Some(Error::Closed),
+                    ..
+                }
+                | What::Awaited { agent, result: Outcome::Err(Error::Closed), .. } => {
+                    let life = self.life_of(*agent, i).filter(|life| {
+                        self.is_sound(life) && life.ended.is_none_or(|ended| ended > i)
+                    });
+                    let Some(life) = life else { continue };
+                    if matches!(&seen.what, What::Awaited { run, .. } if Some(*run) != life.started)
+                    {
                         continue;
-                    };
+                    }
                     left(&|message| {
                         (message.to, message.runtime) == (*agent, life.runtime)
                             && message.begun > self.has_inbox_from(life)
@@ -386,6 +406,55 @@ impl Checker<'_> {
                 );
                 found.push(("closed-early".into(), detail));
             }
+        }
+    }
+
+    /// Whoever waits for a delivery is told of one only when there is one, and whoever tries to
+    /// take one is not told that there is none when there is.
+    fn looks(&self, messages: &Messages<'_>, found: &mut Vec<(String, String)>) {
+        for (i, seen) in self.w.seen.iter().enumerate() {
+            let (agent, begun) = match &seen.what {
+                What::Awaited { agent, wait, result: Outcome::Ok(()), .. } => {
+                    let begun = self.between(0, i).find_map(|(at, what)| {
+                        matches!(what, What::Awaiting { wait: w, .. } if w == wait).then_some(at)
+                    });
+                    (*agent, begun)
+                }
+                What::Tried { agent, took: false } => (*agent, None),
+                _ => continue,
+            };
+            let Some(life) = self.life_of(agent, i).filter(|life| self.is_sound(life)) else {
+                continue;
+            };
+            let mut mine = messages.values().filter(|message| {
+                (message.to, message.runtime, message.phase) == (agent, life.runtime, life.phase)
+                    && message.begun < i
+            });
+            let detail = match begun {
+                Some(begun) => {
+                    let there = mine.any(|message| {
+                        message.queued != Some(false)
+                            && message.taken.is_none_or(|taken| taken > begun)
+                    });
+                    if there {
+                        continue;
+                    }
+                    format!("{} was told at #{i} of a delivery nobody sent", self.name(agent))
+                }
+                None => {
+                    let missed = mine.find(|message| {
+                        let sent = message.request.is_none() || self.at(message.begun) < seen.at;
+                        sent && message.waits(i) && message.begun > self.has_inbox_from(life)
+                    });
+                    let Some(missed) = missed else { continue };
+                    format!(
+                        "{} was told at #{i} that nothing is there, and #{} was",
+                        self.name(agent),
+                        missed.begun
+                    )
+                }
+            };
+            found.push(("looks".into(), detail));
         }
     }
 
@@ -455,15 +524,16 @@ impl Checker<'_> {
             if !self.is_moves(life.agent) && (slow_load || !reads_inbox) {
                 continue;
             }
-            let mut waiting = 0;
+            let (mut waiting, mut peeking) = (0, BTreeSet::new());
             let mut busy = Busy::default();
             for (i, what) in self.between(started, ended) {
                 if self.at(i) > self.at(i - 1) {
-                    let waits = match self.is_moves(life.agent) {
+                    let receives = match self.is_moves(life.agent) {
                         // It may first journal an interrupt it reports.
                         true => waiting > 0 && busy.has_no_append(),
                         false => busy.is_idle() && !self.has_children(life, i),
                     };
+                    let waits = receives || !peeking.is_empty();
                     let left = messages.iter().find(|(_, message)| {
                         (message.to, message.runtime) == (life.agent, life.runtime)
                             && message.begun > self.has_inbox_from(life)
@@ -479,11 +549,18 @@ impl Checker<'_> {
                     }
                 }
                 match what {
-                    What::Session { agent, call: "recv" | WAIT } if *agent == life.agent => {
-                        waiting += 1;
+                    What::Awaiting { run, own, wait, .. } if *run == started => match own {
+                        true => waiting += 1,
+                        false => _ = peeking.insert(*wait),
+                    },
+                    What::Awaited { run, wait, .. } if *run == started => {
+                        waiting -= i32::from(!peeking.remove(wait));
                     }
-                    What::SessionEnded { agent, call: "recv" | WAIT, .. }
-                    | What::SessionDropped { agent, call: "recv" | WAIT }
+                    What::Session { agent, call: "recv", .. } if *agent == life.agent => {
+                        waiting += 1
+                    }
+                    What::SessionEnded { agent, call: "recv", .. }
+                    | What::SessionDropped { agent, call: "recv", .. }
                         if *agent == life.agent =>
                     {
                         waiting -= 1;

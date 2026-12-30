@@ -11,11 +11,13 @@ use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentId;
 use harness_core::Block;
+use harness_core::Content;
 use harness_core::Cx;
 use harness_core::Delivery;
 use harness_core::Delta;
 use harness_core::DynTool;
 use harness_core::Error;
+use harness_core::Json;
 use harness_core::Message;
 use harness_core::ModelRequest;
 use harness_core::Outcome;
@@ -59,6 +61,7 @@ use crate::plan::Fault;
 use crate::plan::Io;
 use crate::plan::Micros;
 use crate::plan::PolicyPlan;
+use crate::plan::Reply;
 use crate::plan::Seed;
 use crate::plan::Stop;
 use crate::plan::ToolName;
@@ -89,6 +92,9 @@ pub fn agent(
         .tool(Arc::new(SimTool::new(world.clone(), runtime, "finish")))
         .layer_context(layer.clone())
         .layer_model(layer);
+    if plan.keeps_parked {
+        agent = agent.keep_parked_calls();
+    }
     if let Some(version) = instructions {
         agent = agent.instructions(self::instructions(version).text());
     }
@@ -160,8 +166,14 @@ pub fn seed(world: &World, seed: Seed) -> Vec<Arc<Message>> {
         Seed::Exchange => vec![user(), call("seeded"), result("seeded"), user()],
         Seed::OpenCall => vec![call("seeded"), user()],
         Seed::OrphanResult => vec![result("seeded"), user()],
+        Seed::TooDeep => vec![deep_message()],
     };
     messages.into_iter().map(Arc::new).collect()
+}
+
+/// A user message that nests too deep to be kept.
+pub fn deep_message() -> Message {
+    Message::new(Role::User, vec![Json { value: rules::too_deep() }.into()])
 }
 
 struct SimProvider {
@@ -207,36 +219,51 @@ impl SimProvider {
             }
             _ => {}
         }
-        let text = match reply.stop {
-            Stop::Unusable => format!("not a number: {answer}"),
-            _ => answer.to_string(),
+        let id = |i| match fault {
+            Some(Fault::SameIds) => format!("t{number}"),
+            _ if plan.ids_per_reply => format!("t{i}"),
+            _ => format!("t{number}.{i}"),
         };
-        let mut content = text_content(text);
-        for (i, call) in reply.calls.iter().enumerate() {
-            let id = match fault {
-                Some(Fault::SameIds) => format!("t{number}"),
-                _ if plan.ids_per_reply => format!("t{i}"),
-                _ => format!("t{number}.{i}"),
-            };
-            let name = match call.tool {
-                ToolName::Act => "act",
-                ToolName::Finish => "finish",
-                ToolName::Missing => "missing",
-            };
-            let input = serde_json::to_value(call).expect("a call is JSON");
-            content.push(ToolUse { id, name: name.into(), input }.into());
+        let (mut content, stop, usage) = answered(&reply, answer, id);
+        if let Some(Fault::TooDeep) = fault {
+            let input = rules::too_deep();
+            content.push(ToolUse { id: "deep".into(), name: "act".into(), input }.into());
         }
-        let stop = match reply.stop {
-            Stop::MaxTokens => StopReason::MaxTokens,
-            Stop::Pause => StopReason::Pause,
-            Stop::Refusal => StopReason::Refusal,
-            Stop::Usual | Stop::Unusable if !reply.calls.is_empty() => StopReason::ToolUse,
-            Stop::Usual | Stop::Unusable => StopReason::EndTurn,
-        };
-        let usage = Usage { input_tokens: answer, output_tokens: 1, ..Usage::default() };
         pieces.push(Piece::Event(ProviderEvent::Done { content, stop, usage }));
         pieces
     }
+}
+
+/// What a model answers with `reply`: its content, why it stopped and what it used. The text and
+/// the usage hold `number`, and the tool uses the ids that `id` gives them.
+pub fn answered(
+    reply: &Reply,
+    number: u64,
+    id: impl Fn(usize) -> String,
+) -> (Content, StopReason, Usage) {
+    let text = match reply.stop {
+        Stop::Unusable => format!("not a number: {number}"),
+        _ => number.to_string(),
+    };
+    let mut content = text_content(text);
+    for (i, call) in reply.calls.iter().enumerate() {
+        let name = match call.tool {
+            ToolName::Act => "act",
+            ToolName::Finish => "finish",
+            ToolName::Missing => "missing",
+        };
+        let input = serde_json::to_value(call).expect("a call is JSON");
+        content.push(ToolUse { id: id(i), name: name.into(), input }.into());
+    }
+    let stop = match reply.stop {
+        Stop::MaxTokens => StopReason::MaxTokens,
+        Stop::Pause => StopReason::Pause,
+        Stop::Refusal => StopReason::Refusal,
+        Stop::Usual | Stop::Unusable if !reply.calls.is_empty() => StopReason::ToolUse,
+        Stop::Usual | Stop::Unusable => StopReason::EndTurn,
+    };
+    let usage = Usage { input_tokens: number, output_tokens: 1, ..Usage::default() };
+    (content, stop, usage)
 }
 
 impl Provider for SimProvider {
@@ -439,6 +466,10 @@ impl DynTool for SimTool {
             _ => actor.all(&acts).await.is_ok(),
         };
         world.end(fault, runtime, Some(agent)).await;
+        if let Some(Fault::TooDeep) = fault {
+            calling.result = Some(Err("the tool's result nests more than 127 levels deep".into()));
+            return Ok(ToolValue::Json(rules::too_deep()));
+        }
         let text = format!("result {call}");
         if done {
             calling.result = Some(Ok(text.clone()));

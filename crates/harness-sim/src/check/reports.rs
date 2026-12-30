@@ -14,11 +14,12 @@ use serde_json::Value;
 use super::Append;
 use super::Checker;
 use super::Life;
+use super::is_elsewhere;
 use super::replay;
 use super::texts;
 use crate::plan::Fault;
 use crate::plan::Io;
-use crate::policy::WAIT;
+use crate::policy::TRY;
 use crate::sched::End;
 use crate::world::SMALL;
 use crate::world::Stopping;
@@ -196,7 +197,7 @@ impl Checker<'_> {
         for (i, what) in self.between(life.from, end) {
             let goes_on = match what {
                 // None of these waits for what else the session writes.
-                What::SessionEnded { call: "recv" | "sample" | WAIT, .. } => false,
+                What::SessionEnded { call: "recv" | "sample" | TRY, .. } => false,
                 What::ContextUpdate { agent }
                 | What::ModelCall { agent, .. }
                 | What::SessionEnded { agent, error: None, .. } => *agent == life.agent,
@@ -251,6 +252,20 @@ impl Checker<'_> {
             return;
         }
         let name = self.name(life.agent);
+        // A run of a call that stops while it is parked and stays open is not reported to end.
+        let calls = self.tool_calls();
+        let left = |id: &str| {
+            let is_parked = |at| self.kept_parked(life.agent, at).contains(id);
+            // Another run of it starts once that it is parked is journaled, or none does.
+            let starts = calls.values().filter(|tool| {
+                (tool.agent, tool.id, tool.invoked) == (life.agent, Some(id), false)
+                    && tool.begun > life.started.unwrap_or(life.from)
+                    && is_parked(tool.begun)
+            });
+            let first = life.started.is_some_and(is_parked);
+            starts.count().saturating_sub(usize::from(first))
+                + usize::from(life.finish.is_some_and(is_parked))
+        };
         let mut models: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
         let mut tools: BTreeMap<&str, (usize, usize, bool)> = BTreeMap::new();
         for (_, event) in self.yielded(life) {
@@ -281,7 +296,7 @@ impl Checker<'_> {
             // A call stopped before it starts is only reported to end, and one whose result cannot
             // be journaled only to start.
             let failed = !invoked && life.failure.is_some();
-            if ends < starts && !failed || invoked && ends > starts {
+            if ends < starts && !failed && starts - ends > left(id) || invoked && ends > starts {
                 let detail =
                     format!("{name}: tool call {id} starts {starts} times and ends {ends}");
                 found.push(("tool-call-ends", String::new(), detail));
@@ -536,6 +551,16 @@ impl Checker<'_> {
         }
     }
 
+    /// Whether a cancel, rather than a shutdown or an interrupt, may have stopped `life` before
+    /// `at`.
+    pub(super) fn is_cancelled(&self, life: &Life, at: usize) -> bool {
+        self.stops(life, at).iter().any(|(_, _, stop)| matches!(stop, Stopping::Cancel(_)))
+            || self.belonging_to(life).into_iter().any(|over| {
+                self.call_ended(over, at)
+                    || over.agent != life.agent && over.ended.is_some_and(|ended| ended < at)
+            })
+    }
+
     /// Whether any runtime of `phase` had been told to shut down before `at`.
     pub(super) fn is_going_down(&self, runtime: usize, phase: usize, at: usize) -> bool {
         self.shutting_down(runtime, phase).is_some_and(|down| down < at)
@@ -593,16 +618,18 @@ impl Checker<'_> {
         }
     }
 
-    /// The completions of model calls `life` was told by `at` that it had journaled.
+    /// What the model calls, and the replies of calls made elsewhere, used that `life` was told by
+    /// `at` that it had journaled.
     pub(super) fn completed(
         &self,
         life: &Life,
         at: usize,
-    ) -> impl Iterator<Item = &harness_core::event::ModelCallCompleted> {
+    ) -> impl Iterator<Item = harness_core::Usage> {
         let told = move |(_, append): &(usize, &Append)| matches!(append.done, Some((done, true)) if done < at);
         self.appends_of(life).filter(told).flat_map(|(_, append)| {
             append.events.iter().filter_map(|event| match &**event {
-                Event::ModelCallCompleted(completed) => Some(completed),
+                Event::ModelCallCompleted(completed) => Some(completed.usage),
+                Event::MessageAppended(m) if is_elsewhere(&m.message) => m.usage,
                 _ => None,
             })
         })

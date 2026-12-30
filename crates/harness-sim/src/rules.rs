@@ -6,7 +6,10 @@ use harness_core::Block;
 use harness_core::Message;
 use harness_core::Role;
 use harness_core::ToolResult;
+use harness_core::depth::MAX_DEPTH;
+use harness_core::depth::fits;
 use harness_testing::check_tool_pairing;
+use serde_json::Value;
 
 /// How a message breaks a rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -75,6 +78,20 @@ fn breach(before: &[Arc<Message>], message: &Message) -> Breach {
         Role::Assistant => Breach::SameId,
         _ => Breach::CallElsewhere,
     }
+}
+
+/// A value that nests deeper than any core keeps.
+pub fn too_deep() -> Value {
+    (0..MAX_DEPTH + 10).fold(Value::Null, |inside, _| Value::Array(vec![inside]))
+}
+
+/// Whether `message` holds such a value.
+pub fn is_too_deep(message: &Message) -> bool {
+    message.content.iter().any(|block| match block {
+        Block::Json(json) => !fits(&json.value, MAX_DEPTH),
+        Block::ToolUse(call) => !fits(&call.input, MAX_DEPTH),
+        _ => false,
+    })
 }
 
 /// `history` with its older part replaced by a summary, as a context middleware compacts it: cut

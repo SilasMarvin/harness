@@ -18,12 +18,13 @@ use serde_json::Value;
 use super::Append;
 use super::Checker;
 use super::Life;
+use super::is_elsewhere;
 use super::messages::Busy;
 use super::replay;
 use super::texts;
 use crate::plan::Fault;
 use crate::plan::Io;
-use crate::policy::WAIT;
+use crate::policy::TRY;
 use crate::world::Stopping;
 use crate::world::What;
 
@@ -138,7 +139,7 @@ impl Checker<'_> {
     /// `life` before `at`.
     pub(super) fn may_stop(&self, life: &Life, at: usize) -> bool {
         let interrupted = self.between(life.from, at).any(|(_, what)| match what {
-            What::Stopping { stop: Stopping::Interrupt(agent, _), .. }
+            What::Stopping { stop: Stopping::Interrupt(agent, ..), .. }
             | What::SessionDropped { agent, .. } => *agent == life.agent,
             _ => false,
         });
@@ -190,7 +191,7 @@ impl Checker<'_> {
                         && tool.ended.is_none_or(|ended| ended >= i)
                 });
                 let free = !invokes && !self.has_children(life, i);
-                if free && over > answered {
+                if free && over > answered + self.kept_parked(life.agent, i).len() {
                     let detail = format!("{name}: at #{i} a call has ended and has no result");
                     found.push(("tool", "held", detail));
                     return;
@@ -232,6 +233,14 @@ impl Checker<'_> {
                 }
                 What::ToolEnded { call, .. } if open.remove(call) => over += 1,
                 What::ToolStarted { agent, call, invoked: false, .. } if *agent == life.agent => {
+                    let tool = &tools[call];
+                    let id = tool.id.unwrap_or_default();
+                    // One that a dropped dispatch left parked runs again, for the run that ended.
+                    let running = open.iter().any(|call: &u64| tools[call].id == tool.id);
+                    let again = !running && self.kept_parked(life.agent, i).contains(id);
+                    if again && over > 0 {
+                        (begun, over) = (begun - 1, over - 1);
+                    }
                     open.insert(*call);
                     begun += 1;
                     if open.len() > at_once {
@@ -239,8 +248,6 @@ impl Checker<'_> {
                             format!("{name}: {} calls run at #{i}, of {at_once}", open.len());
                         found.push(("tool", "too-many", detail));
                     }
-                    let tool = &tools[call];
-                    let id = tool.id.unwrap_or_default();
                     let reply = self.replies(life, i).next();
                     let Some(reply) = reply.filter(|reply| reply.uses(id).next().is_some()) else {
                         let detail = format!("{name}: call {call} answers no tool use");
@@ -249,7 +256,7 @@ impl Checker<'_> {
                     };
                     let append = reply.append.map(|append| append.seen);
                     let runs = runs.entry((append, id)).or_default();
-                    *runs += 1;
+                    *runs = if again { 1 } else { *runs + 1 };
                     if *runs > reply.uses(id).count() {
                         let detail = format!("{name}: call {call} runs tool use {id} again");
                         found.push(("tool", "twice", detail));
@@ -342,14 +349,23 @@ impl Checker<'_> {
 
     /// Whether the policy of `life` dropped the call or the dispatch of its latest reply before
     /// `at`.
-    fn drops_since_reply(&self, life: &Life, at: usize) -> bool {
-        let asked = self.between(life.from, at).filter(|(_, what)| {
-            matches!(what, What::Session { agent, call: "call" | "step" } if *agent == life.agent)
+    pub(super) fn drops_since_reply(&self, life: &Life, at: usize) -> bool {
+        let reply = self.replies(life, at).next();
+        let elsewhere = reply.as_ref().is_some_and(|reply| is_elsewhere(reply.message));
+        let made = reply.and_then(|reply| reply.append).map_or(life.from, |append| append.seen);
+        let asked = self.between(life.from, made).filter(|(_, what)| match what {
+            What::Session { agent, call, .. } if *agent == life.agent => match *call {
+                "call" | "step" => !elsewhere,
+                "append_reply" => elsewhere,
+                _ => false,
+            },
+            _ => false,
         });
         let asked = asked.last().map_or(life.from, |(asked, _)| asked);
         self.between(asked, at).any(|(_, what)| {
-            matches!(what, What::SessionDropped { agent, call: "call" | "step" | "dispatch" }
-                if *agent == life.agent)
+            matches!(what, What::SessionDropped {
+                agent,
+                call: "call" | "append_reply" | "step" | "dispatch", .. } if *agent == life.agent)
         })
     }
 
@@ -375,6 +391,10 @@ impl Checker<'_> {
                     }
                     Some(stop) => {
                         let good = match next {
+                            Some(Event::ModelCallCompleted(_)) if is_elsewhere(&m.message) => false,
+                            _ if is_elsewhere(&m.message) => {
+                                m.usage.map(|usage| usage.input_tokens) == self.used(m)
+                            }
                             Some(Event::ModelCallCompleted(completed)) => {
                                 completed.turn == Some(turn + 1)
                                     && completed.stop == *stop
@@ -403,7 +423,7 @@ impl Checker<'_> {
             for event in &append.events {
                 let Event::ContextCheckpoint(checkpoint) = &**event else { continue };
                 let last_call = self.between(life.from, at).filter_map(|(_, what)| match what {
-                    What::Session { agent, call } if *agent == life.agent && *call != WAIT => {
+                    What::Session { agent, call, .. } if *agent == life.agent && *call != TRY => {
                         Some(*call)
                     }
                     _ => None,
@@ -434,7 +454,7 @@ impl Checker<'_> {
         let end = life.ended.unwrap_or(life.to).max(life.from);
         let mut returned = 0;
         for (i, what) in self.between(life.from, end) {
-            if !matches!(what, What::SessionEnded { agent, call: "sample", error: None }
+            if !matches!(what, What::SessionEnded { agent, call: "sample", error: None, .. }
                 if *agent == life.agent)
             {
                 continue;
@@ -461,7 +481,7 @@ impl Checker<'_> {
     /// call have finished.
     fn invocations(&self, tools: &Tools<'_>, found: &mut Found) {
         for (i, seen) in self.w.seen.iter().enumerate() {
-            let What::Invoked { agent, result } = &seen.what else { continue };
+            let What::Invoked { agent, run, result } = &seen.what else { continue };
             let (Ok(text) | Err(text)) = result;
             let name = self.name(*agent);
             let number = text.strip_prefix("result ").and_then(|n| n.parse::<u64>().ok());
@@ -473,10 +493,15 @@ impl Checker<'_> {
                 None if text.starts_with("tool panicked: sim: ") => {
                     tools.values().filter(invoked).any(|tool| matches!(tool.result, Some(Err(_))))
                 }
+                None if text.ends_with(" levels deep") => {
+                    tools.values().filter(invoked).any(|tool| tool.result == Some(result))
+                }
                 None => {
                     let life = self.life_of(*agent, i);
                     // What a policy leaves in the background is stopped once the policy ends.
-                    let over = |life: &Life| life.ended.is_some_and(|ended| ended < i);
+                    let over = |life: &Life| {
+                        life.started != Some(*run) || life.ended.is_some_and(|ended| ended < i)
+                    };
                     text == "cancelled"
                         && life.is_none_or(|life| {
                             !self.is_sound(life)
@@ -596,8 +621,11 @@ impl Checker<'_> {
                 let stops = match stop {
                     Stopping::Shutdown | Stopping::DropHarness => true,
                     Stopping::Cancel(agent) => over.iter().any(|life| life.agent == *agent),
-                    Stopping::Interrupt(agent, _) => {
-                        *agent == life.agent && !invoked && self.found_work(*at)
+                    Stopping::Interrupt(agent, _, of) => {
+                        *agent == life.agent
+                            && !invoked
+                            && self.found_work(*at)
+                            && self.is_for_its_work(life, *of, *at)
                     }
                     Stopping::CloseInbox(_) => false,
                 };
@@ -627,7 +655,13 @@ impl Checker<'_> {
     }
 
     /// A call an earlier run left open is answered with what its tool recovers.
-    pub(super) fn recovered(&self, life: &Life, before: &[Arc<Message>], found: &mut Found) {
+    pub(super) fn recovered(
+        &self,
+        life: &Life,
+        before: &[Arc<Message>],
+        kept: &BTreeSet<String>,
+        found: &mut Found,
+    ) {
         let Some(results) = self.appends[&life.from].events.iter().find_map(|e| match &**e {
             Event::MessageAppended(m) if m.message.role == Role::Tool => Some(&m.message),
             _ => None,
@@ -640,6 +674,15 @@ impl Checker<'_> {
         let panicked = self.fired(life.agent, Io::Recover, &[Fault::Panic], life.asked..life.to);
         for result in results.content.iter().filter_map(|b| b.as_tool_result()) {
             let text = render_text(&result.content);
+            if kept.contains(&result.id) {
+                let detail = format!(
+                    "{}: the resume at #{} answers {}, which stays parked",
+                    self.name(life.agent),
+                    life.from,
+                    result.id
+                );
+                found.push(("park", "answered", detail));
+            }
             let mut uses = asked.tool_uses().into_iter().filter(|u| u.id == result.id);
             let Some(tool_use) = uses.next() else { continue };
             let recovers = TOOLS.contains(&&*tool_use.name)

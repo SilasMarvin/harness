@@ -67,6 +67,9 @@ pub struct AgentPlan {
     /// What model middleware does before each call.
     #[serde(default)]
     pub in_model: Vec<Act>,
+    /// Its calls may park, and the parked ones stay open when it stops.
+    #[serde(default)]
+    pub keeps_parked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -94,6 +97,8 @@ pub enum Seed {
     OpenCall,
     /// Starts with a result that answers no tool use.
     OrphanResult,
+    /// Holds a value that nests too deep to be kept.
+    TooDeep,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -153,6 +158,8 @@ pub enum Note {
     Text,
     /// Holds a tool use.
     Call,
+    /// Holds a value that nests too deep to be kept.
+    TooDeep,
 }
 
 /// Something a client, a tool, a middleware or a policy does. One that makes no sense for whoever
@@ -162,6 +169,17 @@ pub enum Act {
     Wait(Micros),
     Record,
     Emit,
+    /// Records an event that nests too deep to be kept, and emits it.
+    RecordTooDeep,
+    /// Waits this long by `Cx::sleep`.
+    Sleep(Micros),
+    /// Waits this long for a delivery through the `Cx`, taking none.
+    AwaitDelivery(Micros),
+    /// Does these acts, dropped after `give_up`, with the tool call parked.
+    Park {
+        acts: Vec<Act>,
+        give_up: Option<Micros>,
+    },
     Send(To),
     /// Waits for the reply this long, or as long as the recipient runs.
     Request {
@@ -170,6 +188,12 @@ pub enum Act {
     },
     Interrupt {
         to: To,
+        note: Note,
+    },
+    /// Interrupts the work that serves a delivery `to` accepted, `back` before the latest.
+    InterruptDelivery {
+        to: To,
+        back: usize,
         note: Note,
     },
     Cancel(To),
@@ -232,9 +256,14 @@ pub enum Move {
     Receive(Micros),
     /// Take a delivery if one comes in time, and discard it.
     Discard(Micros),
+    /// Take each delivery that is there already, up to this many, and append it.
+    TryReceive(usize),
     /// Wait this long for a delivery through the agent's `Cx`, taking none.
     WaitThroughCx(Micros),
+    /// Append this reply, as one of a call made elsewhere, and dispatch its tool uses.
+    AppendReply(Reply),
     PushUser,
+    PushTooDeep,
     PushOrphanResult,
     PushEmptyResults,
     /// Checkpoint the latest part of the history.
@@ -324,6 +353,8 @@ pub enum Fault {
     SameIds,
     /// Middleware returns the reply as a user message.
     OtherRole,
+    /// A reply, or the result of a tool, nests too deep to be kept.
+    TooDeep,
     Crash(Kept),
     Cancel(At),
     Interrupt(At),
@@ -366,9 +397,9 @@ impl Io {
                 Slow(5_000, 20),
             ],
             Io::Load => vec![Fail(Kept::None), Slow(100, 0), Slow(0, 100)],
-            Io::Reply => vec![Error, CutOff, NoReply, SameIds, Hang, Slow(100, 0)],
+            Io::Reply => vec![Error, CutOff, NoReply, SameIds, TooDeep, Hang, Slow(100, 0)],
             Io::Model => vec![OtherRole, Slow(20, 0)],
-            Io::Tool => vec![Panic, Error, Hang, Slow(100, 0)],
+            Io::Tool => vec![Panic, Error, TooDeep, Hang, Slow(100, 0)],
             Io::Recover => vec![Panic, Hang, Slow(100, 0)],
         }
     }
@@ -404,7 +435,7 @@ impl Rates {
 impl Plan {
     /// The plan of `seed`.
     pub fn generate(seed: u64) -> Self {
-        let mut g = Generator { rng: Rng::new(seed), agents: 0, depth: 0 };
+        let mut g = Generator { rng: Rng::new(seed), agents: 0, depth: 0, parks: false };
         g.plan(seed)
     }
 
@@ -439,7 +470,11 @@ impl Plan {
             all(&agent.in_context)
                 && all(&agent.in_model)
                 && calls.into_iter().all(|call| all(&call.acts))
-                && moves.iter().all(|m| !matches!(m, Move::Do(act) if !act.is_valid(agents)))
+                && moves.iter().all(|made| match made {
+                    Move::Do(act) => act.is_valid(agents),
+                    Move::AppendReply(reply) => reply.calls.iter().all(|call| all(&call.acts)),
+                    _ => true,
+                })
         };
         self.clients.iter().all(|acts| all(acts)) && self.agents.iter().all(agent)
     }
@@ -470,18 +505,22 @@ impl Act {
             Act::Send(to)
             | Act::Request { to, .. }
             | Act::Interrupt { to, .. }
+            | Act::InterruptDelivery { to, .. }
             | Act::Cancel(to)
             | Act::CloseInbox(to) => !matches!(to, To::Agent(agent) if *agent >= agents),
             Act::Spawn { agent, .. }
             | Act::Join { agent, .. }
             | Act::Resume { agent, .. }
             | Act::Abandon { agent } => *agent < agents,
-            Act::Invoke(acts) | Act::Background(acts) => {
+            Act::Invoke(acts) | Act::Background(acts) | Act::Park { acts, .. } => {
                 acts.iter().all(|act| act.is_valid(agents))
             }
             Act::Wait(_)
             | Act::Record
             | Act::Emit
+            | Act::RecordTooDeep
+            | Act::Sleep(_)
+            | Act::AwaitDelivery(_)
             | Act::HoldToken
             | Act::Fail
             | Act::Panic
@@ -498,6 +537,8 @@ struct Generator {
     rng: Rng,
     agents: usize,
     depth: usize,
+    /// The calls of the agent being made may park.
+    parks: bool,
 }
 
 impl Generator {
@@ -581,10 +622,14 @@ impl Generator {
                 PolicyPlan::Moves((0..n).map(|_| self.a_move()).collect())
             }
         };
+        // The policy has to dispatch the calls it finds open, and the others do not.
+        let keeps_parked = matches!(policy, PolicyPlan::Moves(_)) && self.rng.one_in(2);
+        self.parks = keeps_parked;
         let idle = matches!(policy, PolicyPlan::Service { .. } | PolicyPlan::Collaborative { .. });
         let seed = match self.rng.below(40) {
             0 => Seed::OpenCall,
             1 => Seed::OrphanResult,
+            2 if self.rng.one_in(2) => Seed::TooDeep,
             2..=4 => Seed::Exchange,
             n if n < 25 && idle => Seed::Empty,
             _ => Seed::Prompt,
@@ -600,6 +645,7 @@ impl Generator {
             compact_over: self.maybe(4, |g| 2 + g.rng.below(4)),
             in_context: self.maybe(12, |g| g.many(2, Self::tool_act)).unwrap_or_default(),
             in_model: self.maybe(12, |g| g.many(2, Self::tool_act)).unwrap_or_default(),
+            keeps_parked,
         }
     }
 
@@ -635,6 +681,7 @@ impl Generator {
 
     fn note(&mut self) -> Note {
         match self.rng.below(20) {
+            0 if self.rng.one_in(2) => Note::TooDeep,
             0 => Note::Call,
             1..=8 => Note::Text,
             _ => Note::None,
@@ -642,7 +689,7 @@ impl Generator {
     }
 
     fn a_move(&mut self) -> Move {
-        match self.rng.below(24) {
+        match self.rng.below(27) {
             0..=6 => Move::Step,
             7 | 8 => Move::StepFor(self.time()),
             9 => Move::CallThenDispatch(self.time()),
@@ -661,6 +708,15 @@ impl Generator {
             21 => Move::IgnoreInterrupts,
             23 if self.rng.one_in(2) => Move::Do(Act::Record),
             22 if self.rng.one_in(6) => Move::Panic,
+            22 if self.rng.one_in(6) => Move::PushTooDeep,
+            24 => Move::AppendReply(self.reply()),
+            25 => Move::TryReceive(1 + self.rng.below(2)),
+            // Beside whatever the policy does next.
+            26 => {
+                let mut acts = self.many(1, |g| Act::Wait(g.time()));
+                acts.extend((0..1 + self.rng.below(3)).map(|_| Act::AwaitDelivery(5_000)));
+                Move::Do(Act::Background(acts))
+            }
             _ => Move::Do(self.tool_act()),
         }
     }
@@ -677,7 +733,13 @@ impl Generator {
 
     /// An act of code that holds an agent's `Cx`.
     fn tool_act(&mut self) -> Act {
-        match self.rng.below(30) {
+        if self.parks && self.depth < 2 && self.rng.one_in(5) {
+            self.depth += 1;
+            let acts = self.many(2, Self::tool_act);
+            self.depth -= 1;
+            return Act::Park { acts, give_up: self.maybe(4, Self::time) };
+        }
+        match self.rng.below(33) {
             0..=6 => Act::Wait(self.time()),
             7 | 8 => Act::Record,
             9 => Act::Emit,
@@ -700,8 +762,19 @@ impl Generator {
             }
             27 => Act::Fail,
             28 => Act::Panic,
+            29 => self.interrupt_delivery(),
+            30 => Act::AwaitDelivery(self.time()),
+            31 => Act::Sleep(self.time()),
+            32 if self.rng.one_in(4) => Act::RecordTooDeep,
+            // Refused, as the agent does not let its calls park.
+            32 if self.rng.one_in(4) => Act::Park { acts: Vec::new(), give_up: None },
             _ => Act::Wait(self.time()),
         }
+    }
+
+    fn interrupt_delivery(&mut self) -> Act {
+        let to = To::Agent(self.rng.below(self.agents));
+        Act::InterruptDelivery { to, back: self.rng.below(3), note: self.note() }
     }
 
     /// Several things done to one agent at the same moment.
@@ -709,7 +782,8 @@ impl Generator {
         let to = To::Agent(self.rng.below(self.agents));
         let mut acts = vec![Act::Wait(self.time())];
         for _ in 0..2 + self.rng.below(3) {
-            acts.push(match self.rng.below(8) {
+            acts.push(match self.rng.below(9) {
+                8 => Act::InterruptDelivery { to, back: self.rng.below(2), note: self.note() },
                 0..=2 => Act::Send(to),
                 3 => Act::Request { to, wait: Some(self.time()) },
                 4 | 5 => Act::Interrupt { to, note: self.note() },
@@ -722,7 +796,8 @@ impl Generator {
 
     fn client_act(&mut self) -> Act {
         let agent = self.rng.below(self.agents);
-        match self.rng.below(40) {
+        match self.rng.below(42) {
+            40 | 41 => self.interrupt_delivery(),
             0..=9 => Act::Wait(self.time()),
             10..=13 => self.spawn(Lifetime::Detached),
             14..=16 => Act::Send(To::Agent(agent)),
