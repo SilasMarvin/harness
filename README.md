@@ -135,6 +135,7 @@ as they stream.
 | Crate | What it is |
 |---|---|
 | [`harness-core`](crates/harness-core) | A runtime for LLM agents, extended through traits for providers, policies, tools, middleware and journals. |
+| [`harness-kernel`](crates/harness-kernel) | One agent's history and ordering rules as a synchronous state machine without IO. Internal to harness-core. |
 | [`harness-policies`](crates/harness-policies) | Reference policies for harness-core: the Chat, StructuredOutput, Service and Collaborative control loops. |
 | [`harness-middleware`](crates/harness-middleware) | Reference middleware for harness-core: Budget, TurnLimit, Retry, Summarize, LowerBlocks and SchemaValidation. |
 | [`harness-tools`](crates/harness-tools) | Reference tools for harness-core: reading, writing and editing files, running bash, and delegating to sub-agents. |
