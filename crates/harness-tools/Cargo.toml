@@ -29,6 +29,7 @@ libc          = { workspace = true }
 
 [dev-dependencies]
 async-trait   = { workspace = true }
+hegel         = { workspace = true }
 tokio         = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "test-util", "time"] }
 harness-testing = { workspace = true }
 harness-middleware = { workspace = true }

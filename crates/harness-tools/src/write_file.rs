@@ -10,6 +10,7 @@ use serde::Serialize;
 
 use crate::BuildError;
 use crate::FileOptions;
+use crate::diff;
 use crate::error::invalid_arguments;
 use crate::filesystem;
 use crate::resolve_path;
@@ -17,13 +18,14 @@ use crate::unified_diff;
 
 fn description(options: &FileOptions) -> String {
     format!(
-        "Create or replace a UTF-8 file with the complete supplied content, of at most {}. Creates missing parent directories and replaces the file atomically, following existing symlinks. Returns the path, the UTF-8 byte count, and a unified diff from the previous contents, which is null for a new file and when the previous contents could not be read as text. External writers are not coordinated.",
+        "Create or replace a UTF-8 file with the complete supplied content, of at most {}. Creates missing parent directories and replaces the file atomically, following existing symlinks. Returns the path, the UTF-8 byte count, and a unified diff from the previous contents, which is null for a new file and when the previous contents could not be read as text, and is cut when it is long. External writers are not coordinated.",
         crate::byte_size(options.max_file_bytes),
     )
 }
 
 /// The `write_file` tool. Runs unconfined with the host process's authority.
-/// Creates missing parents and atomically replaces regular files, following symlinks.
+/// Creates missing parents and atomically replaces regular files, following symlinks. A new file
+/// gets the mode the process's umask gives, as a shell's redirection does.
 /// Existing targets must allow writing; Unix set-ID files are rejected. Replacing a file keeps
 /// its Unix owner, group and mode, but not its ACLs, extended attributes or security labels, so
 /// it may change who can access the file. Other hard links retain the old contents.
@@ -66,8 +68,8 @@ pub struct WriteFileOutput {
     /// The UTF-8 byte count written.
     pub bytes_written: usize,
     /// A unified diff from the file's previous contents to the written ones, labelled with the
-    /// `file_path` the call gave. Null for a new file, and when the previous contents were not
-    /// UTF-8 text within the file size limit.
+    /// `file_path` the call gave, cut after 64 KiB with a notice. Null for a new file, and when
+    /// the previous contents were not UTF-8 text within the file size limit.
     pub diff: Option<String>,
 }
 
@@ -100,7 +102,8 @@ impl Tool for WriteFileTool {
             Ok(WriteFileOutput {
                 path: path.display().to_string(),
                 bytes_written: content.len(),
-                diff: previous.map(|previous| unified_diff(&label, &previous, &content)),
+                diff: previous
+                    .map(|previous| diff::shown(unified_diff(&label, &previous, &content))),
             })
         })
         .await

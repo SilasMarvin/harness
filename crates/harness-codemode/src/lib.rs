@@ -234,6 +234,7 @@
 
 mod bounded;
 mod declarations;
+mod depth;
 mod error;
 mod limits;
 mod output;
@@ -316,13 +317,23 @@ impl CodeToolBuilder {
         self
     }
 
-    /// The code tool. Fails if a name is empty or longer than 128 bytes, or the tools do not form
-    /// a [`ToolSet`].
+    /// The code tool. Fails if a name is empty or longer than 128 bytes, a schema nests more than
+    /// 127 levels deep, or the tools do not form a [`ToolSet`].
     pub fn build(self) -> Result<CodeTool, BuildError> {
         check_name(&self.name)?;
-        let names = self.tools.iter().map(|tool| tool.spec().name).collect::<Vec<_>>();
-        for name in &names {
-            check_name(name)?;
+        let mut names = Vec::new();
+        for tool in &self.tools {
+            let spec = tool.spec();
+            check_name(&spec.name)?;
+            let schemas = [("input", spec.input_schema), ("output", tool.output_schema())];
+            for (which, schema) in schemas {
+                if !depth::fits(&schema, depth::MAX_DEPTH) {
+                    // Dropping it recurses as deep as it nests.
+                    std::mem::forget(schema);
+                    return Err(BuildError::DeepSchema(spec.name, which));
+                }
+            }
+            names.push(spec.name);
         }
         let description = description(&self.tools, self.vm.limits());
         let tools = ToolSet::new(self.tools).map_err(BuildError::Tools)?;

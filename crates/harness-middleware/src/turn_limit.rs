@@ -28,9 +28,10 @@ type Note = dyn Fn(u32) -> String + Send + Sync;
 
 impl TurnLimit {
     /// Allow each agent at most `max` completed turns.
-    /// [`Session::sample`](harness_core::Session::sample) calls complete no turn, so they are
-    /// not capped; bound them with
-    /// [`Budget::max_total_tokens`](crate::Budget::max_total_tokens).
+    /// [`Session::sample`](harness_core::Session::sample) calls complete no turn, so they use up
+    /// none of `max`; bound them with
+    /// [`Budget::max_total_tokens`](crate::Budget::max_total_tokens). Once an agent has completed
+    /// `max` turns, its samples fail as its other calls do.
     pub fn new(max: u32) -> Self {
         Self { max, warning: None }
     }

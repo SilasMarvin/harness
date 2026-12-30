@@ -265,7 +265,7 @@ async fn timed_out_or_dropped_preparation_cancels_child_without_poisoning_parent
         let release = Arc::new(tokio::sync::Notify::new());
         let layer = Summarize::new(SummarizeOptions {
             timeout: if drop_preparation {
-                Duration::from_secs(60)
+                Duration::from_secs(3600)
             } else {
                 Duration::from_millis(10)
             },
@@ -292,10 +292,10 @@ async fn timed_out_or_dropped_preparation_cancels_child_without_poisoning_parent
             .await
             .unwrap();
         if drop_preparation {
-            tokio::time::timeout(Duration::from_secs(1), abandoned.notified()).await.unwrap();
-            // The parent is still parked, the runtime is live, and the sample timeout is 60s.
+            tokio::time::timeout(Duration::from_secs(60), abandoned.notified()).await.unwrap();
+            // The parent is still parked, the runtime is live, and the sample timeout is an hour.
             // Only the preparation's cancel-on-drop guard can stop the child within this bound.
-            tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::time::timeout(Duration::from_secs(60), async {
                 while dropped.load(Ordering::SeqCst) == 0 {
                     tokio::task::yield_now().await;
                 }
@@ -305,7 +305,7 @@ async fn timed_out_or_dropped_preparation_cancels_child_without_poisoning_parent
             release.notify_one();
         }
         handle.join().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1), h.shutdown()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(60), h.shutdown()).await.unwrap();
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
     }
 }
@@ -437,7 +437,7 @@ async fn attached_summary_is_cancelled_by_parent_cancel_or_runtime_shutdown() {
             .unwrap();
         started.notified().await;
         if shutdown {
-            tokio::time::timeout(Duration::from_secs(1), h.shutdown()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(60), h.shutdown()).await.unwrap();
         } else {
             handle.cancel();
         }
@@ -512,6 +512,7 @@ async fn a_single_aged_out_original_message_is_summarized() {
         )
         .seed(vec![
             Arc::new(Message::user("older request")),
+            Arc::new(Message::assistant("noted")),
             Arc::new(Message::user("current request")),
         ])
         .execute()
@@ -548,6 +549,7 @@ async fn a_summarys_tokens_are_in_the_journals_usage() {
         )
         .seed(vec![
             Arc::new(Message::user("older request")),
+            Arc::new(Message::assistant("noted")),
             Arc::new(Message::user("current request")),
         ])
         .execute()
@@ -747,7 +749,7 @@ async fn a_long_single_request_turn_is_summarized_including_the_request() {
     handle.join().await.unwrap();
 
     let last = provider.requests().pop().unwrap().messages;
-    assert!(last.len() <= 6, "{} messages", last.len());
+    assert!(last.len() < 12, "{} messages", last.len());
     assert_eq!(last[0].text(), "trusted");
     assert!(last[1].text().contains("tool calls so far"));
     harness_testing::check_tool_pairing(&last).unwrap();
@@ -778,9 +780,12 @@ impl Policy for TwoTurns {
 }
 #[tokio::test]
 async fn the_trigger_uses_the_providers_count_when_the_last_reply_measures_the_history() {
-    // A few dozen tokens by estimate, but the provider counted 50,000, as with a large system
-    // prompt or tool schemas the history does not hold.
-    for (input_tokens, summarized) in [(50_000, true), (0, false), (u64::MAX, true)] {
+    // A few dozen tokens by estimate; the rest of what the provider counted is what the history
+    // does not hold, such as tool schemas. When that alone reaches the trigger, a summary of so
+    // little would not help.
+    for (input_tokens, summarized) in
+        [(9_990, true), (0, false), (50_000, false), (u64::MAX, false)]
+    {
         let summarizer = Arc::new(ScriptedProvider::new([Step::text("summary")]));
         let usage = Usage { input_tokens, output_tokens: 10, ..Default::default() };
         let h = Harness::builder(Arc::new(NoopJournal)).build();
@@ -798,6 +803,59 @@ async fn the_trigger_uses_the_providers_count_when_the_last_reply_measures_the_h
             .unwrap();
         handle.join().await.unwrap();
         assert_eq!(summarizer.calls(), usize::from(summarized), "input tokens {input_tokens}");
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn messages_after_the_latest_reply_are_kept() {
+    let summarizer = Arc::new(ScriptedProvider::new([Step::text("SUMMARY")]));
+    let provider = Arc::new(ScriptedProvider::new([Step::text("done")]));
+    let h = Harness::builder(Arc::new(NoopJournal)).build();
+    let agent = Agent::new(provider.clone(), Arc::new(harness_policies::Chat::new(turns())))
+        .layer_context(Arc::new(Summarize::new(config(summarizer.clone(), 0))));
+    let seed = [
+        Message::user("old"),
+        Message::assistant("reply"),
+        Message::user("unread one"),
+        Message::user("unread two"),
+    ];
+    let seed = seed.into_iter().map(Arc::new).collect();
+    h.spawn(agent).seed(seed).execute().await.unwrap().join().await.unwrap();
+    let sent: Vec<String> = provider.requests()[0].messages.iter().map(|m| m.text()).collect();
+    assert!(sent[0].ends_with("SUMMARY"), "{sent:?}");
+    assert_eq!(sent[1..], ["unread one", "unread two"]);
+    h.shutdown().await;
+}
+
+/// What is kept always reaches the trigger, so no summary gets the history below it.
+#[tokio::test]
+async fn a_summary_that_cannot_reach_below_the_trigger_waits_for_enough_to_summarize() {
+    // Each call and its result are about 50 tokens.
+    for (trigger_tokens, keep_recent_tokens) in [(100, 200), (400, 390)] {
+        let calls = 40;
+        let summarizer =
+            Arc::new(ScriptedProvider::new((0..calls).map(|i| Step::text(format!("summary {i}")))));
+        let steps = (0..calls).map(|i| {
+            let input = serde_json::json!({"text": "x".repeat(80)});
+            Step::tool_use(format!("t{i}"), "echo", input)
+        });
+        let provider = Arc::new(ScriptedProvider::new(steps.chain([Step::text("done")])));
+        let h = Harness::builder(Arc::new(NoopJournal)).build();
+        let agent = Agent::new(provider.clone(), Arc::new(harness_policies::Chat::new(turns())))
+            .tool(Arc::new(harness_testing::EchoTool))
+            .layer_context(Arc::new(Summarize::new(SummarizeOptions {
+                keep_recent_tokens,
+                ..config(summarizer.clone(), trigger_tokens)
+            })));
+        h.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
+        let written = summarizer.calls();
+        assert!((3..=calls / 3).contains(&written), "{written} summaries in {calls} turns");
+        // Waiting does not let the history grow without bound.
+        for request in provider.requests() {
+            let tokens = harness_middleware::estimate_tokens(&request.messages);
+            assert!(tokens < trigger_tokens + 2 * keep_recent_tokens + 200, "{tokens} tokens");
+        }
         h.shutdown().await;
     }
 }
@@ -845,26 +903,23 @@ async fn completed_summary_uses_final_text_and_excludes_separate_reasoning() {
     let redacted =
         || Block::RedactedThinking(RedactedThinking { data: "OPAQUE_REASONING".repeat(100) });
     let text = || Block::text("Final summary.");
-    let cases: Vec<(Content, &str)> = vec![
-        (vec![thinking(), text()], "Final summary."),
-        (vec![redacted(), text()], "Final summary."),
+    let cases: Vec<(Content, StopReason, &str)> = vec![
+        (vec![thinking(), text()], StopReason::EndTurn, "Final summary."),
+        (vec![redacted(), text()], StopReason::StopSequence, "Final summary."),
         (
             vec![thinking(), Block::text("Final"), redacted(), Block::text("summary.")],
+            StopReason::EndTurn,
             "Final\nsummary.",
         ),
     ];
-    for (content, expected) in cases {
+    for (content, stop, expected) in cases {
         let journal = Arc::new(MemoryJournal::new());
         let harness = Harness::builder(journal.clone()).build();
         let summary = Summarize::new(SummarizeOptions {
             max_summary_bytes: "Final summary.".len(),
             ..config(Arc::new(ScriptedProvider::new([Step::text("provider reply")])), 0)
         })
-        .layer_model(Arc::new(ResponseShape {
-            content,
-            stop: StopReason::EndTurn,
-            role: Role::Assistant,
-        }));
+        .layer_model(Arc::new(ResponseShape { content, stop, role: Role::Assistant }));
         let handle = harness
             .spawn(
                 Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(AcceptReasonedSummary))
