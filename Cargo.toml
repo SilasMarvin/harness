@@ -24,6 +24,7 @@ harness-journal-sqlite = { path = "crates/harness-journal-sqlite", version = "0.
 harness-tools       = { path = "crates/harness-tools", version = "0.1.0" }
 harness-codemode    = { path = "crates/harness-codemode", version = "0.1.0" }
 harness-skills      = { path = "crates/harness-skills", version = "0.1.0" }
+harness-sim         = { path = "crates/harness-sim" }
 
 tokio         = "1.52"
 tokio-util    = { version = "0.7", features = ["rt"] }
@@ -56,6 +57,9 @@ opt-level = 3
 
 [profile.dev.package.wasmtime-internal-cranelift]
 opt-level = 3
+
+[profile.dev.package.harness-sim]
+opt-level = 1
 
 # Its tests explore millions of states.
 [profile.dev.package.harness-kernel]
