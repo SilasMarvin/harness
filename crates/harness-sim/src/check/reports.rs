@@ -314,9 +314,20 @@ impl Checker<'_> {
         let messages = |append: &Append| {
             append.events.iter().any(|event| matches!(&**event, Event::MessageAppended(_)))
         };
+        // What something else was told of an interrupt may be written between the end of a call
+        // and its return.
+        let beside = |at: usize, begun: usize, append: &Append| {
+            let is_it = |e: &Arc<Event>| matches!(&**e, Event::AgentInterrupted(_));
+            matches!(self.w.seen[at].what, What::SessionEnded { .. })
+                && self.at(begun) == self.at(at)
+                && append.events.iter().any(is_it)
+        };
         let open = |at: usize| {
             self.appends_of(life).find(|(begun, append)| {
-                *begun < at && messages(append) && append.done.is_none_or(|(done, _)| done > at)
+                *begun < at
+                    && messages(append)
+                    && append.done.is_none_or(|(done, _)| done > at)
+                    && !beside(at, *begun, append)
             })
         };
         let end = life.ended.unwrap_or(life.to).min(life.failure.unwrap_or(usize::MAX));

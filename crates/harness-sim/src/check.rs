@@ -1100,12 +1100,15 @@ impl Checker<'_> {
                         }
                         let at = |at| texts(&replay(self.records_at(life.agent, at)).history);
                         // An interrupt's note may have followed the request that it samples, or
-                        // sends though something else had the report of that interrupt.
+                        // sends though something else had the report of that interrupt. It may
+                        // be written before the request is seen to be built.
                         let noted = |built: usize| {
                             self.appends_of(life).any(|(at, append)| {
                                 let is_it =
                                     |e: &Arc<Event>| matches!(&**e, Event::AgentInterrupted(_));
-                                (built..i).contains(&at) && append.events.iter().any(is_it)
+                                at < i
+                                    && (at >= built || self.at(at) == self.at(built))
+                                    && append.events.iter().any(is_it)
                             })
                         };
                         let sampled = built.filter(|built| samples || noted(*built));

@@ -368,25 +368,22 @@ impl Checker<'_> {
             {
                 continue;
             }
-            let mut dropped = false;
+            let (mut dropped, mut left) = (false, false);
             for op in ops {
                 let Some(ended) = op.ended else { break };
                 // It may have come before that report, of an interrupt it then did not add to.
                 if op.is_interrupted() && ended > it.begun {
                     break;
                 }
-                // An operation that the policy dropped may have had the report.
-                if op.dropped && ended > it.begun {
-                    dropped = true;
-                }
-                // The write of that may be made only later.
-                if dropped && journaled(it.begun, usize::MAX) {
-                    break;
-                }
+                // An operation that the policy dropped may have had the report, and the write of
+                // that may be made only later. While its own write is in progress nobody has it.
                 if op.dropped && !op.is_wait() {
+                    dropped |= ended > it.begun && !self.writing(life, ended);
+                    left |= ended > it.begun;
                     continue;
                 }
-                if op.dropped {
+                let by = if op.is_wait() { ended } else { usize::MAX };
+                if op.dropped || dropped || left && journaled(it.begun, by) {
                     break;
                 }
                 if ended < it.ended {
@@ -425,6 +422,7 @@ impl Checker<'_> {
                 // forgets the interrupt.
                 let forgotten = ops.iter().any(|wait| {
                     wait.is_wait()
+                        && !op.is_wait()
                         && (op.begun..ended).contains(&wait.begun)
                         && self.at(wait.begun) == self.at(op.begun)
                         && !self.shows_work(life, op.begun, wait.begun)
@@ -452,6 +450,17 @@ impl Checker<'_> {
                 }
             }
         }
+    }
+
+    /// Whether a write of a message is in progress at `at`. An operation is not settled until its
+    /// own is durable; a record holds nothing up.
+    fn writing(&self, life: &Life, at: usize) -> bool {
+        let message = |e: &Arc<Event>| matches!(&**e, Event::MessageAppended(_));
+        self.appends_of(life).any(|(asked, append)| {
+            asked < at
+                && append.events.iter().any(message)
+                && append.done.is_none_or(|(done, _)| self.at(done) > self.at(at))
+        })
     }
 
     /// An operation fails with the interrupt that came while it called the model, updated the
@@ -643,7 +652,16 @@ impl Checker<'_> {
                     && wait.begun < op.begun
                     && wait.ended.is_some_and(|over| {
                         // Beside an operation it ends no work.
-                        let beside = |op: &Op<'_>| !op.is_wait() && op.overlaps(wait.begun, over);
+                        // One that was dropped is settled a little later.
+                        let beside = |op: &Op<'_>| {
+                            !op.is_wait()
+                                && (op.overlaps(wait.begun, over)
+                                    || op.dropped
+                                        && op.ended.is_some_and(|ended| {
+                                            self.at(ended) == self.at(wait.begun)
+                                                || self.writing(life, ended)
+                                        }))
+                        };
                         over < op.begun && !ops.iter().any(beside)
                     })
                     && self.closes(life.agent, life.phase, wait.begun + 1).next().is_none()
