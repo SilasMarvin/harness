@@ -895,14 +895,9 @@ impl Actor {
     fn hold_token(&self) {
         let (Some(cx), Some(call)) = (&self.cx, self.call) else { return };
         let (world, agent, token) = (self.world.clone(), cx.agent_id(), cx.cancel_token());
-        let ended = move |what: &What| match what {
-            What::ToolEnded { call: c, .. } | What::LayerEnded { call: c, .. } => *c == call,
-            _ => false,
-        };
+        let ended = world.call_ended(call);
         self.world.sim().spawn_task(async move {
-            while !world.with(|w| w.seen.iter().any(|seen| ended(&seen.what))) {
-                world.wait(10).await;
-            }
+            ended.await;
             world.wait(10).await;
             let cancelled = token.is_cancelled();
             world.saw(What::Token { agent, call, cancelled });

@@ -9,7 +9,9 @@ macro_rules! scenarios {
     };
 }
 
-const SCENARIOS: &[(&str, &str)] = scenarios![
+type Plans = &'static [(&'static str, &'static str)];
+
+const SCENARIOS: Plans = scenarios![
     "tools" "same-ids" "crash" "conversation" "sub-agents" "shutdown" "cancel" "steps"
     "dropped-step" "requests" "waiting" "layers" "compaction" "two-runtimes" "cycle" "interrupts"
     "deliveries" "invoked" "parked" "parked-stops" "interrupted-deliveries" "elsewhere" "drawn" "watching"
@@ -36,7 +38,20 @@ const SCENARIOS: &[(&str, &str)] = scenarios![
     "refused-push-after-dropped-step"
 ];
 
+/// Programs that do too much to be run in every way: one with a history of thousands of messages,
+/// and one with many tasks that wait for calls nothing ends.
+const LONG: Plans = scenarios!["long/history" "long/waits"];
+
 /// Each scenario and its name.
 pub fn scenarios() -> impl Iterator<Item = (&'static str, Plan)> {
-    SCENARIOS.iter().map(|(name, plan)| (*name, serde_json::from_str(plan).expect("a plan")))
+    read(SCENARIOS)
+}
+
+/// Each program that is run once, as it is, and its name.
+pub fn long() -> impl Iterator<Item = (&'static str, Plan)> {
+    read(LONG)
+}
+
+fn read(plans: Plans) -> impl Iterator<Item = (&'static str, Plan)> {
+    plans.iter().map(|(name, plan)| (*name, serde_json::from_str(plan).expect("a plan")))
 }

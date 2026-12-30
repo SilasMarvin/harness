@@ -94,11 +94,33 @@ struct Replayed {
     turn: u32,
     last: Option<(StopReason, Usage, bool)>,
     interrupted: bool,
-    /// The first rule its history ever broke, how that message came in, and the append it was in.
-    broken: Option<(String, usize)>,
 }
 
+/// The first rule a history ever broke, how the message that broke it came in, and the append it
+/// was in.
+type Broken = (String, usize);
+
 fn replay<'a>(records: impl IntoIterator<Item = &'a Stored>) -> Replayed {
+    replay_while(records, |_, _| true)
+}
+
+/// What `records` replay to, and the first rule the history broke on the way.
+fn judge<'a>(records: impl IntoIterator<Item = &'a Stored>) -> (Replayed, Option<Broken>) {
+    let records: Vec<&Stored> = records.into_iter().collect();
+    let mut broken = None;
+    replay_while(records.iter().copied(), |state, record| {
+        broken = state.breach(&record.event).map(|breach| (breach, record.append));
+        broken.is_none()
+    });
+    (replay(records), broken)
+}
+
+/// Replays `records` for as long as `goes_on` says so of the state after a change of the history
+/// and the record that made it.
+fn replay_while<'a>(
+    records: impl IntoIterator<Item = &'a Stored>,
+    mut goes_on: impl FnMut(&Replayed, &Stored) -> bool,
+) -> Replayed {
     let records: Vec<&Stored> = records.into_iter().collect();
     let mut state = Replayed::default();
     let mut spawned_in = None;
@@ -123,9 +145,6 @@ fn replay<'a>(records: impl IntoIterator<Item = &'a Stored>) -> Replayed {
                     }
                     _ => Source::Push,
                 };
-                if appended.stop.is_some() && message.role != Role::Assistant {
-                    state.broken.get_or_insert(("reply-role/reply".into(), record.append));
-                }
                 state.interrupted = false;
                 if message.role == Role::Assistant {
                     state.turn += 1;
@@ -138,7 +157,9 @@ fn replay<'a>(records: impl IntoIterator<Item = &'a Stored>) -> Replayed {
                 }
                 state.history.push(message.clone());
                 state.sources.push(source);
-                state.see_broken(record.append);
+                if !goes_on(&state, record) {
+                    return state;
+                }
             }
             Event::ContextCheckpoint(checkpoint) => {
                 state.turn = checkpoint.turn;
@@ -147,11 +168,8 @@ fn replay<'a>(records: impl IntoIterator<Item = &'a Stored>) -> Replayed {
                 state.interrupted = checkpoint.interrupted;
                 state.history = checkpoint.messages.clone();
                 state.sources = vec![Source::Checkpoint; state.history.len()];
-                state.see_broken(record.append);
-                let assistants = state.history.iter().filter(|m| m.role == Role::Assistant).count();
-                if assistants > state.turn as usize || rules::check(&state.history).1 > 0 {
-                    let broken = "open-or-overcounted/checkpoint".into();
-                    state.broken.get_or_insert((broken, record.append));
+                if !goes_on(&state, record) {
+                    return state;
                 }
             }
             Event::AgentInterrupted(_) => state.interrupted = true,
@@ -162,18 +180,28 @@ fn replay<'a>(records: impl IntoIterator<Item = &'a Stored>) -> Replayed {
 }
 
 impl Replayed {
-    fn see_broken(&mut self, append: usize) {
-        if self.broken.is_some() {
-            return;
+    /// The rule that its history breaks since `event` changed it, and how the message that breaks
+    /// it came in.
+    fn breach(&self, event: &Event) -> Option<String> {
+        if let Event::MessageAppended(appended) = event
+            && appended.stop.is_some()
+            && appended.message.role != Role::Assistant
+        {
+            return Some("reply-role/reply".into());
         }
-        if let (Some((at, breach)), _) = rules::check(&self.history) {
+        let (breach, open) = rules::check(&self.history);
+        if let Some((at, breach)) = breach {
             // A message before the results of a call is the fault of whoever left the call open.
             let source = match (breach, at.checked_sub(1)) {
                 (rules::Breach::BeforeResults, Some(before)) => self.sources[before],
                 _ => self.sources[at],
             };
-            self.broken = Some((format!("{}/{}", breach.name(), source.name()), append));
+            return Some(format!("{}/{}", breach.name(), source.name()));
         }
+        let assistants = || self.history.iter().filter(|m| m.role == Role::Assistant).count();
+        let is_checkpoint = matches!(event, Event::ContextCheckpoint(_));
+        (is_checkpoint && (open > 0 || assistants() > self.turn as usize))
+            .then(|| "open-or-overcounted/checkpoint".into())
     }
 }
 
@@ -275,7 +303,7 @@ struct Checker<'a> {
     ends: &'a [End],
     appends: BTreeMap<usize, Append>,
     lives: Vec<Life>,
-    replayed: BTreeMap<AgentId, Replayed>,
+    replayed: BTreeMap<AgentId, (Replayed, Option<Broken>)>,
     /// Agents that ran in two runtimes at once, which core does not promise to survive.
     shared: BTreeSet<AgentId>,
     found: Vec<Violation>,
@@ -300,7 +328,7 @@ pub fn all(
         found: Vec::new(),
     };
     for agent in w.agents() {
-        checker.replayed.insert(agent, replay(of(&w.records, agent)));
+        checker.replayed.insert(agent, judge(of(&w.records, agent)));
     }
     checker.lives = checker.find_lives();
     checker.find_shared();
@@ -388,7 +416,7 @@ impl Checker<'_> {
 
     /// The rule `agent`'s history broke first, if an append seen before `at` broke one.
     fn broken(&self, agent: AgentId, at: usize) -> Option<String> {
-        let broken = self.replayed.get(&agent)?.broken.as_ref();
+        let broken = self.replayed.get(&agent)?.1.as_ref();
         broken.filter(|(_, append)| *append < at).map(|(rule, _)| rule.clone())
     }
 
@@ -1951,7 +1979,7 @@ impl Checker<'_> {
         let mut found = Vec::new();
         for probe in probes.iter().filter(|probe| !self.shared.contains(&probe.agent)) {
             let name = self.name(probe.agent);
-            let expected = &self.replayed[&probe.agent];
+            let (expected, _) = &self.replayed[&probe.agent];
             let how = match probe.instructions {
                 None => "as it was".into(),
                 Some(new) => format!("with instructions `{new}`"),

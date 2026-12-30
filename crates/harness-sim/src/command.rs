@@ -20,6 +20,7 @@ use crate::plan::Plan;
 use crate::report::Report;
 use crate::report::report;
 use crate::report::report_here;
+use crate::scenarios::long;
 use crate::scenarios::scenarios;
 use crate::shrink::shrink;
 
@@ -86,7 +87,7 @@ fn plan(run: &str) -> Plan {
     if let Ok(seed) = run.parse() {
         return Plan::generate(seed);
     }
-    if let Some((_, plan)) = scenarios().find(|(name, _)| *name == run) {
+    if let Some((_, plan)) = scenarios().chain(long()).find(|(name, _)| *name == run) {
         return plan;
     }
     if let Some(known) = KNOWN.iter().find(|known| known.id == run) {
@@ -189,6 +190,12 @@ fn check(jobs: usize) -> ExitCode {
     for (name, plan) in scenarios() {
         expect(exhaust(jobs, name, &plan));
     }
+    let plans: Vec<Plan> = long().map(|(_, plan)| plan).collect();
+    println!("long programs:");
+    let mut tally = Tally::default();
+    let plan = |number: u64| plans[number as usize].clone();
+    campaign(jobs, 0..plans.len() as u64, FOREVER, plan, |ran| tally.add(ran));
+    expect(tally.finish(plan));
     if good { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 

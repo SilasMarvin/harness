@@ -1,0 +1,111 @@
+{
+  "recovery": {
+    "abandon": true
+  },
+  "agents": [
+    {
+      "policy": {
+        "Service": {
+          "batch": true
+        }
+      },
+      "seed": "Empty",
+      "instructions": 0,
+      "replies": [
+        {
+          "calls": [
+            {
+              "tool": "Missing",
+              "acts": [
+                {
+                  "Sleep": 0
+                },
+                {
+                  "Wait": 20
+                },
+                {
+                  "Interrupt": {
+                    "to": "Me",
+                    "note": "None"
+                  }
+                }
+              ],
+              "recovers": true
+            }
+          ],
+          "deltas": 1
+        },
+        {
+          "wait": 50,
+          "deltas": 2,
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Wait": 1000
+                },
+                "Record"
+              ]
+            }
+          ]
+        }
+      ],
+      "in_model": [
+        {
+          "Send": {
+            "Agent": 0
+          }
+        },
+        {
+          "Look": 0
+        }
+      ],
+      "reasons": true,
+      "tools_at_once": 1
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Join": {
+          "agent": 0,
+          "wait": 5000
+        }
+      },
+      {
+        "InterruptDelivery": {
+          "to": {
+            "Agent": 0
+          },
+          "back": 0,
+          "note": "Text"
+        }
+      },
+      {
+        "InterruptDelivery": {
+          "to": {
+            "Agent": 0
+          },
+          "back": 1,
+          "note": "Text"
+        }
+      },
+      {
+        "Wait": 100
+      },
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached",
+          "reserve": true
+        }
+      }
+    ]
+  ]
+}

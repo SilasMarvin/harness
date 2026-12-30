@@ -15,6 +15,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use futures::FutureExt;
+use futures::channel::oneshot;
 use futures::future::AbortHandle;
 use futures::future::Abortable;
 use futures::future::Either;
@@ -501,6 +502,14 @@ pub enum What {
 }
 
 impl What {
+    /// The call of a tool or of middleware that ended.
+    fn ended_call(&self) -> Option<u64> {
+        match self {
+            What::ToolEnded { call, .. } | What::LayerEnded { call, .. } => Some(*call),
+            _ => None,
+        }
+    }
+
     /// By how much it changes the number of tools that are recovering a call.
     pub fn recovering(&self) -> i32 {
         match self {
@@ -647,6 +656,8 @@ pub struct State {
     pub handles: Vec<Held>,
     /// The inboxes reserved under a number; see [`Act::Spawn`](crate::plan::Act::Spawn).
     pub slots: BTreeMap<usize, Arc<InboxReservation>>,
+    /// Those told when the call of a tool or of middleware with that number ends.
+    watched: Vec<(u64, oneshot::Sender<()>)>,
     /// The deliveries accepted for each agent, and the token each holds, as their senders know.
     pub accepted: BTreeMap<AgentId, Vec<(DeliveryId, String)>>,
     /// A token of each agent that runs.
@@ -727,6 +738,23 @@ impl World {
     /// Where the policy of the running agent `id` was seen to start.
     pub fn run_of(&self, id: AgentId) -> usize {
         self.with(|w| w.runs.get(&id).copied().unwrap_or_default())
+    }
+
+    /// Completes once the call `call` of a tool or of middleware is seen to have ended.
+    pub fn call_ended(&self, call: u64) -> impl Future<Output = ()> + use<> {
+        let ended = self.with(|w| {
+            let ended = w.seen.iter().any(|seen| seen.what.ended_call() == Some(call));
+            (!ended).then(|| {
+                let (tell, told) = oneshot::channel();
+                w.watched.push((call, tell));
+                told
+            })
+        });
+        async move {
+            if let Some(ended) = ended {
+                let _ = ended.await;
+            }
+        }
     }
 
     /// The agent named `name`.
@@ -1034,6 +1062,11 @@ impl State {
     pub fn saw(&mut self, what: What) -> usize {
         let Some(sim) = &self.sim else { return 0 };
         if !sim.ended() {
+            if let Some(call) = what.ended_call() {
+                for (_, tell) in self.watched.extract_if(.., |(of, _)| *of == call) {
+                    let _ = tell.send(());
+                }
+            }
             self.seen.push(Seen { at: sim.now(), phase: self.phase, what });
         }
         self.seen.len().saturating_sub(1)

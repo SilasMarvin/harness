@@ -673,7 +673,9 @@ impl Checker<'_> {
             appends.extend(latest.iter().skip(known).map(|record| record.append));
             let is = |append: &usize| {
                 let state = replay(self.records_to(*agent, *append));
-                texts(&state.history) == texts(history) && state.turn == *turn
+                state.turn == *turn
+                    && state.history.len() == history.len()
+                    && texts(&state.history) == texts(history)
             };
             if !appends.iter().any(is) {
                 let detail = format!(
