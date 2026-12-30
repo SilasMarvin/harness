@@ -11,6 +11,7 @@ repository = "https://github.com/SilasMarvin/harness"
 rust-version = "1.99"
 
 [workspace.dependencies]
+harness-kernel      = { path = "crates/harness-kernel", version = "0.1.0" }
 harness-core        = { path = "crates/harness-core", version = "0.1.0" }
 harness-testing     = { path = "crates/harness-testing" }
 harness-anthropic   = { path = "crates/harness-anthropic", version = "0.1.0" }
@@ -54,4 +55,8 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 3
+
+# Its tests explore millions of states.
+[profile.dev.package.harness-kernel]
 opt-level = 3
