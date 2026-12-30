@@ -73,6 +73,7 @@ use crate::provider::UsageMeter;
 use crate::session::HistorySnapshot;
 use crate::session::LastReply;
 use crate::session::Session;
+use crate::session::unanswered;
 use crate::shape::Ids;
 use crate::spawn::Lifetime;
 use crate::subscription::Event;
@@ -480,6 +481,8 @@ impl Driver {
         input: impl FnOnce(&mut Ids) -> Input,
     ) {
         self.with(|inner, after| {
+            // First, since hearing of it forgets what no write is to use.
+            inner.shut_down(after);
             match ended {
                 Ok(bodies) => _ = inner.given.insert(op, bodies.into()),
                 Err(error) => _ = inner.failed.insert(op, error),
@@ -764,7 +767,7 @@ impl Inner {
     fn error(&mut self, op: Ticket, asked: Option<Asked>, error: harness_kernel::Error) -> Error {
         use harness_kernel::Error as Kernel;
         match error {
-            Kernel::Invalid(invalid) => self.invalid(asked, invalid),
+            Kernel::Invalid(invalid) => self.invalid(op, asked, invalid),
             Kernel::Stopped(cause) if asked == Some(Asked::Start) => {
                 crate::error::CancelCause::from(cause).into()
             }
@@ -787,7 +790,18 @@ impl Inner {
         }
     }
 
-    fn invalid(&self, asked: Option<Asked>, invalid: harness_kernel::Invalid) -> Error {
+    fn invalid(
+        &self,
+        op: Ticket,
+        asked: Option<Asked>,
+        invalid: harness_kernel::Invalid,
+    ) -> Error {
+        if invalid.rule == harness_kernel::Rule::CheckpointOpen
+            && let Some(Body::Context(messages)) = self.given.get(&op).and_then(VecDeque::front)
+        {
+            let open = unanswered(messages).into_iter().map(|tool_use| tool_use.id.clone());
+            return Error::UnansweredToolUses(open.collect());
+        }
         let open = self.state.history().open();
         let why = crate::shape::broken(invalid.rule);
         if invalid.rule == harness_kernel::Rule::Unanswered && !open.is_empty() {

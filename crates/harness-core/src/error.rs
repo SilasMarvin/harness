@@ -63,8 +63,8 @@ pub enum Error {
     #[error("the harness is shut down")]
     ShutDown,
 
-    /// The history ends with tool uses that have no results, so it is not valid provider input.
-    /// Holds their ids. Answer them with [`Session::dispatch`](crate::Session::dispatch).
+    /// The history, or one that was to replace it, ends with tool uses that have no results, so it
+    /// is not valid provider input. Holds their ids. Answer those of the history with [`Session::dispatch`](crate::Session::dispatch).
     #[error("tool uses {0:?} have no results; dispatch them first")]
     UnansweredToolUses(Vec<String>),
 

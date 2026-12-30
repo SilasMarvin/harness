@@ -186,15 +186,16 @@ impl Session {
     /// [`ContextCheckpoint`](crate::event::ContextCheckpoint). The journal keeps every original
     /// record, and the turn counter is unchanged. A resume replays from the newest checkpoint.
     ///
-    /// Core checks only structure: every tool use in `replacement` must be answered, a non-empty
-    /// history cannot become empty, a history ending in a model reply must still end in an
-    /// assistant message, and `replacement` cannot hold more assistant messages than the agent
-    /// has had turns. Which messages to keep is up to the caller. Fails with
-    /// [`Error::UnansweredToolUses`] while the current history has unanswered tool uses; a
-    /// rejected replacement leaves the session unchanged.
+    /// Core checks only structure: a non-empty history cannot become empty, a history ending in a
+    /// model reply must still end in an assistant message, and `replacement` cannot hold more
+    /// assistant messages than the agent has had turns. Which messages to keep is up to the caller.
+    /// Fails with [`Error::UnansweredToolUses`] while the current history has unanswered tool uses,
+    /// or if `replacement` has; a rejected replacement leaves the session unchanged.
     ///
-    /// The checkpoint is journaled before the history changes. A journal error, or dropping the
-    /// future mid-write, leaves the session refusing further work, as for any append.
+    /// The checkpoint is journaled before the history changes. Dropping the future leaves it in
+    /// place if its write had been asked for, as for [`push`](Self::push). What an earlier dropped
+    /// operation still appends is not in [`history`](Self::history) yet, so a replacement made from
+    /// that loses it: after dropping one, let another operation return first.
     ///
     /// A policy can rewind with it: drop a failed attempt and continue from an earlier point.
     /// Since a history ending in a model reply must still end in an assistant message, append the
@@ -297,19 +298,7 @@ impl Session {
 
     /// Tool uses of the latest assistant message that no later tool result answers.
     pub fn unanswered_tool_uses(&self) -> Vec<ToolUse> {
-        let Some(last) = self.live.history.iter().rposition(|m| m.role == Role::Assistant) else {
-            return Vec::new();
-        };
-        let mut pending: Vec<ToolUse> =
-            self.live.history[last].tool_uses().into_iter().cloned().collect();
-        for message in &self.live.history[last + 1..] {
-            for block in &message.content {
-                if let Some(result) = block.as_tool_result() {
-                    pending.retain(|tu| tu.id != result.id);
-                }
-            }
-        }
-        pending
+        unanswered(&self.live.history).into_iter().cloned().collect()
     }
 
     /// The tool results in the history that answer `outcome`'s tool uses, in tool-use order,
@@ -651,6 +640,20 @@ impl Outcome {
     pub fn tool_uses(&self) -> Vec<&ToolUse> {
         self.message.tool_uses()
     }
+}
+
+/// Tool uses of the latest assistant message of `history` that no later tool result answers.
+pub(crate) fn unanswered(history: &[Arc<Message>]) -> Vec<&ToolUse> {
+    let Some(last) = history.iter().rposition(|m| m.role == Role::Assistant) else {
+        return Vec::new();
+    };
+    let mut pending = history[last].tool_uses();
+    for result in history[last + 1..].iter().flat_map(|m| &m.content) {
+        if let Some(result) = result.as_tool_result() {
+            pending.retain(|tool_use| tool_use.id != result.id);
+        }
+    }
+    pending
 }
 
 /// The names of the tools `request` lets the model call.

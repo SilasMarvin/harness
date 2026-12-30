@@ -336,6 +336,8 @@ impl CallGuard {
     fn ended(&self, result: Result<ToolValue, ToolError>) {
         let result = checked_value(result);
         self.driver.with(|inner, after| {
+            // First, since hearing of it forgets what no write is to use.
+            inner.shut_down(after);
             let Some(run) = inner.calls.remove(&(self.dispatch, self.call)) else { return };
             let end = match result {
                 Err(ToolError::Cancelled(_)) if run.cut => CallEnd::Stopped,

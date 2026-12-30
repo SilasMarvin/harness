@@ -393,8 +393,11 @@ impl Spawned {
     async fn spawn_and_join(&self, cx: &Cx) -> Result<()> {
         let kept = cx.spawn(waiting(&self.kept_started), Lifetime::Agent).execute().await?;
         *self.kept.lock().unwrap() = Some(kept.id());
-        let call = cx.spawn(waiting(&self.call_started), Lifetime::Call).execute().await?;
+        let started = Arc::new(Notify::new());
+        let call = cx.spawn(waiting(&started), Lifetime::Call).execute().await?;
         *self.call.lock().unwrap() = Some(call.id());
+        started.notified().await;
+        self.call_started.notify_one();
         call.join().await?;
         Ok(())
     }
