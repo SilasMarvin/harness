@@ -1,5 +1,5 @@
-//! Review findings: recursion as deep as a run is long or a tree is high. Both overflow the stack
-//! on 74b2c2f, which aborts the process, so each runs in a process of its own.
+//! Nothing takes stack in the length of a run or the depth of a tree. Overflowing it aborts the
+//! process, so each test runs in one of its own.
 
 mod common;
 
@@ -26,7 +26,7 @@ use harness_core::middleware::ModelCall;
 use harness_core::middleware::ModelCallReq;
 use harness_core::middleware::Next;
 
-const CHILD: &str = "REVIEW_STACK_CHILD";
+const CHILD: &str = "HARNESS_STACK_TEST";
 
 /// Run test `name` of this file in a process of its own.
 fn survives(name: &str) {
@@ -40,10 +40,6 @@ fn survives(name: &str) {
     assert!(output.status.success(), "{}: {last:?}", output.status);
 }
 
-fn number(name: &str, default: usize) -> usize {
-    std::env::var(name).ok().and_then(|n| n.parse().ok()).unwrap_or(default)
-}
-
 struct Answers;
 
 #[async_trait]
@@ -54,13 +50,12 @@ impl Middleware<ModelCall> for Answers {
     }
 }
 
-/// The views `Session::sample` chains are dropped recursively.
 #[test]
 fn a_long_run_of_samples_ends() {
     if std::env::var_os(CHILD).is_none() {
         return survives("a_long_run_of_samples_ends");
     }
-    let samples = number("SAMPLES", 20_000);
+    let samples = 20_000;
     let runs = policy(move |session| {
         async move {
             let request = ModelRequest {
@@ -104,14 +99,12 @@ fn nested(levels: usize, bottom: Arc<tokio::sync::Notify>) -> Agent {
     Agent::new(provider([]), runs)
 }
 
-/// `Scopes::stop` stops each sub-agent, and so the next `Scopes::stop`, on the same stack, with the
-/// lock of every ancestor held.
 #[test]
 fn a_deep_tree_is_cancelled() {
     if std::env::var_os(CHILD).is_none() {
         return survives("a_deep_tree_is_cancelled");
     }
-    let levels = number("LEVELS", 2_000);
+    let levels = 2_000;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -121,6 +114,27 @@ fn a_deep_tree_is_cancelled() {
         // From a task, whose stack is that of a worker thread.
         let cancelled = handle.clone();
         tokio::spawn(async move { cancelled.cancel() }).await.unwrap();
+        assert!(handle.join().await.is_err());
+        harness.shutdown().await;
+    });
+}
+
+/// Its runtime, which runs the agents, is gone at once, so each is ended by whoever finds it over.
+#[test]
+fn a_deep_tree_that_loses_its_tasks_ends() {
+    if std::env::var_os(CHILD).is_none() {
+        return survives("a_deep_tree_that_loses_its_tasks_ends");
+    }
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let (harness, handle) = rt.block_on(async {
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
+        let bottom = Arc::new(tokio::sync::Notify::new());
+        let handle = harness.spawn(nested(2_000, bottom.clone())).execute().await.unwrap();
+        bottom.notified().await;
+        (harness, handle)
+    });
+    std::thread::spawn(move || drop(rt)).join().unwrap();
+    futures::executor::block_on(async {
         assert!(handle.join().await.is_err());
         harness.shutdown().await;
     });

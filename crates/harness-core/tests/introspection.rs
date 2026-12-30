@@ -12,6 +12,7 @@ use common::ToolLoop;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
+use harness_core::NoopJournal;
 use harness_core::middleware::*;
 use harness_core::*;
 use harness_testing::MemoryJournal;
@@ -469,4 +470,27 @@ async fn usage_with_descendants_counts_every_sub_agent_of_this_run() {
     assert_eq!(resumed.usage_with_descendants().tokens, tokens(7));
     assert_eq!(lead.usage_with_descendants().tokens, tokens(105), "a resumed agent counts alone");
     harness.shutdown().await;
+}
+
+/// The agent between has finished, and nothing can read its usage any more.
+#[tokio::test]
+async fn usage_counts_for_an_ancestor_above_one_that_is_gone() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let (gate, opened) = oneshot::channel::<()>();
+    let detached = Arc::new(Mutex::new(None));
+    let spawner = SpawnDetached { gate: Mutex::new(Some(opened)), detached: detached.clone() };
+    let step = Step::text("between").usage(tokens(30));
+    let between = Agent::new(Arc::new(ScriptedProvider::new([step])), Arc::new(spawner));
+    let spawn = SpawnAll(Mutex::new(vec![between]), Arc::default());
+    let lead = Arc::new(ScriptedProvider::new([
+        Step::tool_use("c1", "spawn", json!({})).usage(tokens(10)),
+        Step::text("done").usage(tokens(5)),
+    ]));
+    let lead = Agent::new(lead, Arc::new(ToolLoop)).tool(Arc::new(spawn));
+    let lead = harness.spawn(lead).prompt("go").execute().await.unwrap();
+    lead.join().await.unwrap();
+    gate.send(()).unwrap();
+    let late = detached.lock().unwrap().take().unwrap();
+    late.join().await.unwrap();
+    assert_eq!(lead.usage_with_descendants().tokens, tokens(85));
 }

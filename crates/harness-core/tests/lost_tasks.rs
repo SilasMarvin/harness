@@ -11,18 +11,26 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::task::Poll;
 use std::time::Duration;
 
+use common::Fault;
+use common::FaultyJournal;
+use common::Gate;
 use common::calls;
+use common::check_settled;
 use common::looping;
 use common::ok_tool;
+use common::policy;
+use common::provider;
 use common::tool;
 use common::yields;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use harness_core::Agent;
 use harness_core::Error;
+use harness_core::Event;
 use harness_core::Executor;
 use harness_core::Harness;
 use harness_core::Lifetime;
+use harness_core::Role;
 use harness_core::TokioExecutor;
 use harness_core::ToolValue;
 use harness_testing::MemoryJournal;
@@ -119,5 +127,72 @@ async fn a_run_that_loses_a_task_ends() {
             }
         }
         assert!(lost_one > 0);
+    }
+}
+
+/// The task of the call `a`, which joins its sub-agent. Before it are the pump and the policy.
+const CALL: usize = 2;
+
+#[tokio::test]
+async fn a_call_whose_task_is_lost_is_answered_once_its_sub_agents_have_ended() {
+    let mut children = 0;
+    for polls in 0..12 {
+        let journal = Arc::new(MemoryJournal::new());
+        let executor = Arc::new(Loses { lost: CALL, polls, spawned: AtomicUsize::new(0) });
+        let harness = Harness::builder(journal.clone()).executor(executor).build();
+        let task = tool("task", |_, cx| {
+            async move {
+                let lingers = policy(|session| {
+                    async move {
+                        session.cx().cancel_token().cancelled().await;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Err(Error::Cancelled)
+                    }
+                    .boxed()
+                });
+                let child = Agent::new(provider([]), lingers);
+                cx.spawn(child, Lifetime::Call).execute().await?.join().await?;
+                unreachable!("nothing but its call's end stops it")
+            }
+            .boxed()
+        });
+        let agent = looping([calls("task", &["a"]), Step::text("done")]).tool(task);
+        let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        assert_eq!(returns("the agent", handle.join()).await.unwrap().text(), "done");
+        let mut running = 0;
+        for record in journal.records() {
+            match &*record.event {
+                Event::AgentSpawned(spawned) if spawned.agent != handle.id() => running += 1,
+                Event::AgentFinished(finished) if finished.agent != handle.id() => {
+                    (running, children) = (running - 1, children + 1);
+                }
+                Event::MessageAppended(appended) if appended.message.role == Role::Tool => {
+                    assert_eq!(running, 0, "answered too early: {polls} polls");
+                }
+                _ => {}
+            }
+        }
+        check_settled(&harness, &journal).await;
+    }
+    assert!(children > 0, "the call was never lost with a sub-agent");
+}
+
+/// The pump, which makes the agent's writes, is the first task.
+#[tokio::test]
+async fn an_agent_whose_write_is_lost_ends() {
+    for held in 1..4 {
+        let gate = Gate::new();
+        let journal = FaultyJournal::new(&Arc::new(MemoryJournal::new()), move |append, _| {
+            (append == held).then(|| Fault::Hold(gate.clone()))
+        });
+        let executor = Arc::new(Loses { lost: 0, polls: 50, spawned: AtomicUsize::new(0) });
+        let harness = Harness::builder(journal).executor(executor).build();
+        let ended = async {
+            let agent = looping([calls("ok", &["a"]), Step::text("done")]).tool(ok_tool());
+            harness.spawn(agent).prompt("go").execute().await?.join().await
+        };
+        let ended = returns("the agent", ended).await;
+        assert!(matches!(ended, Err(Error::AgentTaskFailed(_))), "write {held}: {ended:?}");
+        returns("the shutdown", harness.shutdown()).await;
     }
 }
