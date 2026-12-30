@@ -525,6 +525,7 @@ pub struct Live {
     /// The latest reply's stop reason, and whether it ends the history.
     pub last: Option<(StopReason, bool)>,
     pub interrupted: bool,
+    pub inbox_closed: bool,
 }
 
 /// One record of the simulated journal.

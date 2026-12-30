@@ -870,6 +870,19 @@ impl Checker<'_> {
                     let detail = format!("{name} at #{at}: {difference}");
                     found.push(("live-state", String::new(), detail));
                 }
+                // A close may have come before the start, while the inbox was reserved.
+                let mut closes = self.closes(life.agent, life.phase, at);
+                let may_be = closes.next().is_some();
+                let from = self.has_inbox_from(life);
+                let mut closes = self.closes(life.agent, life.phase, at);
+                // What is shown was read a little before it is seen here.
+                let earlier = |done: usize| self.at(done) < self.at(at);
+                let closed = closes.any(|(begun, done)| begun > from && done.is_some_and(earlier));
+                if state.inbox_closed && !may_be || !state.inbox_closed && closed {
+                    let detail =
+                        format!("{name} at #{at}: its inbox is closed: {}", state.inbox_closed);
+                    found.push(("inbox-closed", String::new(), detail));
+                }
                 let restored = state.restored;
                 let most = if life.resumed { state.history.len() } else { 0 };
                 if Some(at) == life.started && restored > most {

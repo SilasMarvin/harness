@@ -64,6 +64,7 @@ pub fn live(session: &Session) -> Live {
         turn: session.cx().turn(),
         restored: session.restored_len(),
         interrupted: session.is_interrupted(),
+        inbox_closed: session.is_inbox_closed(),
         history,
     }
 }
