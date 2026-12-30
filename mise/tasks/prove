@@ -73,14 +73,31 @@ unset LEAN_PATH LEAN_SYSROOT LEAN_SRC_PATH ELAN_TOOLCHAIN
 export GIT_CONFIG_GLOBAL=/dev/null
 
 # The Lean packages the manifest pins, and Mathlib's prebuilt files for the modules Aeneas imports.
+# The download can hang, or stop short and say it succeeded. So each attempt has a time limit, and
+# Lake has to find that nothing is left to build. An attempt keeps the archives of those before it.
 fetch_packages() {
   [ -e "${PACKAGES}/complete" ] && return
   echo "==> Lean packages" >&2
-  local modules
+  local modules attempt attempts=5
   modules="$(grep -rhoE '^(public )?(meta )?import (all )?(Mathlib|Batteries)[A-Za-z0-9_.]*' \
     --include='*.lean' "${AENEAS}/backends/lean" | awk '{ print $NF }' | sort -u)"
-  # shellcheck disable=SC2086 # one argument for each module
-  (cd "${PROOFS}" && MATHLIB_CACHE_DIR="${PACKAGES}/archives" lake exe cache get ${modules}) >&2
+  cd "${PROOFS}"
+  lake build mathlib/cache >&2
+  for ((attempt = 1; ; attempt++)); do
+    # shellcheck disable=SC2086 # one argument for each module
+    if MATHLIB_CACHE_DIR="${PACKAGES}/archives" \
+      timeout --kill-after=10 600 lake exe cache get ${modules} >&2 &&
+      lake build --no-build ${modules} >"${WORK}/packages.log" 2>&1; then
+      break
+    fi
+    if [ "${attempt}" = "${attempts}" ]; then
+      tail -n 20 "${WORK}/packages.log" >&2 || true
+      echo "error: Mathlib's prebuilt files did not download in ${attempts} attempts" >&2
+      exit 1
+    fi
+    echo "==> Mathlib's prebuilt files are not complete; trying again" >&2
+  done
+  cd "${REPO_ROOT}"
   rm -rf "${PACKAGES}/archives"
   touch "${PACKAGES}/complete"
 }
