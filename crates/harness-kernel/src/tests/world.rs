@@ -870,6 +870,8 @@ impl World {
                 ensure!(self.failed && !self.refused, "a journal error without one: {asked:?}");
             }
             (_, Err(Error::Dropped)) => {}
+            // The policy has dropped what it waited for.
+            (Want::Op(_), Err(Error::Closed)) if self.returned => {}
             (Want::Interrupt, Ok(Outcome::Reported)) => {
                 ensure!(self.reports() > asked.reports, "{op} reported, and not journaled");
                 self.reported = op;
