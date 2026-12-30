@@ -32,6 +32,7 @@ fn spawned(agent: AgentId, lineage: Lineage) -> Arc<Event> {
         policy: "p".into(),
         name: None,
         resumed: false,
+        after: None,
         tool_use: None,
         lifetime: None,
     }))

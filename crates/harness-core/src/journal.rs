@@ -71,10 +71,18 @@ pub trait Journal: Send + Sync {
     ///
     /// An [`AgentSpawned`](crate::event::AgentSpawned) with `resumed: false` starts a new agent.
     /// When the journal already holds any record of that agent, or an earlier one of `events`
-    /// belongs to it, the append fails with [`Error::AlreadyJournaled`] and appends nothing. The
-    /// check and the append are one step with respect to every other append to the journal: of two
-    /// appends starting the same agent, at most one succeeds. A journal several processes share
-    /// must make that hold across them.
+    /// belongs to it, the append fails with [`Error::AlreadyJournaled`] and appends nothing.
+    ///
+    /// An `AgentSpawned` with [`after`](crate::event::AgentSpawned::after) set resumes an agent
+    /// from what was read of it up to that sequence. Unless the agent's newest record is the one
+    /// with that sequence, the append fails with [`Error::StaleResume`] and appends nothing. An
+    /// earlier one of `events` that belongs to the agent counts as a newer record, and an agent
+    /// with no records has no newest one. A resume without `after` is not checked, for a journal
+    /// written by hand.
+    ///
+    /// Each check and the append are one step with respect to every other append to the journal:
+    /// of two appends starting the same agent, or resuming it after the same record, at most one
+    /// succeeds. A journal several processes share must make that hold across them.
     async fn append(&self, events: &[Arc<Event>]) -> Result<(), Error>;
 
     /// Every record of `agent`, in sequence order.

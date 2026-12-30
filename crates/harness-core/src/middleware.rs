@@ -61,7 +61,6 @@ use crate::provider::UsageMeter;
 use crate::session::LastReply;
 use crate::session::Outcome;
 use crate::spawn::Lifetime;
-use crate::spawn::ResumeRead;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
 
@@ -153,8 +152,8 @@ pub struct SpawnReq {
     /// For a resumed agent, the tool uses its history left unanswered.
     pub(crate) unanswered: Vec<ToolUse>,
     pub(crate) resumed_turn: Option<u32>,
-    /// For a resumed agent, the journal records its history was read from.
-    pub(crate) resumed_read: Option<ResumeRead>,
+    /// For a resumed agent, the sequence of the newest record its history was read from.
+    pub(crate) resumed_after: Option<u64>,
     /// For a resumed agent, whether its journal ends in an interrupt with nothing appended after.
     pub(crate) resumed_interrupted: bool,
     pub(crate) last_reply: Option<LastReply>,

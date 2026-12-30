@@ -87,7 +87,7 @@ async fn a_failed_rollback_is_reported_and_retried_before_the_next_write() {
 
 #[test]
 fn pages_cover_every_line_once_in_order() {
-    let line = |len| Line { offset: 0, len };
+    let line = |len| Line { seq: 0, offset: 0, len };
     let mut lines = vec![line(1); 200];
     lines.splice(70..70, [line(5 << 20), line(700_000), line(700_000)]);
     let sizes: Vec<usize> = pages(&lines).map(<[Line]>::len).collect();

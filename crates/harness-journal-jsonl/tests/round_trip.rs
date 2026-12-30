@@ -168,6 +168,7 @@ async fn load_returns_only_that_agents_records_in_order() {
             policy: "p".into(),
             name: None,
             resumed: false,
+            after: None,
             tool_use: None,
             lifetime: None,
         }))])
@@ -292,6 +293,7 @@ async fn a_new_agent_at_an_id_in_the_file_is_refused_including_after_reopen() {
             policy: "p".into(),
             name: None,
             resumed,
+            after: None,
             tool_use: None,
             lifetime: None,
         }))
