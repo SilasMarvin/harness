@@ -234,9 +234,13 @@ impl State {
         self.landed = None;
         self.inbox_closed = true;
         self.end_waits(Error::Closed, out);
-        for waiting in drain(&mut self.pending) {
+        for mut waiting in drain(&mut self.pending) {
             if !waiting.dropped {
                 tell(out, waiting.op, Err(Error::Dropped));
+                waiting.dropped = true;
+            }
+            if matches!(waiting.request, Request::Dispatch { .. }) {
+                self.pending.push(waiting);
             }
         }
         for sample in drain(&mut self.samples) {

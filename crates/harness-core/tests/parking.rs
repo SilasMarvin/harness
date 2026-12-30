@@ -388,3 +388,33 @@ async fn instructions_that_waited_for_a_parked_call_outlast_a_failed_request() {
     });
     assert_eq!(reinstructed(&run, &gate, goes_on).await, 1);
 }
+
+/// The policy drops its dispatch, and returns before the call has ended or after it.
+#[tokio::test]
+async fn a_dropped_dispatch_answers_a_parked_call_whenever_the_policy_returns() {
+    for yields in [0, 1, 20] {
+        let journal = Arc::new(MemoryJournal::new());
+        let harness = Harness::builder(journal.clone()).build();
+        let gives_up = policy(move |session| {
+            async move {
+                let request = session.build_request().await?;
+                session.call(request).await?;
+                assert!(drop_after(20, session.dispatch(ONE)).await.is_none());
+                for _ in 0..yields {
+                    tokio::task::yield_now().await;
+                }
+                Ok(Arc::new(Message::assistant("gave up")))
+            }
+            .boxed()
+        });
+        let agent = Agent::new(provider([calls("guarded", &["a"])]), gives_up)
+            .tool(guarded(&Arc::default(), &Arc::new(Semaphore::new(0))))
+            .keep_parked_calls();
+        let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        handle.join().await.unwrap();
+        let events = brief(&journal.events_of(handle.id()));
+        assert!(events.contains(&"tool_call_parked".into()), "{events:?}");
+        assert!(events.contains(&r#"tool a="cancelled""#.into()), "{yields}: {events:?}");
+        check_settled(&harness, &journal).await;
+    }
+}

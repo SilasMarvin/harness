@@ -197,10 +197,15 @@ impl World {
 
     /// The calls a dropped dispatch left are answered, but for a parked one that a shutdown leaves
     /// open.
-    fn answered_abandoned(&self) -> bool {
+    fn answered_abandoned(&self, journal: &[Entry]) -> bool {
         let (calls, at, _) = &self.abandoned;
-        let since = &self.journal[*at..];
+        let since = &journal[*at..];
         calls.iter().all(|c| self.shut_parked(*c) || since.iter().any(|e| answered(e).contains(c)))
+    }
+
+    /// Dispatch `op` is dropped, by its future or by the return of the policy.
+    fn abandon(&mut self, op: u64) {
+        self.abandoned = (view(&self.journal).open, self.journal.len(), op);
     }
 
     fn shut_parked(&self, call: u64) -> bool {
@@ -212,7 +217,7 @@ impl World {
     fn check_abandoned(&self, op: u64) -> Check {
         let answered = op <= self.abandoned.2 || !self.running() || self.failed;
         ensure!(
-            answered || self.answered_abandoned(),
+            answered || self.answered_abandoned(&self.journal),
             "{op} began before the calls of a dropped dispatch, {:?}, were answered",
             self.abandoned
         );
@@ -512,7 +517,7 @@ impl World {
                 if let Some(Asked { want: Want::Op(Request::Dispatch { .. }), .. }) =
                     self.asked.get(op)
                 {
-                    self.abandoned = (view(&self.journal).open, self.journal.len(), *op);
+                    self.abandon(*op);
                 }
                 self.between = self.between.filter(|step| step != op);
                 self.chains.remove(op);
@@ -589,6 +594,12 @@ impl World {
                 if !nothing {
                     self.returned = true;
                     self.closed = true;
+                    let dispatches =
+                        |asked: &Asked| matches!(asked.want, Want::Op(Request::Dispatch { .. }));
+                    let left = self.asked.iter().rfind(|(_, asked)| dispatches(asked));
+                    if let Some(op) = left.map(|(op, _)| *op) {
+                        self.abandon(op);
+                    }
                     self.between = None;
                     self.wake();
                     self.forget_interrupts();
@@ -828,6 +839,11 @@ impl World {
                     let cancelled =
                         matches!(self.stop, Some(Cause::Cancelled | Cause::ParentFinished));
                     ensure!(now.open.is_empty() || !cancelled, "a cancel left calls open");
+                    ensure!(
+                        self.answered_abandoned(&journal),
+                        "finished before the calls of a dropped dispatch, {:?}, were answered",
+                        self.abandoned
+                    );
                     let was = view(&self.journal).parked;
                     let mut given = items[..at].iter().flat_map(|item| answered(&item.entry));
                     let kept = self.keep && !cancelled;
@@ -1149,7 +1165,7 @@ impl World {
                 now.open
             );
             ensure!(
-                world.answered_abandoned(),
+                world.answered_abandoned(&world.journal),
                 "a dropped dispatch, {:?}, left {:?} open",
                 world.abandoned,
                 now.open

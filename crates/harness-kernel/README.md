@@ -75,7 +75,8 @@ Operations:
   journal, the stop, the interrupt, its own result.
 - When a dispatch is dropped, its calls are stopped and every open call, parked or not, is answered
   before the next operation begins. The same follows a dropped call to the model whose reply held
-  tool uses.
+  tool uses. The return of the policy drops every operation not yet answered, those that have not
+  begun included, and a dispatch dropped before or by it still answers its calls.
 - A dropped push, checkpoint or model reply whose write was already asked for takes effect.
 
 Stops and interrupts:
@@ -102,8 +103,10 @@ Stops and interrupts:
 - A sample learns of the interrupt that cut it, and of no other.
 - A stop, a failed write or the return of the policy answers at once every interrupt whose report is
   not already queued.
-- Cancels and interrupts answer parked calls, and so does a dropped dispatch. A shutdown and the
-  return of the policy leave open those not answered by then, if the agent keeps parked calls.
+- Cancels and interrupts answer parked calls, and so does a dropped dispatch, whether its calls end
+  before the policy returns or after. If the agent keeps parked calls, they stay open in two cases:
+  a shutdown is recorded before the calls of the dispatch have ended, dropped or not, or the policy
+  returns with no dispatch in progress or waiting to begin.
 
 The end:
 

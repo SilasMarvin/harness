@@ -197,18 +197,53 @@ fn a_shutdown_leaves_a_parked_call_open_whatever_it_then_returns() {
     assert_eq!(state.history().open(), [1]);
 }
 
-/// The policy goes on, or it returns or a shutdown comes before the calls have ended.
+/// The policy goes on, or it returns before the calls have ended, after that, or without a drop.
+/// Only a shutdown recorded before they have keeps the parked call open.
 #[test]
-fn a_dropped_dispatch_answers_a_parked_call_unless_the_run_ends() {
+fn a_dropped_dispatch_answers_a_parked_call_unless_a_shutdown_comes_first() {
     let shut = Input::Stop(Cause::ShutDown);
+    let ends = [stopped(2, 1), stopped(2, 2)];
     let goes_on = begin(4, Request::Push(vec![user()]));
-    for (then, kept) in [(goes_on, false), (Input::Returned, true), (shut, true)] {
+    let orders = [
+        (vec![Input::Drop(2), goes_on, ends[0].clone(), ends[1].clone()], false),
+        (vec![Input::Drop(2), Input::Returned, ends[0].clone(), ends[1].clone()], false),
+        (vec![Input::Drop(2), ends[0].clone(), ends[1].clone(), Input::Returned], false),
+        (vec![Input::Returned, ends[0].clone(), ends[1].clone()], false),
+        (vec![Input::Drop(2), shut.clone(), ends[0].clone(), ends[1].clone()], true),
+        (vec![Input::Drop(2), Input::Returned, shut, ends[0].clone(), ends[1].clone()], true),
+    ];
+    for (order, kept) in orders {
         let mut state = dispatching(true);
         let park = Input::Park { op: 3, dispatch: 2, call: 1 };
-        feed(&mut state, [park, DURABLE, Input::Drop(2), then.clone(), stopped(2, 1)]);
-        feed(&mut state, [stopped(2, 2), DURABLE, DURABLE]);
+        feed(&mut state, [park, DURABLE]);
+        feed(&mut state, order.clone());
+        feed(&mut state, [DURABLE, Input::Returned, Input::ChildrenClosed, DURABLE, DURABLE]);
+        assert_eq!(state.phase(), Phase::Over);
         let open: &[CallId] = if kept { &[1] } else { &[] };
-        assert_eq!(state.history().open(), open, "{then:?}");
+        assert_eq!(state.history().open(), open, "{order:?}");
+    }
+}
+
+/// The dispatch still waits for a dropped push when the policy returns. Without it the call stays
+/// open.
+#[test]
+fn a_dropped_dispatch_that_never_began_answers_a_parked_call() {
+    let asked = Entry::Message { message: assistant(&[1, 2]), reply: true };
+    let answer = begin(2, Request::Push(vec![tool(&[2])]));
+    let dispatch = begin(3, Request::Dispatch { max: 1 });
+    for (rest, open) in [
+        (vec![], vec![1]),
+        (vec![dispatch.clone(), Input::Drop(3)], vec![]),
+        (vec![dispatch], vec![]),
+    ] {
+        let mut state = State::new(true);
+        let journal = vec![asked.clone(), Entry::Parked(1), Entry::Parked(2)];
+        feed(&mut state, [Input::Resume { op: 1, journal, seed: vec![] }, DURABLE]);
+        feed(&mut state, [answer.clone(), Input::Drop(2)]);
+        feed(&mut state, rest);
+        feed(&mut state, [Input::Returned, DURABLE, DURABLE, Input::ChildrenClosed, DURABLE]);
+        assert_eq!(state.phase(), Phase::Over);
+        assert_eq!(state.history().open(), open);
     }
 }
 

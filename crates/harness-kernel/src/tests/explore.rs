@@ -160,6 +160,11 @@ fn operations_that_overlap() {
         ..Menu::default()
     };
     explore("overlap", &running(false, vec![user(), assistant(&[1])]), menu, 5);
+    let asked = Entry::Message { message: assistant(&[1, 2]), reply: true };
+    let journal = vec![asked, Entry::Parked(1), Entry::Parked(2)];
+    let mut parked = World::new(true);
+    play(&mut parked, [Input::Resume { op: 1, journal, seed: vec![] }, DURABLE]);
+    explore("overlap with parked calls", &parked, menu, 5);
 }
 
 #[test]

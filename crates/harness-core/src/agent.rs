@@ -119,10 +119,13 @@ impl Agent {
     }
 
     /// Let the agent's tool calls park while they wait for something outside it
-    /// ([`Cx::parked`](crate::Cx::parked)), and keep the calls that are parked open when its run
-    /// ends other than by a cancel. A resume with an agent that keeps them leaves them open too,
-    /// for its policy to [`dispatch`](crate::Session::dispatch) again; one with an agent that does
-    /// not answers them like any other call left unanswered.
+    /// ([`Cx::parked`](crate::Cx::parked)), and keep the calls that are parked open when a shutdown
+    /// or the end of the process ends its run, or when its policy returns without having dispatched
+    /// them. A cancel, an interrupt and a dropped [`dispatch`](crate::Session::dispatch) answer
+    /// them `cancelled` like any other call, the last also when the policy returns right after
+    /// it. A resume with an agent that keeps them leaves them open too, for its policy to
+    /// dispatch again; one with an agent that does not answers them like any other call left
+    /// unanswered.
     ///
     /// The policy must start by dispatching the tool uses it finds unanswered
     /// ([`Session::unanswered_tool_uses`](crate::Session::unanswered_tool_uses)), as

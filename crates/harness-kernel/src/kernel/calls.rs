@@ -2,7 +2,6 @@
 
 use super::Call;
 use super::Op;
-use super::Phase;
 use super::State;
 use super::Then;
 use super::agent;
@@ -78,13 +77,13 @@ impl State {
     }
 
     /// An error result for each open call, but for a parked one that is to outlive this run: one
-    /// that a shutdown or the return of the policy leaves. While the policy goes on, an open call
-    /// would be in the way of its next operation.
+    /// that a shutdown leaves, or the return of the policy. A dropped dispatch answers them all,
+    /// also when its calls end after that return.
     pub(super) fn answers(&self) -> Vec<Item> {
         let (keep, source) = match self.stop {
             Some(Cause::Cancelled | Cause::ParentFinished) => (false, Source::Cancelled),
             Some(Cause::ShutDown) => (self.keep_parked, Source::Unknown),
-            None => (self.keep_parked && self.phase != Phase::Running, Source::Cancelled),
+            None => (self.keep_parked && !self.dropped, Source::Cancelled),
         };
         let mut items = Vec::new();
         for call in self.history.open().iter() {

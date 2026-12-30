@@ -467,10 +467,11 @@ impl Cx {
     }
 
     /// Run `wait`, a wait for something outside the agent, such as a person's approval, with the
-    /// tool call this `Cx` was handed to parked: a shutdown of the harness, and any other end of
-    /// the agent's run but a cancel or an interrupt, then leaves the call unanswered, and a resumed
-    /// agent runs it again from the start when it dispatches its open calls, rather than answering
-    /// it with `unknown outcome`. The agent must have been given
+    /// tool call this `Cx` was handed to parked: a shutdown of the harness, or the end of the
+    /// process, then leaves the call unanswered, and a resumed agent runs it again from the start
+    /// when it dispatches its open calls, rather than answering it with `unknown outcome`. A
+    /// cancel, an interrupt or a policy that drops its [`dispatch`](crate::Session::dispatch)
+    /// ends the wait and answers the call `cancelled`. The agent must have been given
     /// [`keep_parked_calls`](crate::Agent::keep_parked_calls).
     ///
     /// `wait` is first polled once a [`ToolCallParked`](crate::event::ToolCallParked) is journaled,
