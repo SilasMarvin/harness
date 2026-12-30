@@ -54,6 +54,7 @@ inputs given and the effects returned, which [`Machine/Io.lean`](Machine/Io.lean
 | Whatever `step` hands to the journal may follow what is durable by then, and `State::history` is what `replay` gives for the journal | `writes_legal` |
 | So the journal is legal, unless the agent resumed one that is not | `spawned_legal`, `resumed_legal` |
 | At most one write is unacknowledged. After a failed one only the finish is written, after the finish nothing. `Finished` is the last entry of its write | `writes_orderly` |
+| The first `Stop` is the one that is recorded, unless the finish was due by then, and `Finished` names it. Without a failed write, the calls left open are parked, and the agent keeps parked calls and was at most shut down | `stop_recorded`, `finish_closes` |
 
 The code has one more limit here: a list holds at most `usize::MAX` items. The theorems are about
 runs whose inputs are together no larger than a 32nd of that. The size counts each input, each
@@ -102,6 +103,7 @@ reaches it.
 | `Machine/Shape.lean`, `Machine/Legal.lean`, `Machine/Queued.lean` | What the writes that wait hold, and why they are legal one after the other |
 | `Machine/Good.lean`, `Machine/Run.lean` | The invariants together, and induction over the actions of a step |
 | `Machine/Drained.lean`, `Machine/Writes.lean` | When the kernel writes |
+| `Machine/Stops.lean`, `Machine/Finishes.lean` | What becomes of a stop, and what the finish says |
 | `Machine/Load.lean`, `Machine/Known.lean`, `Machine/Size.lean`, `Machine/Room.lean` | How long the lists of a state can get |
 | `Machine/Refine/` | The proof that each translated function returns what the model does |
 | `Check.lean` | The exported theorems, and the check of what they rest on |

@@ -476,7 +476,7 @@ inductive Act (i : Input) : Nat → Nat → State → Option Held → State → 
   | finishLost {s t : State} : Lost i s .finished t →
     Act i 0 0 s none (({ t with failed := true } : State).over false) none
   -- The end
-  | childrenClosed {s : State} : s.phase = .finishing →
+  | childrenClosed {s : State} : i = .childrenClosed → .input i ∈ s.log → s.phase = .finishing →
     Act i 0 0 s none { s with childrenClosed := true } none
   | returned {s : State} : i = .returned → s.phase = .running → Act i 1 0 s none s.leave none
   | closeChildren {s : State} : i = .returned → s.phase = .finishing →

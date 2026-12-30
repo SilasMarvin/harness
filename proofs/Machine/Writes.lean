@@ -339,26 +339,47 @@ theorem Ordered.new (keepParked : Bool) : Ordered (.new keepParked) := by
   · simp [State.new]
   · rintro ⟨es, how, h, -⟩; exact absurd h (ha _ _)
 
-theorem Ordered.step (o : Ordered s) (g : Good s) (c : i.Counted) : Ordered (s.step i) := by
+/-- To prove `P` of every state after a step, prove that each action keeps it. Between two actions
+the writes were in order. -/
+theorem Ordered.step_ind {P : State → Prop} (o : Ordered s) (g : Good s) (c : i.Counted)
+    (arrive : ∀ ticket, s.writing = none ∨ (∀ d, i ≠ .written d) →
+      P { s with log := s.log ++ [.input i], ticket := ticket })
+    (first : ∀ {d : Written} {w : Writing} {n m : Nat} {t : State} {h : Option Held},
+      i = .written d → s.writing = some w → Act (.written d) n m (s.arrive (.written d)) none t h →
+      t.writing = none → P t)
+    (act : ∀ {j : Input} {n m : Nat} {t t' : State} {h h' : Option Held}, Good t →
+      Disciplined t → (∀ d, j = .written d → t.writing = none) → P t → Act j n m t h t' h' →
+      P t') :
+    Ordered (s.step i) ∧ P (s.step i) := by
   rcases step_eq s i with ⟨⟨op, ht, -⟩, h⟩ | ⟨-, h⟩ <;> rw [h]
   · have hi : ∀ d, i ≠ .written d := by rintro d rfl; simp [Input.ticket] at ht
     have o' := o.disciplined.input i s.ticket (.inr hi)
     have g' := g.input c s.ticket (.inr hi)
-    exact ⟨o.drained, o'.act (fun _ => o.drained) g' (fun d hd => absurd hd (hi d))
-      (h := none) (.refused .usedTicket)⟩
+    have hw : ∀ d, i = .written d → s.writing = none := fun d hd => absurd hd (hi d)
+    exact ⟨⟨o.drained, o'.act (fun _ => o.drained) g' hw (h := none) (.refused .usedTicket)⟩,
+      act (h := none) g' o' hw (arrive _ (.inr hi)) (.refused .usedTicket)⟩
   · have dr := o.drained.take g c
-    refine Good.settle_ind (P := Ordered) (g.take c) ⟨dr, ?_⟩ fun g p a =>
-      ⟨p.drained.act g.queued g.sound a rfl, p.disciplined.act (fun _ => p.drained) g (by simp) a⟩
-    refine (Good.take_ind (P := fun t _ => Disciplined t ∧ (i.fails = false → Drained t)) g c
-      ?_ ?_ ?_).1
-    · exact fun hw => ⟨o.disciplined.input i _ hw, fun _ => o.drained⟩
+    refine Good.settle_ind (P := fun t => Ordered t ∧ P t) (g.take c) ?_ fun g p a =>
+      ⟨⟨p.1.drained.act g.queued g.sound a rfl,
+        p.1.disciplined.act (fun _ => p.1.drained) g (by simp) a⟩,
+        act g p.1.disciplined (by simp) p.2 a⟩
+    have := Good.take_ind (P := fun t _ =>
+      (Disciplined t ∧ (i.fails = false → Drained t)) ∧ P t) g c ?_ ?_ ?_
+    · exact ⟨⟨dr, this.1.1⟩, this.2⟩
+    · exact fun hw => ⟨⟨o.disciplined.input i _ hw, fun _ => o.drained⟩, arrive _ hw⟩
     · intro d w n m t h hi hw a ht
+      refine ⟨?_, first hi hw a ht⟩
       subst hi
       refine ⟨o.disciplined.answer g hw a ht, fun hf => ?_⟩
       exact Drained.act (s := s.arrive (.written d)) o.drained
         (g.queued.arrive _ _) (g.sound.arrive _ _) a hf
     · intro n m t t' h h' g hw p a
-      exact ⟨p.1.act p.2 g hw a, fun hf => (p.2 hf).act g.queued g.sound a hf⟩
+      exact ⟨⟨p.1.1.act p.1.2 g hw a, fun hf => (p.1.2 hf).act g.queued g.sound a hf⟩,
+        act g p.1.1 hw p.2 a⟩
+
+theorem Ordered.step (o : Ordered s) (g : Good s) (c : i.Counted) : Ordered (s.step i) :=
+  (o.step_ind (P := fun _ => True) g c (fun _ _ => trivial) (fun _ _ _ _ => trivial)
+    fun _ _ _ _ _ => trivial).1
 
 end State
 end Machine

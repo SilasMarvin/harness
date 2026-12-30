@@ -559,7 +559,7 @@ theorem walk_take (k : Sound s) (hf : s.Fresh i) :
     refine free (n := 0) ?_ (by omega) (by simp)
     simp only [take, Input.held]
     split
-    · exact (Act.childrenClosed ‹_›).one
+    · exact (Act.childrenClosed rfl hl ‹_›).one
     · exact .refl
 
 end Machine.State

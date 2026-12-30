@@ -1,6 +1,6 @@
 import History.Theorems
+import Machine.Finishes
 import Machine.Refine.Step
-import Machine.Writes
 
 /-!
 # The state machine keeps its promises
@@ -195,5 +195,30 @@ theorem writes_orderly (r : Run keepParked run g) (b : Bounded (View.log run)) :
     EachWrite Orderly (View.log run) := by
   have o := (r.model b (.new _) fun _ _ k c o => State.Ordered.step o k.good c).2
   simpa using o.disciplined.writes
+
+/-! ## 4. The finish -/
+
+/-- `Stopped` comes right after the first `Stop` of the run, with its cause, and so once at most.
+And that first `Stop` has it, unless the finish was due by then: the children had closed, a write
+had failed, or the agent was over. -/
+theorem stop_recorded (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    (∀ past cause rest, View.log run = past ++ .effect (.stopped cause) :: rest →
+      ∃ before, past = before ++ [.input (.stop cause)] ∧ ∀ c, .input (.stop c) ∉ before) ∧
+    ∀ past cause rest, View.log run = past ++ .input (.stop cause) :: rest →
+      (∀ c, .input (.stop c) ∉ past) → (∃ more, rest = .effect (.stopped cause) :: more) ∨
+        .input .childrenClosed ∈ past ∨ Failed past ∨
+          ∃ journaled, .effect (.over journaled) ∈ past := by
+  have k := (r.model (P := fun s => s.Ordered ∧ s.Stops) b ⟨.new _, .new _⟩
+    fun _ _ k c p => ⟨p.1.step k.good c, p.2.step p.1 k.good c⟩).2.2
+  exact ⟨by simpa using k.told, by simpa using k.first⟩
+
+/-- `Finished` names the recorded stop. Unless a write failed before, the calls that are open after
+it are parked, the agent keeps parked calls, and it was not stopped or only shut down. -/
+theorem finish_closes (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    ∃ base, Continues (View.log run) base ∧
+      EachWrite (Finishing keepParked base) (View.log run) := by
+  obtain ⟨base, j, w⟩ := (r.model (P := fun s => s.Ordered ∧ s.Finishes keepParked) b
+    ⟨.new _, .new _⟩ fun _ _ k c p => ⟨p.1.step k.good c, p.2.step p.1 k.good c⟩).2.2.writes
+  exact ⟨base, by simpa using j.continues, by simpa using w⟩
 
 end Machine

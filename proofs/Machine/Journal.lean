@@ -240,7 +240,7 @@ theorem Bases.act {base : List Entry} (k : Bases base s) (a : Act i n m s h s' h
 
 theorem Journaled.act {base : List Entry} (k : Journaled base s) (c : Counted s) (g : Given s.log)
     (a : Act i n m s h s' h') (ks : Sound s) :
-    ∃ base', Journaled base' s' ∧ (base' = base ∨ base = []) := by
+    ∃ base', Journaled base' s' ∧ (base' = base ∨ s.phase = .new) := by
   have hn := ks.new_writing
   by_cases hw : s'.writing = s.writing
   · obtain ⟨⟨es, hl, hq⟩, hh⟩ := a.quiet hw
@@ -261,7 +261,7 @@ theorem Journaled.act {base : List Entry} (k : Journaled base s) (c : Counted s)
         replays := by rw [hb, hh]; exact k.replays }
     · obtain ⟨-, hd, hn'⟩ := k.new hp
       have ⟨h1, h2⟩ := replay_agrees (g op journal seed hi) (planResume_replay hr)
-      refine ⟨journal, ?_, .inr (k.new hp).1⟩
+      refine ⟨journal, ?_, .inr hp⟩
       have hs : s.queue = [] := by
         have := ks.phase
         rw [hp] at this

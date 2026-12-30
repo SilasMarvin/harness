@@ -46,6 +46,11 @@ of a spawn, refused because the agent is journaled already. -/
 def Superseded (log : List Event) : Prop := ∃ es how, Answered log es how ∧
   (how ≠ .durable ∧ .spawned true ∈ es ∨ how = .refused ∧ .spawned false ∈ es)
 
+/-- The cause of the stop that the kernel recorded, if it did. -/
+def recorded (log : List Event) : Option Cause := log.findSome? fun
+  | .effect (.stopped cause) => some cause
+  | _ => none
+
 /-- `P past items` holds of each write, with `past` what happened before it. -/
 def EachWrite (P : List Event → List Item → Prop) (log : List Event) : Prop :=
   ∀ past items rest, log = past ++ .effect (.write items) :: rest → P past items
@@ -93,5 +98,16 @@ inductive Continues (log : List Event) : List Entry → Prop
   | spawned : .spawned true ∉ handed log → Continues log []
   | resumed {op : Nat} {base : List Entry} {seed : List Msg} :
     .input (.resume op base seed) ∈ log → .spawned false ∉ handed log → Continues log base
+
+/-- What a write that finishes the agent says. `base` is the journal the agent continues. -/
+structure Finishing (keepParked : Bool) (base : List Entry) (past : List Event)
+    (items : List Item) : Prop where
+  /-- It names the stop that was recorded. -/
+  cause : ∀ c, .finished c ∈ items.map (·.entry) → c = recorded past
+  /-- Unless a write failed, it leaves no call open but those the agent keeps parked. -/
+  closed : (∃ c, .finished c ∈ items.map (·.entry)) → ¬ Failed past →
+    ∀ call ∈ openCalls (origin base) (later base ++ durable past ++ items.map (·.entry)),
+      IsParked (later base ++ durable past ++ items.map (·.entry)) call ∧ keepParked = true ∧
+        (recorded past = none ∨ recorded past = some .shutDown)
 
 end Machine

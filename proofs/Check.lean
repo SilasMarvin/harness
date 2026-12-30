@@ -37,7 +37,9 @@ def exported : List Name := [
   -- 2. Every write is legal.
   ``Machine.writes_legal, ``Machine.spawned_legal, ``Machine.resumed_legal,
   -- 3. When the kernel writes.
-  ``Machine.writes_orderly]
+  ``Machine.writes_orderly,
+  -- 4. The finish.
+  ``Machine.stop_recorded, ``Machine.finish_closes]
 
 def standard : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
