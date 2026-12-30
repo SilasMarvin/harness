@@ -29,12 +29,7 @@ macro_rules! known {
 }
 
 /// Every known bug.
-pub const KNOWN: &[Known] = known! {
-    "cancel-late"
-    "`cancel` can return before the tokens of a descendant are cancelled, when another task was \
-     passing the same stop on to it."
-    ["cancel/late"]
-};
+pub const KNOWN: &[Known] = known! {};
 
 impl Known {
     pub fn plan(&self) -> Plan {

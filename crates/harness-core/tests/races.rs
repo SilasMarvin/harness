@@ -6,11 +6,16 @@ mod common;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::mpsc;
+use std::task::Context;
+use std::task::Wake;
+use std::task::Waker;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use common::Eager;
 use common::Gate;
+use common::SOON;
 use common::brief;
 use common::calls;
 use common::check_settled;
@@ -39,6 +44,7 @@ use harness_core::middleware::Next;
 use harness_core::text_content;
 use harness_testing::MemoryJournal;
 use harness_testing::Step;
+use tokio_util::sync::CancellationToken;
 
 /// How often a race is run. Each run tries another order of the agents.
 const ROUNDS: usize = 10;
@@ -384,4 +390,92 @@ fn an_interrupt_a_cancel_and_a_shutdown_at_once_leave_a_valid_history() {
         });
         assert_eq!(finishes(&journal).len(), 1);
     }
+}
+
+/// An agent that hands `tokens` its cancel token, spawns `child` and waits to be stopped.
+fn hands_token(tokens: &mpsc::Sender<(AgentId, CancellationToken)>, child: Option<Agent>) -> Agent {
+    let (tokens, child) = (tokens.clone(), Mutex::new(child));
+    let policy = policy(move |session| {
+        let child = child.lock().unwrap().take();
+        tokens.send((session.cx().agent_id(), session.cx().cancel_token())).unwrap();
+        async move {
+            if let Some(child) = child {
+                session.cx().spawn(child, Lifetime::Agent).execute().await?;
+            }
+            session.recv().await.map(|_| Arc::new(Message::assistant("received")))
+        }
+        .boxed()
+    });
+    Agent::new(provider([]), policy)
+}
+
+/// Tells that it is woken, and holds whoever wakes it until it is let go.
+struct Holds(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+
+impl Wake for Holds {
+    fn wake(self: Arc<Self>) {
+        self.0.send(()).unwrap();
+        self.1.lock().unwrap().recv_timeout(SOON).unwrap();
+    }
+}
+
+/// Whoever cancels the child is held as it wakes the first task it has to, and has cancelled the
+/// token of no other agent by then.
+#[test]
+fn a_cancel_cancels_the_tokens_below_an_agent_that_another_is_stopping() {
+    let (harness, _) = harness();
+    let (give, tokens) = mpsc::channel();
+    let grandchild = hands_token(&give, None);
+    let parent = hands_token(&give, Some(hands_token(&give, Some(grandchild))));
+    let parent = block_on(harness.spawn(parent).execute()).unwrap();
+    let [_, (child, child_token), (_, token)] =
+        [(); 3].map(|()| tokens.recv_timeout(SOON).unwrap());
+    let (woken, is_woken) = mpsc::channel();
+    let (let_go, goes_on) = mpsc::channel();
+    let waker = Waker::from(Arc::new(Holds(woken, Mutex::new(goes_on))));
+    let mut cancelled = Box::pin(child_token.cancelled());
+    assert!(cancelled.poll_unpin(&mut Context::from_waker(&waker)).is_pending());
+    std::thread::scope(|scope| {
+        let endpoint = harness.endpoint();
+        scope.spawn(move || endpoint.cancel(child).unwrap());
+        is_woken.recv_timeout(SOON).unwrap();
+        assert!(!token.is_cancelled());
+        let cancels = scope.spawn(|| {
+            parent.cancel();
+            token.is_cancelled()
+        });
+        // It waits for the other, or else has returned long before this.
+        std::thread::sleep(Duration::from_millis(50));
+        let_go.send(()).unwrap();
+        assert!(cancels.join().unwrap(), "it returned before the token was cancelled");
+    });
+    block_on(harness.shutdown());
+}
+
+/// Each of two agents is cancelled by a task that waits for the other's token, and which its waker
+/// polls on the spot.
+#[test]
+fn agents_that_cancel_each_other_as_their_tokens_wake_them_do_not_deadlock() {
+    common::on_a_thread("two cancels", || {
+        for _ in 0..ROUNDS {
+            let (harness, _) = harness();
+            let (give, tokens) = mpsc::channel();
+            let agents = [(); 2]
+                .map(|()| block_on(harness.spawn(hands_token(&give, None)).execute()).unwrap());
+            let agents = agents.map(Arc::new);
+            for _ in 0..2 {
+                let (id, token) = tokens.recv_timeout(SOON).unwrap();
+                let all = agents.clone();
+                common::run_inline(async move {
+                    token.cancelled().await;
+                    all.iter().filter(|agent| agent.id() != id).for_each(|agent| agent.cancel());
+                    all.iter().for_each(|agent| agent.cancel());
+                });
+            }
+            std::thread::scope(|scope| {
+                agents.iter().for_each(|agent| _ = scope.spawn(|| agent.cancel()));
+            });
+            block_on(harness.shutdown());
+        }
+    });
 }

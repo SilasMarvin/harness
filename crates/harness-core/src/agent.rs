@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use harness_kernel::Cause;
-
 use crate::content::Content;
 use crate::content::Message;
 use crate::driver::Driver;
@@ -162,9 +160,12 @@ impl AgentHandle {
         self.facts.name.as_deref()
     }
 
-    /// Cancel the agent and its descendants.
+    /// Cancel the agent and its descendants. When this returns, each of them that was running has
+    /// been told, and the [tokens](crate::Cx::cancel_token) of its [`Cx`](crate::Cx) and of its
+    /// calls in progress are cancelled, whoever else was stopping it. Only a waker that such a
+    /// token wakes does not wait here for tokens that another is cancelling.
     pub fn cancel(&self) {
-        self.driver.stop(Cause::Cancelled);
+        self.driver.cancel();
     }
 
     /// Interrupt the agent's work in progress without ending the agent, with `note`, a message
