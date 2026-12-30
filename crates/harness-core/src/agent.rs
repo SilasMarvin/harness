@@ -214,6 +214,10 @@ impl AgentHandle {
     /// does anything for it. If the work that served it has ended, or was interrupted already, this
     /// does nothing, so it never reaches work for a later delivery.
     ///
+    /// A policy that selects over a [`Session::step`](crate::Session::step) for the delivery and a
+    /// wait for the next must poll the step first, as with `biased` in `tokio::select!`: a wait
+    /// polled before the step begins ends the work on the delivery, and this then does nothing.
+    ///
     /// Fails as `interrupt` does, and with [`Error::Failed`](crate::Error::Failed) when the
     /// agent's inbox accepted no such delivery in this run, as when `delivery` was sent to another
     /// agent, or before the agent was resumed.

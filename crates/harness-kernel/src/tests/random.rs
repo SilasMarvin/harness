@@ -21,6 +21,7 @@ impl Random {
 
 pub const MENU: Menu = Menu {
     ops: true,
+    steps: true,
     samples: true,
     dispatch: &[1, 2],
     parks: true,

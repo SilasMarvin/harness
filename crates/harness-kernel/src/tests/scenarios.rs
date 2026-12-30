@@ -405,6 +405,53 @@ fn an_operation_reports_the_interrupt_that_a_wait_beside_it_finds() {
     expect(&mut state, script);
 }
 
+/// An agent whose policy waits for a delivery beside `request`, ticket 2, which has replied with
+/// call 1 open.
+fn landed(request: Request) -> State {
+    let mut state = running(false, vec![user()]);
+    let asked = Input::ModelEnded { op: 2, reply: Some(assistant(&[1])), text: false };
+    feed(&mut state, [begin(2, request), receive(3, Receive::Ready), asked]);
+    assert_eq!(step(&mut state, DURABLE), [reply(2, DONE)]);
+    state
+}
+
+#[test]
+fn a_policy_is_at_work_between_a_steps_reply_and_its_dispatch() {
+    let mut state = landed(Request::Step);
+    assert!(!state.is_waiting());
+    let source = Source::Interrupt(4);
+    let mark = Item { entry: Entry::Interrupted { note: false }, source };
+    let script = [
+        (interrupt(4), vec![]),
+        (
+            begin(5, Request::Dispatch { max: 1 }),
+            vec![Effect::Write(vec![result(1, Source::Cancelled), mark])],
+        ),
+        (DURABLE, vec![reply(4, REPORTED), reply(5, INTERRUPTED)]),
+    ];
+    expect(&mut state, script);
+    assert!(state.is_waiting());
+}
+
+#[test]
+fn a_policy_that_waits_after_a_call_rests_though_its_reply_left_calls_open() {
+    let mut state = landed(Request::Call);
+    assert!(state.is_waiting());
+    expect(&mut state, [(interrupt(4), vec![reply(4, IGNORED)])]);
+}
+
+#[test]
+fn a_step_dropped_with_its_reply_unseen_is_work_no_more() {
+    let mut state = landed(Request::Step);
+    let answer = result(1, Source::Cancelled);
+    let script = [
+        (Input::Drop(2), vec![Effect::Write(vec![answer])]),
+        (interrupt(4), vec![reply(4, IGNORED)]),
+    ];
+    expect(&mut state, script);
+    assert!(state.is_waiting());
+}
+
 /// The report of interrupt 4 is being written for call 2, which was interrupted while it served
 /// delivery 1. Two more are queued.
 fn reporting() -> State {

@@ -308,7 +308,7 @@ impl Inner {
     }
 
     /// Fails with what stopped `scope`, if it is stopped.
-    fn check_open(&mut self, scope: ScopeId, after: &mut After) -> Result<(), Cause> {
+    pub(super) fn check_open(&mut self, scope: ScopeId, after: &mut After) -> Result<(), Cause> {
         self.hear(after);
         match self.scopes.stopped(scope) {
             // A forgotten scope does not know that a shutdown ended the agent it was in.

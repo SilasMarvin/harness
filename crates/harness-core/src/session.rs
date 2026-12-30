@@ -290,19 +290,19 @@ impl Session {
         match ended {
             Ok(messages) if messages == *before => {
                 let same = |_: &mut _| Input::ContextEnded { op, end: ContextEnd::Same };
-                driver.chain_ended(op, String::new(), Ok(Vec::new()), same);
+                driver.chain_ended(op, None, Ok(Vec::new()), same);
             }
             Ok(messages) => {
                 let shapes = messages.clone();
                 let bodies = vec![Body::Context(messages)];
-                driver.chain_ended(op, String::new(), Ok(bodies), |ids| {
+                driver.chain_ended(op, None, Ok(bodies), |ids| {
                     let end = ContextEnd::Replace(ids.shapes(&shapes));
                     Input::ContextEnded { op, end }
                 });
             }
             Err(error) => {
                 let failed = |_: &mut _| Input::ContextEnded { op, end: ContextEnd::Failed };
-                driver.chain_ended(op, String::new(), Err(error), failed);
+                driver.chain_ended(op, None, Err(error), failed);
             }
         }
         waiting.await?;
@@ -350,14 +350,17 @@ impl Session {
 
     /// One model call, then [`dispatch`](Self::dispatch) of the reply's tool uses, at most
     /// `max_concurrency` at a time, whatever the stop reason. Dropping the future has the effect of
-    /// dropping the one it is in.
+    /// dropping the one it is in. The agent is at work from the start of the call to the end of the
+    /// dispatch: an interrupt between the two fails this, though the policy also waits for a
+    /// delivery. After a [`call`](Self::call) such a wait ends the work.
     pub async fn step(
         &mut self,
         request: ModelRequest,
         max_concurrency: NonZeroUsize,
     ) -> Result<Outcome> {
         let stepped = async {
-            let outcome = self.call_model(request).await?;
+            let outcome = self.call_model(request, Request::Step).await?;
+            // Without an await in between, a drop cannot leave the agent at work.
             self.answer_calls(max_concurrency).await?;
             Ok(outcome)
         };
@@ -391,13 +394,13 @@ impl Session {
     /// nevertheless, and as nobody has seen its tool uses, they are answered with `cancelled`
     /// results before the next operation.
     pub async fn call(&mut self, request: ModelRequest) -> Result<Outcome> {
-        let called = self.call_model(request).await;
+        let called = self.call_model(request, Request::Call).await;
         self.returns(called)
     }
 
-    async fn call_model(&self, request: ModelRequest) -> Result<Outcome> {
+    async fn call_model(&self, request: ModelRequest, call: Request) -> Result<Outcome> {
         let request = checked_request(request)?;
-        let waiting = self.begin(Asked::Call, Vec::new(), Request::Call);
+        let waiting = self.begin(Asked::Call, Vec::new(), call);
         self.run_model_chain(waiting, request, true).await
     }
 
@@ -492,7 +495,8 @@ impl Session {
         body: impl FnOnce(Outcome) -> Body,
     ) {
         let op = waiting.op();
-        let text = !streamed.trim().is_empty();
+        let streamed = Some(streamed).filter(|text| !text.trim().is_empty());
+        let text = streamed.is_some();
         let message = ended.as_ref().ok().map(|outcome| outcome.message.clone());
         let bodies = ended.map(|outcome| vec![body(outcome)]);
         self.driver().chain_ended(op, streamed, bodies, |ids| {

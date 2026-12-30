@@ -30,6 +30,7 @@ use common::provider;
 use common::run_inline;
 use common::starts;
 use common::tool;
+use common::yields;
 use futures::FutureExt;
 use harness_core::Agent;
 use harness_core::AgentHandle;
@@ -414,6 +415,14 @@ impl CustomEvent for Mark {
     const KIND: &'static str = "mark";
 }
 
+fn done() -> harness_core::Result<Arc<Message>> {
+    Ok(Arc::new(Message::assistant("done")))
+}
+
+fn is_mark(events: &[Arc<Event>]) -> bool {
+    matches!(&*events[0], Event::Custom(_))
+}
+
 #[tokio::test]
 async fn no_model_is_called_after_a_failed_write() {
     let provider = provider([Step::text("1"), Step::text("2"), Step::text("3")]);
@@ -472,6 +481,139 @@ async fn a_wait_during_a_step_does_not_take_the_steps_interrupt() {
     handle.join().await.unwrap();
     let events = brief(&journal.events_of(handle.id()));
     assert!(events.contains(&"interrupted".into()), "{events:?}");
+    check_settled(&harness, &journal).await;
+}
+
+/// The report of the interrupt waits behind another write as the call is dropped.
+#[tokio::test]
+async fn an_interrupted_call_dropped_before_its_report_is_written_keeps_its_text() {
+    let gate = Gate::new();
+    let hold = gate.clone();
+    let (harness, journal) =
+        faulty(move |_, events| is_mark(events).then(|| Fault::Hold(hold.clone())));
+    let policy = policy(move |session| {
+        let gate = gate.clone();
+        async move {
+            let request = session.build_request().await?;
+            let cx = session.cx().clone();
+            let recorder = cx.clone();
+            let mut events = Box::pin(async move { recorder.record(&Mark).await });
+            {
+                let mut call = Box::pin(session.call(request));
+                // It streams "partial" and stalls, while the record is being written.
+                for _ in 0..20 {
+                    assert!(futures::poll!(call.as_mut()).is_pending());
+                    let _ = futures::poll!(events.as_mut());
+                    tokio::task::yield_now().await;
+                }
+                gate.reached().await;
+                cx.interrupt(cx.agent_id(), None)?;
+                for _ in 0..5 {
+                    assert!(
+                        futures::poll!(call.as_mut()).is_pending(),
+                        "its report is not written"
+                    );
+                    tokio::task::yield_now().await;
+                }
+                // As a timeout around the call does.
+            }
+            gate.open();
+            events.await?;
+            session.push(Message::user("next")).await?;
+            done()
+        }
+        .boxed()
+    });
+    let steps = [Step::text("partial and more").stall_after("partial".len())];
+    let handle =
+        harness.spawn(Agent::new(provider(steps), policy)).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+    let history = brief_history(&handle.snapshot().history);
+    assert_eq!(history, [r#"user "go""#, r#"assistant "partial""#, r#"user "next""#]);
+    check_settled(&harness, &journal).await;
+}
+
+#[tokio::test]
+async fn an_interrupt_as_a_step_writes_its_reply_fails_the_step_though_the_policy_also_waits() {
+    let gate = Gate::new();
+    let hold = gate.clone();
+    let (harness, journal) = faulty(move |_, events| {
+        let reply = matches!(&*events[0], Event::MessageAppended(m) if m.stop.is_some());
+        reply.then(|| Fault::Hold(hold.clone()))
+    });
+    let ran = Arc::new(AtomicBool::new(false));
+    let runs = ran.clone();
+    let act = tool("act", move |_, _| {
+        runs.store(true, SeqCst);
+        async { Ok(ToolValue::text("acted")) }.boxed()
+    });
+    let stepped = Arc::new(Mutex::new(None));
+    let result = stepped.clone();
+    let policy = policy(move |session| {
+        let result = result.clone();
+        async move {
+            let request = session.build_request().await?;
+            let cx = session.cx().clone();
+            let step = tokio::select! {
+                biased;
+                step = session.step(request, ONE) => step.map(drop),
+                _ = cx.wait_for_delivery() => panic!("nothing is delivered"),
+            };
+            *result.lock().unwrap() = Some(step);
+            done()
+        }
+        .boxed()
+    });
+    let agent = Agent::new(provider([calls("act", &["a"])]), policy).tool(act);
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    gate.reached().await;
+    handle.interrupt(None).unwrap();
+    gate.open();
+    handle.join().await.unwrap();
+    let stepped = stepped.lock().unwrap().take().unwrap();
+    assert!(matches!(stepped, Err(Error::Interrupted)), "{stepped:?}");
+    assert!(!ran.load(SeqCst), "the interrupted step ran its tool");
+    check_settled(&harness, &journal).await;
+}
+
+/// The policy waits for the next delivery from after the step that serves this one began.
+#[tokio::test]
+async fn an_interrupt_of_a_delivery_reaches_the_step_that_serves_it_though_the_policy_also_waits() {
+    let (harness, journal) = faulty(|_, _| None);
+    let running = Gate::new();
+    let runs = running.clone();
+    let act = tool("act", move |_, _| {
+        let runs = runs.clone();
+        async move {
+            runs.hold().await;
+            Ok(ToolValue::text("acted"))
+        }
+        .boxed()
+    });
+    let policy = policy(move |session| {
+        async move {
+            session.recv().await?;
+            let request = session.build_request().await?;
+            let cx = session.cx().clone();
+            let step = tokio::select! {
+                biased;
+                step = session.step(request, ONE) => step.map(drop),
+                _ = cx.wait_for_delivery() => panic!("nothing else is delivered"),
+            };
+            assert!(matches!(step, Err(Error::Interrupted)), "{step:?}");
+            done()
+        }
+        .boxed()
+    });
+    let agent = Agent::new(provider([calls("act", &["a"])]), policy).tool(act);
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let delivery = harness.endpoint().send(handle.id(), text_content("work")).unwrap();
+    running.reached().await;
+    handle.interrupt_delivery(delivery, None).unwrap();
+    yields().await;
+    running.open();
+    let joined = handle.join().await;
+    assert!(joined.is_ok(), "{joined:?}");
     check_settled(&harness, &journal).await;
 }
 
@@ -742,6 +884,31 @@ async fn a_resume_dropped_before_its_write_can_be_made_again() {
     let again = tokio::time::timeout(Duration::from_millis(500), again).await;
     let refused = matches!(again, Ok(Err(Error::DuplicateAgent(_))));
     assert!(!refused, "the dropped resume still holds the id");
+}
+
+/// Spawn middleware that runs the rest of its chain on a task of its own.
+struct Detaches;
+
+#[async_trait]
+impl Middleware<Spawn> for Detaches {
+    async fn handle(&self, req: SpawnReq, next: Next<Spawn>) -> harness_core::Result<AgentHandle> {
+        tokio::spawn(next.run(req)).await.expect("it does not panic")
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_resume_is_given_up_though_a_middleware_goes_on_with_it() {
+    let (journal, id) = crashed().await;
+    let harness = Harness::builder(journal.clone()).layer_spawn(Arc::new(Detaches)).build();
+    let agent = || looping([Step::text("done")]).tool(Arc::new(HangingRecovery::default()));
+    assert!(drop_after(8, harness.resume(id, agent()).execute()).await.is_none());
+    // The task hears of it.
+    yields().await;
+    let next = harness.resume(id, Agent::new(provider([]), common::waiting())).execute();
+    let handle = tokio::time::timeout(SOON, next).await.unwrap().unwrap();
+    handle.cancel();
+    assert!(matches!(handle.join().await, Err(Error::Cancelled)));
+    check_settled_after(1, &harness, &journal).await;
 }
 
 /// The start that was given up is still being cleared away when the next asks for its id. The next

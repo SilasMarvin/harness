@@ -43,10 +43,9 @@ impl Ids {
         number
     }
 
-    /// The id that goes by `number`, which [`number`](Self::number) gave and
-    /// [`keep`](Self::keep) has not forgotten.
-    pub(crate) fn name(&self, number: CallId) -> &str {
-        &self.names[&number]
+    /// The id that goes by `number`, unless [`keep`](Self::keep) has forgotten it.
+    pub(crate) fn name(&self, number: CallId) -> Option<&str> {
+        self.names.get(&number).map(|name| &**name)
     }
 
     pub(crate) fn added(&self) -> usize {
@@ -65,7 +64,7 @@ impl Ids {
     }
 
     pub(crate) fn names(&self, numbers: &[CallId]) -> Vec<String> {
-        numbers.iter().map(|number| self.name(*number).to_string()).collect()
+        numbers.iter().filter_map(|number| self.name(*number)).map(str::to_string).collect()
     }
 
     pub(crate) fn shape(&mut self, message: &Message) -> harness_kernel::Message {

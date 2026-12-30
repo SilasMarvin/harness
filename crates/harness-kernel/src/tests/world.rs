@@ -114,8 +114,11 @@ pub struct World {
     last: u64,
     replied: bool,
     unseen: bool,
-    /// The calls that were open when a dispatch was dropped, and the length of the journal then.
-    abandoned: (Vec<u64>, usize),
+    /// The policy learned of this step's reply, and is about to dispatch the calls it left open.
+    between: Option<u64>,
+    /// The calls that were open when a dispatch was dropped, the length of the journal then, and
+    /// the dispatch.
+    abandoned: (Vec<u64>, usize, u64),
 }
 
 impl World {
@@ -157,7 +160,8 @@ impl World {
             last: 0,
             replied: false,
             unseen: false,
-            abandoned: (Vec::new(), 0),
+            between: None,
+            abandoned: (Vec::new(), 0, 0),
         }
     }
 
@@ -184,6 +188,11 @@ impl World {
     /// An operation whose future still waits.
     pub fn in_op(&self) -> bool {
         self.asked.values().any(|a| matches!(a.want, Want::Op(_)))
+    }
+
+    /// The policy is in an operation, or between the two of a step.
+    fn works(&self) -> bool {
+        self.in_op() || self.between.is_some()
     }
 
     fn waits(&self) -> bool {
@@ -240,7 +249,7 @@ impl World {
     /// The policy does nothing but wait for input. With the inbox closed, a wait lasts only while
     /// an interrupt is journaled for it.
     fn only_waits(&self) -> bool {
-        self.running() && self.waits() && !self.in_op() && !self.closed
+        self.running() && self.waits() && !self.works() && !self.closed
     }
 
     /// An operation that ended while the policy also waited for input leaves it idle.
@@ -416,6 +425,7 @@ impl World {
                 self.unseen = false;
                 self.last = *op;
                 self.replied = false;
+                self.between = None;
                 return ask(Want::Op(request.clone()));
             }
             Input::Record { op } => {
@@ -443,7 +453,7 @@ impl World {
                 if *how == Receive::Ready
                     && self.running()
                     && self.may_interrupt()
-                    && !self.in_op()
+                    && !self.works()
                     && !(self.closed && (self.pending.is_some() || self.waits()))
                 {
                     self.rest();
@@ -478,8 +488,9 @@ impl World {
                 if let Some(Asked { want: Want::Op(Request::Dispatch { .. }), .. }) =
                     self.asked.get(op)
                 {
-                    self.abandoned = (view(&self.journal).open, self.journal.len());
+                    self.abandoned = (view(&self.journal).open, self.journal.len(), *op);
                 }
+                self.between = self.between.filter(|step| step != op);
                 self.chains.remove(op);
                 self.cuts.remove(op);
                 let ready = Want::Receive(Receive::Ready);
@@ -554,6 +565,7 @@ impl World {
                 if !nothing {
                     self.returned = true;
                     self.closed = true;
+                    self.between = None;
                     self.wake();
                     self.forget_interrupts();
                     self.chains.clear();
@@ -803,6 +815,13 @@ impl World {
         if self.chains.contains_key(&op) {
             return Err(format!("{asked:?} answered {reply:?} while its chain ran"));
         }
+        if asked.want == Want::Op(Request::Step) && reply.is_ok() {
+            // An operation asked for since begins at once, or its calls are answered if it is a
+            // dispatch that was dropped.
+            let last = self.asked.range(op..).all(|(_, a)| !matches!(a.want, Want::Op(_)));
+            let left = !view(&self.journal).open.is_empty();
+            self.between = (last && left && self.abandoned.2 < op).then_some(op);
+        }
         self.rest_if_idle();
         let durable = !self.failed;
         match (&asked.want, reply) {
@@ -894,7 +913,7 @@ impl World {
                     (Request::Dispatch { .. }, Ok(_)) => {
                         ensure!(view(&self.journal).open.is_empty(), "a dispatch left calls open");
                     }
-                    (Request::Call, Ok(_)) => {
+                    (Request::Call | Request::Step, Ok(_)) => {
                         let replied =
                             written.iter().any(|e| matches!(e, Entry::Message { reply: true, .. }));
                         ensure!(replied, "a call whose reply is not durable");
@@ -918,7 +937,10 @@ impl World {
                     }
                     (Request::Context, Ok(_)) => {}
                     (_, Err(Error::Invalid(_))) => {}
-                    (Request::Context | Request::Call | Request::Sample, Err(Error::Failed)) => {}
+                    (
+                        Request::Context | Request::Call | Request::Step | Request::Sample,
+                        Err(Error::Failed),
+                    ) => {}
                     (_, Err(Error::Closed)) => {
                         ensure!(!self.running(), "{request:?} refused while running");
                     }
@@ -963,7 +985,7 @@ impl World {
 
     /// A wait for input ends without a word of the pending interrupt, which someone else reports.
     fn check_hides_none(&self) -> Check {
-        let other = self.in_op() || self.waits();
+        let other = self.works() || self.waits();
         ensure!(self.pending.is_none() || other, "a wait hid {:?}", self.pending);
         Ok(())
     }
@@ -1081,7 +1103,7 @@ impl World {
         if world.running() && !world.failed {
             let now = view(&world.journal);
             let kept = |c: &u64| world.keep && now.parked.contains(c);
-            let (calls, at) = &world.abandoned;
+            let (calls, at, _) = &world.abandoned;
             let since = &world.journal[*at..];
             let answered = |c: &u64| kept(c) || since.iter().any(|e| answered(e).contains(c));
 
