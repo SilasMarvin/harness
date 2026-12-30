@@ -3,6 +3,15 @@
 
 #![cfg(target_os = "linux")]
 
+mod act;
+mod agent;
+mod check;
+mod journal;
 mod lane;
+mod plan;
+mod policy;
 mod rng;
+mod rules;
+mod run;
 mod sched;
+mod world;
