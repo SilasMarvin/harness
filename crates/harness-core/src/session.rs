@@ -75,8 +75,6 @@ pub struct Session {
     view: View,
     /// See [`restored_len`](Self::restored_len).
     pub(crate) restored: usize,
-    /// Instructions a resume could not apply while calls it left parked are open.
-    pub(crate) instructions: Option<Arc<Message>>,
 }
 
 /// A copy of an agent's history, as its journal has it.
@@ -96,8 +94,8 @@ impl Session {
         context_chain: Next<ContextUpdate>,
         model_chain: Next<ModelCall>,
     ) -> Self {
-        let (view, restored, instructions) = (View::default(), 0, None);
-        Self { cx, provider, params, context_chain, model_chain, view, restored, instructions }
+        let (view, restored) = (View::default(), 0);
+        Self { cx, provider, params, context_chain, model_chain, view, restored }
     }
 
     fn driver(&self) -> &Arc<Driver> {
@@ -247,7 +245,9 @@ impl Session {
     /// to build a request for the history that runs context middleware. It first runs the agent's
     /// context middleware ([`ContextUpdate`]) over the history and, if the result differs,
     /// checkpoints it as [`checkpoint_context`](Self::checkpoint_context) does, so the request
-    /// reflects any compaction. With no context layers it changes nothing.
+    /// reflects any compaction. With no context layers it changes nothing, except that the first
+    /// one to succeed applies the [`instructions`](crate::Agent::instructions) of a resume that
+    /// left calls parked.
     ///
     /// Sub-agents the context middleware spawned are cancelled once the chain returns, and this
     /// waits for them. Dropping the future drops the chain and cancels them; a checkpoint already
@@ -268,14 +268,14 @@ impl Session {
 
     /// Run the context middleware, over the history with the instructions that a resume could not
     /// apply, and replace the history with what it returns.
-    async fn update_context(&mut self) -> Result<()> {
+    async fn update_context(&self) -> Result<()> {
         let driver = self.driver().clone();
         let mut waiting = self.begin(Asked::Context, Vec::new(), Request::Context);
         let (scope, stop) = waiting.run().await?;
         let scope = CallScope::new(driver.clone(), scope);
         // An operation dropped before this one may have changed the history until just now.
-        let Live { history: before, mut last_reply, .. } = driver.live();
-        let history = match &self.instructions {
+        let Live { history: before, mut last_reply, instructions, .. } = driver.live();
+        let history = match &instructions {
             Some(instructions) => {
                 if let Some(reply) = &mut last_reply {
                     reply.measures_context = false;
@@ -297,7 +297,7 @@ impl Session {
             }
             Ok(messages) => {
                 let shapes = messages.clone();
-                let bodies = vec![Body::Context(messages)];
+                let bodies = vec![Body::Context { messages, instructed: instructions.is_some() }];
                 driver.chain_ended(op, None, Ok(bodies), |ids| {
                     let end = ContextEnd::Replace(ids.shapes(&shapes));
                     Input::ContextEnded { op, end }
@@ -309,7 +309,9 @@ impl Session {
             }
         }
         waiting.await?;
-        self.instructions = None;
+        if instructions.is_some() {
+            driver.instructed();
+        }
         Ok(())
     }
 
@@ -533,7 +535,9 @@ impl Session {
     /// of every call have finished when this returns.
     ///
     /// Dropping the future stops the calls as an interrupt does. The next operation waits until
-    /// they and their sub-agents have finished and every call is answered.
+    /// they and their sub-agents have finished and every call is answered. So does the agent's end
+    /// if the policy returns instead. Parked calls are answered too, unless a shutdown begins
+    /// before the calls have finished.
     pub async fn dispatch(&mut self, max_concurrency: NonZeroUsize) -> Result<()> {
         let dispatched = self.answer_calls(max_concurrency).await;
         self.returns(dispatched)

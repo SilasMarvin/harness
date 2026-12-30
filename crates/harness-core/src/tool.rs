@@ -140,21 +140,36 @@ impl UnansweredCall {
         &self.journal
     }
 
-    /// The sub-agents the call spawned: every agent whose first `AgentSpawned` names the resumed
-    /// agent as its parent and this tool use as its `tool_use`, in the order of their first
-    /// record. Reads every agent's records.
+    /// The sub-agents the call spawned, in every run of the agent, in the order of their first
+    /// record: every agent whose first record is an `AgentSpawned` that names the resumed agent as
+    /// its parent and this tool use as its `tool_use`, and follows the message with the tool use.
+    /// One spawned before that message belongs to an earlier call with the same id. Reads every
+    /// agent's records.
     pub fn sub_agents(&self) -> BoxStream<'static, Result<AgentId>> {
         let (journal, parent, tool_use) =
             (self.journal.clone(), self.agent, self.tool_use.id.clone());
         Box::pin(async_stream::try_stream! {
+            // No checkpoint follows the message of an unanswered call.
+            let mut records = journal.load_resume(parent);
+            let mut asked = None;
+            while let Some(record) = records.next().await {
+                let record = record?;
+                if let Event::MessageAppended(appended) = &*record.event
+                    && appended.message.tool_uses().iter().any(|asks| asks.id == tool_use)
+                {
+                    asked = Some(record.seq);
+                }
+            }
             let mut agents = journal.agents();
             while let Some(agent) = agents.next().await {
                 let agent = agent?;
                 let mut records = journal.load(agent);
                 while let Some(record) = records.next().await {
-                    if let Event::AgentSpawned(spawned) = &*record?.event {
+                    let record = record?;
+                    if let Event::AgentSpawned(spawned) = &*record.event {
                         if spawned.lineage.parent() == Some(parent)
                             && spawned.tool_use.as_deref() == Some(tool_use.as_str())
+                            && asked.is_some_and(|asked| record.seq > asked)
                         {
                             yield agent;
                         }

@@ -47,8 +47,11 @@ const UNKNOWN_OUTCOME: &str =
 /// What a request brings to be written.
 pub(crate) enum Body {
     Message(Arc<Message>),
-    /// The history a checkpoint puts in place.
-    Context(Vec<Arc<Message>>),
+    /// The history a checkpoint puts in place. `instructed`: with the [`Live::instructions`].
+    Context {
+        messages: Vec<Arc<Message>>,
+        instructed: bool,
+    },
     /// A model's reply. `measured`: its request held the whole history.
     Reply {
         outcome: Outcome,
@@ -86,6 +89,7 @@ pub(super) enum Change {
     Replace {
         messages: Vec<Arc<Message>>,
         reply: bool,
+        instructed: bool,
     },
     /// A model call completed. `call`: its number and turn, if this agent made it.
     Completed {
@@ -123,10 +127,10 @@ impl Inner {
                     self.append(&shape.results, source, &mut batch)?;
                 }
                 Entry::Checkpoint(checkpoint) => {
-                    let Body::Context(messages) = self.given(source)? else {
+                    let Body::Context { messages, instructed } = self.given(source)? else {
                         return Err(Missing("a checkpoint's messages"));
                     };
-                    self.replace(messages, checkpoint.turns, &checkpoint, &mut batch);
+                    self.replace(messages, instructed, &checkpoint, &mut batch);
                 }
                 Entry::Interrupted { note } => {
                     batch.add(AgentInterrupted { agent: self.id, note });
@@ -195,7 +199,7 @@ impl Inner {
                     });
                     self.changes.push(Change::Append(message, None));
                 }
-                Body::Context(_) | Body::Sample(_) | Body::Event(_) => {
+                Body::Context { .. } | Body::Sample(_) | Body::Event(_) => {
                     return Err(Missing("a message"));
                 }
             },
@@ -293,13 +297,10 @@ impl Inner {
     /// write. `history` is the restored history once every result recovered is appended. While it
     /// has open calls no checkpoint may replace it, so the session does it later.
     fn reinstruct(&mut self, history: History, batch: &mut Batch) {
-        let Some(instructions) = self.instructions.take() else { return };
         if !history.open().is_empty() {
-            if let Some(start) = &mut self.start {
-                start.session.instructions = Some(instructions);
-            }
             return;
         }
+        let Some(instructions) = &self.live.instructions else { return };
         let mut messages = (*self.live.history).clone();
         for change in &self.changes {
             if let Change::Append(message, _) = change {
@@ -312,15 +313,16 @@ impl Inner {
             reply: history.ends_in_reply(),
             interrupted: history.is_interrupted(),
         };
-        let messages = with_instructions(&messages, &instructions);
-        self.replace(messages, history.turns(), &checkpoint, batch);
+        let messages = with_instructions(&messages, instructions);
+        self.replace(messages, true, &checkpoint, batch);
     }
 
-    /// Replace the history with `messages`. `checkpoint` says the rest.
+    /// Replace the history with `messages`. `checkpoint` says the rest, and `instructed` is that of
+    /// [`Body::Context`].
     fn replace(
         &mut self,
         messages: Vec<Arc<Message>>,
-        turn: u32,
+        instructed: bool,
         checkpoint: &harness_kernel::Checkpoint,
         batch: &mut Batch,
     ) {
@@ -331,12 +333,12 @@ impl Inner {
             version: ContextCheckpoint::VERSION,
             lineage,
             messages: messages.clone(),
-            turn,
+            turn: checkpoint.turns,
             last_stop: reply.map(|reply| reply.outcome.stop.clone()),
             last_usage: reply.map(|reply| reply.outcome.usage),
             interrupted: checkpoint.interrupted,
         });
-        self.changes.push(Change::Replace { messages, reply: checkpoint.reply });
+        self.changes.push(Change::Replace { messages, reply: checkpoint.reply, instructed });
     }
 
     /// The agent's result, now final unless this fails to be written, and its event.
@@ -388,8 +390,11 @@ impl Inner {
                         self.live.last_reply = reply;
                     }
                 }
-                Change::Replace { messages, reply } => {
+                Change::Replace { messages, reply, instructed } => {
                     replaced = true;
+                    if instructed {
+                        self.live.instructions = None;
+                    }
                     self.live.last_reply = self.live.last_reply.take().filter(|_| reply);
                     if let (Some(reply), Some(last)) = (&mut self.live.last_reply, messages.last())
                     {
@@ -421,7 +426,7 @@ impl Inner {
         for body in self.given.values().flatten() {
             match body {
                 Body::Message(message) => messages.push(message),
-                Body::Context(context) => messages.extend(context),
+                Body::Context { messages: context, .. } => messages.extend(context),
                 Body::Reply { outcome, .. } | Body::Sample(outcome) => {
                     messages.push(&outcome.message);
                 }

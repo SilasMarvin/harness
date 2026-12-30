@@ -140,7 +140,8 @@ pub enum Error {
     /// A request's recipient answered with an error
     /// ([`Cx::reply_error`](crate::Cx::reply_error)); holds it. The error is the recipient's, not
     /// this agent's: `ErrorReply(Cancelled)` means the work answering the request was cancelled,
-    /// while this agent's own cancel is a bare [`Error::Cancelled`].
+    /// while this agent's own cancel is a bare [`Error::Cancelled`]. A recipient that answers with
+    /// an `ErrorReply` it received passes it on as it is.
     #[error("the recipient replied with an error: {0}")]
     ErrorReply(#[source] Arc<Error>),
 

@@ -250,7 +250,7 @@ impl State {
             }
             Phase::Finishing => {
                 holds!(!thens.iter().any(ends), "the start is over, the finish not due");
-                let rest = self.pending.is_empty()
+                let rest = self.pending.iter().all(|p| p.dropped)
                     && self.samples.is_empty()
                     && self.telling.is_empty()
                     && self.waits.is_empty()

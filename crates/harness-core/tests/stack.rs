@@ -262,6 +262,32 @@ fn a_model_request_that_nests_too_deep_is_refused() {
     });
 }
 
+/// Each hop passes on, as its own error, the one its last request failed with.
+#[test]
+fn an_error_that_many_replies_pass_on_is_dropped_safely() {
+    if !in_own_process("an_error_that_many_replies_pass_on_is_dropped_safely") {
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
+        let (asker, answerer) = (harness.endpoint(), harness.endpoint());
+        let mut error = Error::Failed("first".into());
+        for _ in 0..200_000 {
+            let ask = asker.request(answerer.id(), text_content("q"), Duration::MAX);
+            let answer = async {
+                let asked = answerer.recv().await.unwrap();
+                answerer.reply_error(&asked, error.clone()).unwrap();
+            };
+            error = tokio::join!(ask, answer).0.unwrap_err();
+        }
+        let Error::ErrorReply(first) = &error else { panic!("{error}") };
+        assert!(matches!(&**first, Error::Failed(text) if text == "first"), "{first}");
+        drop(error);
+        harness.shutdown().await;
+    });
+}
+
 struct DeepSchema;
 
 #[async_trait]

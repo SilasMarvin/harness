@@ -410,7 +410,8 @@ impl Cx {
     }
 
     /// Answer `to` with `error`: the requester's `request` fails with [`Error::ErrorReply`]
-    /// holding it. Fails as [`reply`](Self::reply) does.
+    /// holding it, or with `error` itself if that is an `ErrorReply`. Fails as
+    /// [`reply`](Self::reply) does.
     ///
     /// Replying with the error of work that [`Error::Cancelled`] or [`Error::ShutDown`] stopped
     /// gives the requester an `ErrorReply` holding it; without the reply it fails with
@@ -466,10 +467,11 @@ impl Cx {
     }
 
     /// Run `wait`, a wait for something outside the agent, such as a person's approval, with the
-    /// tool call this `Cx` was handed to parked: a shutdown of the harness, and any other end of
-    /// the agent's run but a cancel or an interrupt, then leaves the call unanswered, and a resumed
-    /// agent runs it again from the start when it dispatches its open calls, rather than answering
-    /// it with `unknown outcome`. The agent must have been given
+    /// tool call this `Cx` was handed to parked: a shutdown of the harness, or the end of the
+    /// process, then leaves the call unanswered, and a resumed agent runs it again from the start
+    /// when it dispatches its open calls, rather than answering it with `unknown outcome`. A
+    /// cancel, an interrupt or a policy that drops its [`dispatch`](crate::Session::dispatch)
+    /// ends the wait and answers the call `cancelled`. The agent must have been given
     /// [`keep_parked_calls`](crate::Agent::keep_parked_calls).
     ///
     /// `wait` is first polled once a [`ToolCallParked`](crate::event::ToolCallParked) is journaled,
@@ -478,6 +480,11 @@ impl Cx {
     /// the wait it does again: park before any other effect, and make `wait` one that can be
     /// started again. A call that awaits several things parks around each in turn, or around all of
     /// them at once.
+    ///
+    /// A call that a resumed agent runs again counts as parked from its start until this returns in
+    /// that run. So it must park again before it acts, also if it finds that what it waited for has
+    /// come. One that acts without that is still taken to have done nothing: if a shutdown stops it
+    /// or the process ends before its result is journaled, the next resumed agent runs it again.
     ///
     /// Fails with [`Error::Failed`] if the agent does not keep parked calls, if the call is parked
     /// already, or if this `Cx` was not handed to a call that answers the model, as one made with
