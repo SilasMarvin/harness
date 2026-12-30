@@ -50,6 +50,11 @@ fn provider() -> OpenAI {
     OpenAI::builder().api_key("test").model("gpt-test").build().unwrap()
 }
 
+fn provider_with_tool_result_images() -> OpenAI {
+    let builder = OpenAI::builder().api_key("test").model("gpt-test");
+    builder.tool_result_images(true).build().unwrap()
+}
+
 fn provider_at(url: &str) -> OpenAI {
     OpenAI::builder().api_key("test").model("gpt-test").base_url(url).build().unwrap()
 }
@@ -455,7 +460,7 @@ fn json_tool_result_is_sent_as_its_json_text() {
 
 #[test]
 fn multimodal_tool_result_emits_array_content() {
-    let p = provider();
+    let p = provider_with_tool_result_images();
     let tr = ToolResult {
         id: "c1".into(),
         content: vec![
@@ -984,7 +989,8 @@ fn error_tool_result_with_image_gets_a_leading_error_part() {
         is_error: true,
     };
     let req = request(vec![message(Role::Tool, vec![Block::ToolResult(tr)])]);
-    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    let v =
+        serde_json::to_value(provider_with_tool_result_images().build_wire(&req).unwrap()).unwrap();
     let parts = v["messages"][0]["content"].as_array().expect("parts");
     assert_eq!(parts.len(), 3);
     assert_eq!(parts[0], json!({"type": "text", "text": "Error: "}));
@@ -1288,10 +1294,49 @@ fn an_exhausted_balance_and_an_overloaded_model_are_told_from_their_status() {
 }
 
 #[test]
-fn an_assistant_message_with_no_blocks_is_omitted() {
-    let req = request(vec![Arc::new(Message::user("q")), message(Role::Assistant, vec![])]);
+fn a_message_with_no_blocks_is_omitted() {
+    for role in [Role::System, Role::User, Role::Assistant] {
+        let req = request(vec![Arc::new(Message::user("q")), message(role, vec![])]);
+        let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+        assert_eq!(v["messages"].as_array().unwrap().len(), 1, "{v}");
+    }
+}
+
+/// `content` is "Required unless `tool_calls` or `function_call` is specified".
+#[tokio::test]
+async fn a_reply_cut_off_while_reasoning_is_not_sent_back_without_content() {
+    let chunks = delta_chunks(
+        &[json!({"role": "assistant", "reasoning_content": "Let me think"})],
+        "length",
+    );
+    let events: Vec<_> = assemble(chunks).collect().await;
+    let Some(ProviderEvent::Done { content, .. }) = events.into_iter().last() else {
+        panic!("no reply")
+    };
+    let req = request(vec![
+        Arc::new(Message::user("q")),
+        message(Role::Assistant, content),
+        Arc::new(Message::user("go on")),
+    ]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
-    assert_eq!(v["messages"].as_array().unwrap().len(), 1, "{v}");
+    let sent = &v["messages"][1];
+    assert_eq!(
+        *sent,
+        json!({"role": "assistant", "content": "", "reasoning_content": "Let me think"})
+    );
+}
+
+/// "For tool messages, only type `text` is supported."
+#[test]
+fn an_image_in_a_tool_result_is_not_sent_in_a_tool_message() {
+    let image = Image { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() };
+    for is_error in [false, true] {
+        let content = vec![Block::text("see"), Block::Image(image.clone())];
+        let result = ToolResult { id: "c1".into(), content, is_error };
+        let messages = || vec![message(Role::Tool, vec![Block::ToolResult(result.clone())])];
+        assert_unsupported(messages(), "harness_middleware::LowerBlocks");
+        assert_unsupported(messages(), "OpenAIBuilder::tool_result_images");
+    }
 }
 
 #[test]

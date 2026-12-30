@@ -66,16 +66,18 @@ const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 /// blocks from requests with `harness_middleware::LowerBlocks`.
 ///
 /// An assistant message is sent as its reasoning, its other content and its tool calls, in that
-/// order, which is the only order the API has; one with no blocks is left out. The text blocks of
-/// a tool result are sent as one string, joined with line feeds.
+/// order, which is the only order the API has; one with only reasoning is sent with empty content.
+/// A message with no blocks is left out, whatever its role. The text blocks of a tool result are
+/// sent as one string, joined with line feeds. The API takes no images in a tool result, so one
+/// is unsupported unless [`tool_result_images`](OpenAIBuilder::tool_result_images) is set.
 ///
 /// A reply has [`ToolUse`](Block::ToolUse) blocks only if the model finished it: one that stopped
 /// for any reason but `EndTurn` or `ToolUse`, such as the output token limit, has none, since its
-/// last call may lack arguments. Finished arguments that are not a JSON object are kept as a string
-/// of the text the model wrote, and sent back as `{"raw_arguments": "<text>"}`, since some
-/// compatible servers take only an object. A response that ends before `data: [DONE]` fails the
-/// call with a retryable error. Output the provider has no block for, such as audio or citations,
-/// fails the call as unsupported.
+/// last call may lack arguments. Finished arguments that are not a JSON object, or hold an integer
+/// that 64 bits do not, are kept as a string of the text the model wrote, and sent back as
+/// `{"raw_arguments": "<text>"}`, since some compatible servers take only an object. A response
+/// that ends before `data: [DONE]` fails the call with a retryable error. Output the provider has
+/// no block for, such as audio or citations, fails the call as unsupported.
 ///
 /// Every [`ModelParams`] field is sent (`stop_sequences` as `stop`, `disable_thinking` as
 /// `"reasoning_effort": "none"`, each `extra` entry as a top-level request field), and the
@@ -89,6 +91,7 @@ pub struct OpenAI {
     model: String,
     max_tokens: Option<u64>,
     include_usage: bool,
+    tool_result_images: bool,
 }
 
 impl std::fmt::Debug for OpenAI {
@@ -98,6 +101,7 @@ impl std::fmt::Debug for OpenAI {
             .field("model", &self.model)
             .field("max_tokens", &self.max_tokens)
             .field("include_usage", &self.include_usage)
+            .field("tool_result_images", &self.tool_result_images)
             .finish_non_exhaustive()
     }
 }
@@ -112,7 +116,7 @@ impl OpenAI {
         check_temperature(&req.params)?;
         let mut messages: Vec<wire::Message> = Vec::with_capacity(req.messages.len());
         for m in &req.messages {
-            messages.extend(message_to_wire(m)?);
+            messages.extend(message_to_wire(m, self.tool_result_images)?);
         }
         let tools: Vec<wire::Tool> = req
             .tools
@@ -193,6 +197,7 @@ pub struct OpenAIBuilder {
     model: Option<String>,
     max_tokens: Option<u64>,
     include_usage: Option<bool>,
+    tool_result_images: bool,
     http_client: Option<Client>,
 }
 
@@ -253,6 +258,15 @@ impl OpenAIBuilder {
         self
     }
 
+    /// Whether images in tool results are sent, for compatible servers that take them. Defaults to
+    /// false: the API takes only text there, so such a request fails as unsupported. To send it
+    /// all the same, replace the images with `harness_middleware::LowerBlocks`, as with text that
+    /// describes them.
+    pub fn tool_result_images(mut self, send: bool) -> Self {
+        self.tool_result_images = send;
+        self
+    }
+
     /// Send requests with `client` instead of the default one, which follows no redirects and sets
     /// no connect, read or total timeout, so a stalled connection or stream waits indefinitely.
     ///
@@ -280,6 +294,7 @@ impl OpenAIBuilder {
             model,
             max_tokens: self.max_tokens,
             include_usage: self.include_usage.unwrap_or(true),
+            tool_result_images: self.tool_result_images,
         })
     }
 }
@@ -287,14 +302,19 @@ impl OpenAIBuilder {
 /// Convert one harness `Message` into OpenAI messages.
 ///
 /// A tool message flattens to one OpenAI tool message per `ToolResult` block (OpenAI requires one
-/// tool message per `tool_call_id`). An assistant message with no blocks maps to none, since OpenAI
-/// requires content or tool calls. Every other message maps to a single OpenAI message.
-fn message_to_wire(m: &Message) -> Result<Vec<wire::Message>, ProviderError> {
+/// tool message per `tool_call_id`). A message with no blocks maps to none, since OpenAI requires
+/// content or tool calls. Every other message maps to a single OpenAI message.
+fn message_to_wire(
+    m: &Message,
+    tool_result_images: bool,
+) -> Result<Vec<wire::Message>, ProviderError> {
     match m.role {
-        Role::Tool => m.content.iter().map(tool_result_to_wire).collect(),
+        _ if m.content.is_empty() => Ok(vec![]),
+        Role::Tool => {
+            m.content.iter().map(|b| tool_result_to_wire(b, tool_result_images)).collect()
+        }
         Role::System => Ok(vec![wire::Message::System { content: text_parts(m, "system")? }]),
         Role::User => Ok(vec![wire::Message::User { content: content_parts(m, "user")? }]),
-        Role::Assistant if m.content.is_empty() => Ok(vec![]),
         Role::Assistant => {
             let mut parts: Vec<ContentPart> = Vec::new();
             let mut reasoning_content: Option<String> = None;
@@ -327,18 +347,25 @@ fn message_to_wire(m: &Message) -> Result<Vec<wire::Message>, ProviderError> {
                     | Block::Custom(_) => parts.push(content_part(b, "assistant")?),
                 }
             }
-            let content = if parts.is_empty() {
-                AssistantContent::Null
-            } else {
-                AssistantContent::Parts(parts)
+            let content = match (parts.is_empty(), tool_calls.is_empty()) {
+                (false, _) => AssistantContent::Parts(parts),
+                (true, false) => AssistantContent::Null,
+                (true, true) => AssistantContent::Text(String::new()),
             };
             Ok(vec![wire::Message::Assistant { content, reasoning_content, tool_calls }])
         }
     }
 }
 
-fn tool_result_to_wire(b: &Block) -> Result<wire::Message, ProviderError> {
+fn tool_result_to_wire(b: &Block, images: bool) -> Result<wire::Message, ProviderError> {
     let tr = b.as_tool_result().ok_or_else(|| unsupported(b, "tool"))?;
+    if !images && tr.content.iter().any(|b| matches!(b, Block::Image(_))) {
+        return Err(ProviderError::unsupported(
+            "OpenAI Chat Completions cannot represent an `image` block in a tool result; rewrite \
+             it with `harness_middleware::LowerBlocks`, or set \
+             `OpenAIBuilder::tool_result_images` for a server that takes them",
+        ));
+    }
     let mut parts =
         tr.content.iter().map(|b| content_part(b, "tool result")).collect::<Result<Vec<_>, _>>()?;
     let texts: Option<Vec<&str>> = parts
