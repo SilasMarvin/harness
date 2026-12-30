@@ -12,7 +12,7 @@ macro_rules! scenarios {
 const SCENARIOS: &[(&str, &str)] = scenarios![
     "tools" "same-ids" "crash" "conversation" "sub-agents" "shutdown" "cancel" "steps"
     "dropped-step" "requests" "waiting" "layers" "compaction" "two-runtimes" "cycle" "interrupts"
-    "deliveries" "invoked" "parked" "parked-stops" "interrupted-deliveries" "elsewhere" "watching"
+    "deliveries" "invoked" "parked" "parked-stops" "interrupted-deliveries" "elsewhere" "drawn" "watching"
     "after-errors" "two-sub-agents" "asked-back" "asked-apart" "dropped-write" "invoked-apart"
     "delivery-of-another" "spawn-unpolled" "resume-unpolled" "abandon-unpolled"
     "dropped-outside-runtime" "waker-panics-at-spawn" "waker-panics-at-unreserve"

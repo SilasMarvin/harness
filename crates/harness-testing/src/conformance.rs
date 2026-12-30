@@ -153,6 +153,7 @@ fn message(agent: AgentId, text: &str) -> Arc<Event> {
         message: Arc::new(Message::user(text)),
         usage: None,
         stop: None,
+        counted: false,
     })
 }
 
@@ -234,6 +235,7 @@ fn every_event(agent: AgentId) -> Vec<Arc<Event>> {
             message: Arc::new(Message::assistant("reply")),
             usage: Some(usage),
             stop: Some(StopReason::EndTurn),
+            counted: false,
         }),
         event(ModelCallCompleted { agent, call: 1, turn: None, stop: StopReason::EndTurn, usage }),
         event(AgentInterrupted { agent, note: true }),

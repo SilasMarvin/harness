@@ -419,14 +419,23 @@ impl Session {
         self.run_model_chain(waiting, request, true).await
     }
 
-    /// Append `outcome`, the reply of a model call made elsewhere, as by an agent of another
-    /// program, to the history as [`call`](Self::call) appends its own: it counts a turn, it
-    /// becomes the [`last_reply`](Self::last_reply), and its tool uses are to be
-    /// [dispatched](Self::dispatch). The same replies are refused. Its usage is journaled with it
-    /// and counts in [`AgentHandle::usage`](crate::AgentHandle::usage) as a call's does, but no
-    /// event reports a model call. Fails with [`Error::Interrupted`] or [`Error::Cancelled`],
-    /// appending nothing, if the agent was interrupted or cancelled before. Dropping the future
-    /// does what dropping a `call` that has its reply does.
+    /// Append `outcome`, a [`sample`](Self::sample) to keep, or the reply of a model call made
+    /// elsewhere, as by an agent of another program, to the history as [`call`](Self::call) appends
+    /// its own: it counts a turn, it becomes the [`last_reply`](Self::last_reply), and its tool
+    /// uses are to be [dispatched](Self::dispatch). The same replies are refused. Its usage is
+    /// journaled with it, but no event reports a model call. Fails with [`Error::Interrupted`] or
+    /// [`Error::Cancelled`], appending nothing, if the agent was interrupted or cancelled before.
+    /// Dropping the future does what dropping a `call` that has its reply does.
+    ///
+    /// A model call is counted once in [`AgentHandle::usage`](crate::AgentHandle::usage) and in
+    /// what [`usage`](crate::usage) reads from a journal:
+    ///
+    /// - An outcome that a session returned was counted for the agent that made the call. Appending
+    ///   it counts nothing, however often, whichever agent appends it, and also if its fields were
+    ///   changed since. So does appending a clone, or that of a [`last_reply`](Self::last_reply).
+    /// - One made with [`Outcome::new`] is counted for this agent each time it is appended. To edit
+    ///   a reply a session returned, set the outcome's [`message`](Outcome::message) rather than
+    ///   make another outcome.
     pub async fn append_reply(&mut self, outcome: Outcome) -> Result<()> {
         let appended = self.append_outcome(outcome).await;
         self.returns(appended)
@@ -489,7 +498,8 @@ impl Session {
         scope.close().await;
         let ended = ended.and_then(|outcome| {
             let message = checked_message(outcome.message, "the reply")?;
-            Ok(Outcome { message, offered: Some(offered), ..outcome })
+            // Whatever the chain brought, this call used it.
+            Ok(Outcome { message, offered: Some(offered), counted: false, ..outcome })
         });
         let replied = ended.as_ref().ok().cloned();
         self.replied(&waiting, call.take_streamed(), ended, |outcome| match appends {
@@ -497,6 +507,7 @@ impl Session {
             false => Body::Sample(outcome),
         });
         waiting.await?;
+        let replied = replied.map(|outcome| Outcome { counted: true, ..outcome });
         replied.ok_or_else(|| Error::Failed("the call completed without a reply".into()))
     }
 
@@ -679,8 +690,9 @@ async fn until_stopped<T>(stop: &Stop, chain: impl Future<Output = Result<T>>) -
 }
 
 /// The result of a model call. One a session returns also carries the tools the policy's request
-/// let the model call, which bind [`Session::dispatch`]; clones keep
-/// them, and an outcome built with [`new`](Self::new) has none, so every tool runs.
+/// let the model call, which bind [`Session::dispatch`], and that its usage is counted, so that
+/// [`Session::append_reply`] does not count it again. Clones keep both. An outcome built with
+/// [`new`](Self::new) has neither: every tool runs, and appending it counts its usage.
 #[derive(Clone)]
 pub struct Outcome {
     /// The assistant reply, appended to the agent's history. Its tool uses are the ones
@@ -691,6 +703,8 @@ pub struct Outcome {
     /// Tokens the call used.
     pub usage: Usage,
     pub(crate) offered: Option<Arc<[String]>>,
+    /// Its usage counts as an agent's already.
+    pub(crate) counted: bool,
 }
 
 /// The latest reply appended to an agent's history, as [`Session::last_reply`] reports it.
@@ -712,7 +726,7 @@ pub struct LastReply {
 impl Outcome {
     /// An outcome of `message`, which stopped for `stop` and used `usage`.
     pub fn new(message: Arc<Message>, stop: StopReason, usage: Usage) -> Self {
-        Self { message, stop, usage, offered: None }
+        Self { message, stop, usage, offered: None, counted: false }
     }
 
     /// The reply's tool uses, in order.

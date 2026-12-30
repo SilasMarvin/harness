@@ -18,6 +18,7 @@ use serde_json::Value;
 use super::Append;
 use super::Checker;
 use super::Life;
+use super::is_drawn;
 use super::is_elsewhere;
 use super::messages::Busy;
 use super::replay;
@@ -214,7 +215,8 @@ impl Checker<'_> {
     /// gave may call every tool.
     fn offered(&self, life: &Life, reply: &Message) -> Vec<&str> {
         let answer = reply.text().rsplit(' ').next().and_then(|number| number.parse::<u64>().ok());
-        let calls = self.between(life.from, life.to).filter(|_| !is_elsewhere(reply));
+        let calls =
+            self.between(life.from, life.to).filter(|_| !is_elsewhere(reply) || is_drawn(reply));
         let offered = calls.filter_map(|(_, what)| match what {
             What::ModelCall { agent, answer: a, tools, .. }
                 if *agent == life.agent && Some(*a) == answer =>
@@ -487,12 +489,14 @@ impl Checker<'_> {
                             Some(Event::ModelCallCompleted(_)) if is_elsewhere(&m.message) => false,
                             _ if is_elsewhere(&m.message) => {
                                 m.usage.map(|usage| usage.input_tokens) == self.used(m)
+                                    && m.counted == is_drawn(&m.message)
                             }
                             Some(Event::ModelCallCompleted(completed)) => {
                                 completed.turn == Some(turn + 1)
                                     && completed.stop == *stop
                                     && Some(completed.usage) == m.usage
                                     && self.used(m) == Some(completed.usage.input_tokens)
+                                    && !m.counted
                             }
                             _ => false,
                         };

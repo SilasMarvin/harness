@@ -828,6 +828,7 @@ async fn crashed_run(journal: &MemoryJournal, messages: Vec<Message>) -> AgentId
             message: Arc::new(m),
             usage: None,
             stop: None,
+            counted: false,
         }))
     }));
     journal.append(&events).await.unwrap();
@@ -951,6 +952,7 @@ async fn changed_instructions_are_checkpointed_after_the_repair_of_a_crashed_dis
         message: Arc::new(tool_uses(&["a"])),
         usage: Some(harness_core::Usage::default()),
         stop: Some(harness_core::StopReason::ToolUse),
+        counted: false,
     };
     journal.append(&[Arc::new(reply.into())]).await.unwrap();
 
@@ -1513,7 +1515,13 @@ async fn a_call_recovers_its_sub_agents_of_every_run() {
     };
     let appended = |message| {
         let message = Arc::new(message);
-        Arc::new(Event::from(MessageAppended { agent: parent, message, usage: None, stop: None }))
+        Arc::new(Event::from(MessageAppended {
+            agent: parent,
+            message,
+            usage: None,
+            stop: None,
+            counted: false,
+        }))
     };
     let checkpoint = ContextCheckpoint {
         agent: parent,

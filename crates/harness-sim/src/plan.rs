@@ -373,6 +373,8 @@ pub enum Operation {
     Dispatch,
     /// As [`Move::AppendReply`] does, without the dispatch.
     AppendReply(Reply),
+    /// As [`Move::SampleThenAppend`] does, without the dispatch.
+    SampleThenAppend,
     Push,
     Checkpoint,
 }
@@ -392,6 +394,8 @@ pub enum Move {
     CallSampleDispatch,
     /// Draw this many replies at once and append none.
     Sample(usize),
+    /// Draw a reply, append it with another text, and dispatch its tool uses.
+    SampleThenAppend,
     /// Step, and at the same time wait this long for a delivery.
     StepAndWatch(Micros),
     /// Run one operation of the session, dropped after `give_up`, and at the same time each of
@@ -995,6 +999,7 @@ impl Generator {
             9 => Move::CallThenDispatch(self.time()),
             10 if self.rng.one_in(2) => Move::CallThenDispatch(self.time()),
             10 => Move::CallSampleDispatch,
+            11 if self.rng.one_in(2) => Move::SampleThenAppend,
             11 => Move::Sample(1 + self.rng.below(2)),
             12 => Move::StepAndWatch(self.time()),
             13 if self.rng.one_in(3) => Move::Discard(self.time()),
@@ -1035,7 +1040,8 @@ impl Generator {
         let op = match self.rng.below(16) {
             0..=4 => Operation::Step,
             5..=7 => Operation::Call,
-            8 | 9 => Operation::Sample,
+            8 => Operation::Sample,
+            9 => Operation::SampleThenAppend,
             10 | 11 => Operation::Dispatch,
             12 => Operation::BuildRequest,
             13 => Operation::AppendReply(self.reply()),

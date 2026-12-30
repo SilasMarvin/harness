@@ -650,7 +650,8 @@ mod tests {
             let mut events: Vec<Arc<Event>> = vec![Arc::new(spawned.into())];
             for message in messages {
                 let message = Arc::new(message);
-                let appended = MessageAppended { agent, message, usage: None, stop: None };
+                let appended =
+                    MessageAppended { agent, message, usage: None, stop: None, counted: false };
                 events.push(Arc::new(appended.into()));
             }
             events.extend(finished.map(|f| Arc::new(Event::from(f))));
@@ -727,7 +728,13 @@ mod tests {
             let calling = Message::new(Role::Assistant, vec![Block::ToolUse(call)]);
             for message in [Message::tool_results(vec![result]), calling] {
                 let message = Arc::new(message);
-                let appended = MessageAppended { agent: parent, message, usage: None, stop: None };
+                let appended = MessageAppended {
+                    agent: parent,
+                    message,
+                    usage: None,
+                    stop: None,
+                    counted: false,
+                };
                 journal.append(&[Arc::new(appended.into())]).await.unwrap();
             }
 

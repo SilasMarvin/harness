@@ -11,7 +11,6 @@ use crate::Error;
 use crate::content::Message;
 use crate::event::ContextCheckpoint;
 use crate::event::CustomEvent;
-use crate::event::MessageAppended;
 use crate::foreign;
 use crate::id::AgentId;
 use crate::provider::AgentUsage;
@@ -231,7 +230,8 @@ pub fn is_open(records: impl IntoIterator<Item = Record>) -> bool {
 /// [`AgentHandle::usage`](crate::AgentHandle::usage) counts them: each journaled
 /// [`ModelCallCompleted`](crate::event::ModelCallCompleted), and for a reply journaled without one
 /// (by [`Session::append_reply`](crate::Session::append_reply), or before model calls were
-/// journaled) the usage on its [`MessageAppended`](crate::event::MessageAppended). Pass records
+/// journaled) the usage on its [`MessageAppended`](crate::event::MessageAppended), unless that was
+/// [counted](crate::event::MessageAppended::counted) before. Pass records
 /// from [`Journal::load`] or [`JournalRead::scan`], of one agent or many, each agent's in sequence
 /// order; not [`Journal::load_resume`], which leaves out what came before a context checkpoint.
 pub fn usage(records: impl IntoIterator<Item = Record>) -> AgentUsage {
@@ -253,8 +253,10 @@ pub fn usage(records: impl IntoIterator<Item = Record>) -> AgentUsage {
         if let Some(completed) = completed {
             used.add(completed.usage);
         }
-        if let Event::MessageAppended(MessageAppended { usage: Some(usage), .. }) = &*record.event {
-            replies.insert(agent, *usage);
+        if let Event::MessageAppended(appended) = &*record.event
+            && let Some(usage) = appended.usage.filter(|_| !appended.counted)
+        {
+            replies.insert(agent, usage);
         }
     }
     for usage in replies.into_values() {
@@ -370,7 +372,8 @@ pub(crate) fn journal_error(error: Error) -> Error {
 }
 
 fn restored_reply(message: Arc<Message>, stop: StopReason, usage: Usage) -> LastReply {
-    LastReply { outcome: Outcome::new(message, stop, usage), measures_context: false }
+    let outcome = Outcome { counted: true, ..Outcome::new(message, stop, usage) };
+    LastReply { outcome, measures_context: false }
 }
 
 /// Keeps nothing and loads nothing: a runtime built with it is not durable, and nothing it runs
@@ -451,6 +454,7 @@ mod tests {
                 message: Arc::new(Message::user("hi")),
                 usage: None,
                 stop: None,
+                counted: false,
             })),
         };
         let agent = AgentId::new();
@@ -481,6 +485,7 @@ mod tests {
             message: Arc::new(Message::assistant("ok")),
             usage: Some(usage),
             stop: Some(StopReason::EndTurn),
+            counted: false,
         })
     }
 
@@ -495,6 +500,7 @@ mod tests {
             message: Arc::new(Message::user("go")),
             usage: None,
             stop: None,
+            counted: false,
         })
     }
 
