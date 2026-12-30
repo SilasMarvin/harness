@@ -73,10 +73,9 @@ pub(super) enum Change {
         messages: Vec<Arc<Message>>,
         reply: bool,
     },
-    /// A model call completed.
+    /// A model call completed. `call`: its number and turn, if this agent made it.
     Completed {
-        call: u64,
-        turn: Option<u32>,
+        call: Option<(u64, Option<u32>)>,
         usage: Usage,
     },
 }
@@ -211,12 +210,14 @@ impl Inner {
         self.changes.push(Change::Append(outcome.message.clone(), Some(reply)));
     }
 
-    /// The model call `op` made, if it made one, completed with `outcome`.
+    /// The model call that `op` made, or whose reply it brought, completed with `outcome`.
     fn completed(&mut self, op: Ticket, outcome: &Outcome, batch: &mut Batch) {
-        let Some((call, turn)) = self.model_calls.remove(&op) else { return };
         let (stop, usage) = (outcome.stop.clone(), outcome.usage);
-        batch.add(ModelCallCompleted { agent: self.id, call, turn, stop, usage });
-        self.changes.push(Change::Completed { call, turn, usage });
+        let made = self.model_calls.remove(&op);
+        if let Some((call, turn)) = made {
+            batch.add(ModelCallCompleted { agent: self.id, call, turn, stop, usage });
+        }
+        self.changes.push(Change::Completed { call: made, usage });
     }
 
     /// Append the result of `call`, one the policy dispatched.
@@ -355,7 +356,7 @@ impl Inner {
     /// The write in progress failed with `error`.
     pub(super) fn lose_changes(&mut self, error: Error, after: &mut After) {
         for change in std::mem::take(&mut self.changes) {
-            if let Change::Completed { call, turn, .. } = change {
+            if let Change::Completed { call: Some((call, turn)), .. } = change {
                 self.model_call_failed(call, turn, &error, after);
             }
         }

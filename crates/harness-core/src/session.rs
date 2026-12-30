@@ -392,10 +392,10 @@ impl Session {
     /// program, to the history as [`call`](Self::call) appends its own: it counts a turn, it
     /// becomes the [`last_reply`](Self::last_reply), and its tool uses are to be
     /// [dispatched](Self::dispatch). The same replies are refused. Its usage is journaled with it
-    /// but not added to [`AgentHandle::usage`](crate::AgentHandle::usage), since this agent made
-    /// no model call. Fails with [`Error::Interrupted`] or [`Error::Cancelled`], appending nothing,
-    /// if the agent was interrupted or cancelled before. Dropping the future does what dropping a
-    /// `call` that has its reply does.
+    /// and counts in [`AgentHandle::usage`](crate::AgentHandle::usage) as a call's does, but no
+    /// event reports a model call. Fails with [`Error::Interrupted`] or [`Error::Cancelled`],
+    /// appending nothing, if the agent was interrupted or cancelled before. Dropping the future
+    /// does what dropping a `call` that has its reply does.
     pub async fn append_reply(&mut self, outcome: Outcome) -> Result<()> {
         checked_message(outcome.message.clone(), "the reply")?;
         let session = self.synced();

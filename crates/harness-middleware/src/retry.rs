@@ -69,7 +69,7 @@ impl Middleware<ModelCall> for Retry {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Err(Error::Cancelled),
-                        _ = tokio::time::sleep(delay) => {}
+                        _ = req.cx.sleep(delay) => {}
                     }
                     attempt += 1;
                 }

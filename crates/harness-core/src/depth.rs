@@ -126,9 +126,28 @@ pub(crate) fn drop_deep<T: Send + 'static>(value: T) {
     }
 }
 
-/// `content`, unless it nests deeper than [`MAX_DEPTH`], which fails naming it `what`.
+/// Whether the JSON each block of `content` holds nests at most [`MAX_DEPTH`] levels deep, and at
+/// most `levels` with the tool results around it, which are two levels each.
+fn content_fits(content: &[Block], levels: usize) -> bool {
+    let most = levels.min(MAX_DEPTH);
+    content.iter().all(|block| match block {
+        Block::Json(json) => fits(&json.value, most),
+        Block::ToolUse(call) => fits(&call.input, most),
+        Block::Custom(custom) => {
+            most > 0 && custom.data().values().all(|field| fits(field, most - 1))
+        }
+        Block::ToolResult(result) => levels > 1 && content_fits(&result.content, levels - 2),
+        Block::Text(_) | Block::Image(_) | Block::Thinking(_) | Block::RedactedThinking(_) => true,
+    })
+}
+
+/// How deep the content of a message may nest: as deep as a tool's result can, and the result
+/// block that then holds it.
+const MAX_CONTENT_DEPTH: usize = MAX_DEPTH + 2;
+
+/// `content`, unless it nests too deep to be kept, which fails naming it `what`.
 pub(crate) fn checked_content(content: Content, what: &str) -> Result<Content> {
-    if content.iter().all(|block| block_fits(block, MAX_DEPTH)) {
+    if content_fits(&content, MAX_CONTENT_DEPTH) {
         return Ok(content);
     }
     dismantle_content(content);
@@ -137,7 +156,7 @@ pub(crate) fn checked_content(content: Content, what: &str) -> Result<Content> {
 
 /// [`checked_content`] for the content of `message`.
 pub(crate) fn checked_message(message: Arc<Message>, what: &str) -> Result<Arc<Message>> {
-    if message.content.iter().all(|block| block_fits(block, MAX_DEPTH)) {
+    if content_fits(&message.content, MAX_CONTENT_DEPTH) {
         return Ok(message);
     }
     // A caller that kept a clone is left to drop it.
@@ -218,6 +237,25 @@ mod tests {
             assert!(tool_value_fits(&value, depth), "{value:?}");
             assert!(!tool_value_fits(&value, depth - 1), "{value:?}");
         }
+    }
+
+    #[test]
+    fn a_message_holds_whatever_a_provider_parses_or_a_tool_returns() {
+        let result =
+            |content| Block::ToolResult(ToolResult { id: "a".into(), content, is_error: false });
+        let json = |levels| Block::Json(Json { value: deep(levels) });
+        let results = |levels| (0..levels).fold(vec![Block::text("x")], |c, _| vec![result(c)]);
+        let kept = |content| checked_content(content, "it").is_ok();
+        assert!(kept(vec![json(MAX_DEPTH)]) && !kept(vec![json(MAX_DEPTH + 1)]));
+        for value in [
+            ToolValue::Json(deep(MAX_DEPTH)),
+            ToolValue::Block(json(MAX_DEPTH - 1)),
+            ToolValue::Block(results(MAX_DEPTH / 2).remove(0)),
+        ] {
+            assert!(tool_value_fits(&value, MAX_DEPTH));
+            assert!(kept(vec![result(value.into_content())]));
+        }
+        assert!(!kept(results(MAX_DEPTH)));
     }
 
     #[test]

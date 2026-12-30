@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
@@ -12,6 +13,7 @@ use crate::Error;
 use crate::content::Message;
 use crate::event::ContextCheckpoint;
 use crate::event::CustomEvent;
+use crate::event::MessageAppended;
 use crate::harness::panic_message;
 use crate::id::AgentId;
 use crate::provider::AgentUsage;
@@ -222,18 +224,33 @@ pub fn is_open(records: impl IntoIterator<Item = Record>) -> bool {
     })
 }
 
-/// What the model calls recorded in `records` used: the sum of their
-/// [`ModelCallCompleted`](crate::event::ModelCallCompleted)s, as
-/// [`AgentHandle::usage`](crate::AgentHandle::usage) counts them. A reply appended with
-/// [`Session::append_reply`](crate::Session::append_reply) made no model call. Pass records from
-/// [`Journal::load`] or [`JournalRead::scan`], of one agent or many; not
-/// [`Journal::load_resume`], which leaves out what came before a context checkpoint.
+/// What the model calls recorded in `records` used, as
+/// [`AgentHandle::usage`](crate::AgentHandle::usage) counts them: each journaled
+/// [`ModelCallCompleted`](crate::event::ModelCallCompleted), and for a reply journaled without one
+/// (by [`Session::append_reply`](crate::Session::append_reply), or before model calls were
+/// journaled) the usage on its [`MessageAppended`](crate::event::MessageAppended). Pass records
+/// from [`Journal::load`] or [`JournalRead::scan`], of one agent or many, each agent's in sequence
+/// order; not [`Journal::load_resume`], which leaves out what came before a context checkpoint.
 pub fn usage(records: impl IntoIterator<Item = Record>) -> AgentUsage {
     let mut used = AgentUsage::default();
+    // A reply's usage, until the agent's next record shows whether a completion follows it.
+    let mut replies: HashMap<AgentId, Usage> = HashMap::new();
     for record in records {
+        let Some(agent) = record.event.agent() else { continue };
+        let reply = replies.remove(&agent);
         if let Event::ModelCallCompleted(completed) = &*record.event {
             used.add(completed.usage);
+            continue;
         }
+        if let Some(usage) = reply {
+            used.add(usage);
+        }
+        if let Event::MessageAppended(MessageAppended { usage: Some(usage), .. }) = &*record.event {
+            replies.insert(agent, *usage);
+        }
+    }
+    for usage in replies.into_values() {
+        used.add(usage);
     }
     used
 }
@@ -475,14 +492,16 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_made_elsewhere_counts_no_model_call() {
+    fn a_reply_without_a_completion_counts_its_own_usage() {
         let agent = AgentId::new();
-        let used = usage([
-            completed(agent, None, tokens(10)),
-            reply(agent, tokens(10)),
-            reply(agent, tokens(20)),
-        ]);
-        assert_eq!((used.model_calls, used.tokens.input_tokens), (1, 10));
+        let used = usage([prompt(agent), reply(agent, tokens(10)), prompt(agent)]);
+        assert_eq!((used.model_calls, used.tokens.total()), (1, 11));
+        let used = usage([prompt(agent), reply(agent, tokens(10))]);
+        assert_eq!(
+            (used.model_calls, used.tokens.total()),
+            (1, 11),
+            "a reply the records end with"
+        );
     }
 
     #[test]
