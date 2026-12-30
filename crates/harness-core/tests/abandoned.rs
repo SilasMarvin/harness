@@ -419,6 +419,10 @@ fn done() -> harness_core::Result<Arc<Message>> {
     Ok(Arc::new(Message::assistant("done")))
 }
 
+fn is_mark(events: &[Arc<Event>]) -> bool {
+    matches!(&*events[0], Event::Custom(_))
+}
+
 #[tokio::test]
 async fn no_model_is_called_after_a_failed_write() {
     let provider = provider([Step::text("1"), Step::text("2"), Step::text("3")]);
@@ -477,6 +481,55 @@ async fn a_wait_during_a_step_does_not_take_the_steps_interrupt() {
     handle.join().await.unwrap();
     let events = brief(&journal.events_of(handle.id()));
     assert!(events.contains(&"interrupted".into()), "{events:?}");
+    check_settled(&harness, &journal).await;
+}
+
+/// The report of the interrupt waits behind another write as the call is dropped.
+#[tokio::test]
+async fn an_interrupted_call_dropped_before_its_report_is_written_keeps_its_text() {
+    let gate = Gate::new();
+    let hold = gate.clone();
+    let (harness, journal) =
+        faulty(move |_, events| is_mark(events).then(|| Fault::Hold(hold.clone())));
+    let policy = policy(move |session| {
+        let gate = gate.clone();
+        async move {
+            let request = session.build_request().await?;
+            let cx = session.cx().clone();
+            let recorder = cx.clone();
+            let mut events = Box::pin(async move { recorder.record(&Mark).await });
+            {
+                let mut call = Box::pin(session.call(request));
+                // It streams "partial" and stalls, while the record is being written.
+                for _ in 0..20 {
+                    assert!(futures::poll!(call.as_mut()).is_pending());
+                    let _ = futures::poll!(events.as_mut());
+                    tokio::task::yield_now().await;
+                }
+                gate.reached().await;
+                cx.interrupt(cx.agent_id(), None)?;
+                for _ in 0..5 {
+                    assert!(
+                        futures::poll!(call.as_mut()).is_pending(),
+                        "its report is not written"
+                    );
+                    tokio::task::yield_now().await;
+                }
+                // As a timeout around the call does.
+            }
+            gate.open();
+            events.await?;
+            session.push(Message::user("next")).await?;
+            done()
+        }
+        .boxed()
+    });
+    let steps = [Step::text("partial and more").stall_after("partial".len())];
+    let handle =
+        harness.spawn(Agent::new(provider(steps), policy)).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+    let history = brief_history(&handle.snapshot().history);
+    assert_eq!(history, [r#"user "go""#, r#"assistant "partial""#, r#"user "next""#]);
     check_settled(&harness, &journal).await;
 }
 

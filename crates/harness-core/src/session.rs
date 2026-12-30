@@ -290,19 +290,19 @@ impl Session {
         match ended {
             Ok(messages) if messages == *before => {
                 let same = |_: &mut _| Input::ContextEnded { op, end: ContextEnd::Same };
-                driver.chain_ended(op, String::new(), Ok(Vec::new()), same);
+                driver.chain_ended(op, None, Ok(Vec::new()), same);
             }
             Ok(messages) => {
                 let shapes = messages.clone();
                 let bodies = vec![Body::Context(messages)];
-                driver.chain_ended(op, String::new(), Ok(bodies), |ids| {
+                driver.chain_ended(op, None, Ok(bodies), |ids| {
                     let end = ContextEnd::Replace(ids.shapes(&shapes));
                     Input::ContextEnded { op, end }
                 });
             }
             Err(error) => {
                 let failed = |_: &mut _| Input::ContextEnded { op, end: ContextEnd::Failed };
-                driver.chain_ended(op, String::new(), Err(error), failed);
+                driver.chain_ended(op, None, Err(error), failed);
             }
         }
         waiting.await?;
@@ -495,7 +495,8 @@ impl Session {
         body: impl FnOnce(Outcome) -> Body,
     ) {
         let op = waiting.op();
-        let text = !streamed.trim().is_empty();
+        let streamed = Some(streamed).filter(|text| !text.trim().is_empty());
+        let text = streamed.is_some();
         let message = ended.as_ref().ok().map(|outcome| outcome.message.clone());
         let bodies = ended.map(|outcome| vec![body(outcome)]);
         self.driver().chain_ended(op, streamed, bodies, |ids| {

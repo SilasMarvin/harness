@@ -241,7 +241,7 @@ struct Inner {
 
     /// What a request brought, until the kernel asks for it to be written.
     given: HashMap<Ticket, VecDeque<Body>>,
-    /// The text a model call had streamed when it ended.
+    /// The text a model call had streamed when it ended, if it is worth keeping.
     cut: HashMap<Ticket, String>,
     /// The error a middleware chain ended with.
     failed: HashMap<Ticket, Failure>,
@@ -584,11 +584,12 @@ impl Driver {
         self.finished.until(|result| result.as_deref().cloned()).await
     }
 
-    /// The operation's middleware chain ended with `end`, which brings `bodies`, or with `error`.
+    /// The operation's middleware chain ended with what it brings, or with an error. `text`: what
+    /// to keep of a model call if an interrupt cut it off.
     pub(crate) fn chain_ended(
         &self,
         op: Ticket,
-        text: String,
+        text: Option<String>,
         ended: Result<Vec<Body>>,
         input: impl FnOnce(&mut Ids) -> Input,
     ) {
@@ -600,7 +601,7 @@ impl Driver {
                 Ok(bodies) => _ = inner.given.insert(op, bodies.into()),
                 Err(error) => _ = inner.failed.insert(op, error),
             }
-            inner.cut.insert(op, text);
+            inner.cut.extend(text.map(|text| (op, text)));
             let input = input(&mut inner.ids);
             inner.step(input, after);
         });
@@ -881,8 +882,13 @@ impl Inner {
                 if self.test && starts {
                     self.owed.push_back(Input::Written(Written::Durable));
                 } else {
-                    let batch = self.batch(items, after);
-                    self.push_work(Work::Write(batch), after);
+                    match self.batch(items, after) {
+                        Ok(batch) => self.push_work(Work::Write(batch), after),
+                        Err(missing) => {
+                            self.lose_changes(missing.failure(), after);
+                            self.owed.push_back(Input::Written(Written::Failed));
+                        }
+                    }
                 }
             }
             Effect::Reply { op, reply } => self.reply(op, reply, after),
@@ -951,8 +957,10 @@ impl Inner {
         {
             self.push_work(Work::Policy(start), after);
         }
-        // What a dropped request brought may be in a write that waits for the one in progress.
-        if dropped && self.writing && self.given.contains_key(&op) {
+        // What a dropped request brought, or streamed, may be in a write that waits for the one in
+        // progress.
+        let kept = self.given.contains_key(&op) || self.cut.contains_key(&op);
+        if dropped && self.writing && kept {
             self.abandoned.push((op, self.ticket));
         } else {
             let ended = reply.as_ref().err().cloned().unwrap_or_else(dropped_call);
@@ -978,8 +986,8 @@ impl Inner {
         use harness_kernel::Error as Kernel;
         Failure::of_core(match error {
             Kernel::Failed => {
-                let failed = self.failed.remove(&op);
-                return failed.unwrap_or_else(|| Failure::of_core(Error::Cancelled));
+                let unknown = || Error::Failed("the operation failed without an error".into());
+                return self.failed.remove(&op).unwrap_or_else(|| Failure::of_core(unknown()));
             }
             Kernel::Journal | Kernel::AlreadyJournaled | Kernel::Stale => {
                 let broken = || Error::Journal("a write broke a rule of the history".into());
