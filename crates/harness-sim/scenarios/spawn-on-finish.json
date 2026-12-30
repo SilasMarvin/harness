@@ -1,0 +1,40 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": []
+      }
+    },
+    {
+      "policy": {
+        "Moves": []
+      }
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ],
+    [
+      {
+        "OnFinish": {
+          "agent": 0,
+          "wait": 5000,
+          "acts": [
+            {
+              "Spawn": {
+                "agent": 1,
+                "lifetime": "detached"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  ]
+}

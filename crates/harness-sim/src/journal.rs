@@ -1,5 +1,5 @@
 //! The simulated journal. It keeps every promise `Journal` makes and none it does not: an append
-//! that fails may have kept some or all of its events.
+//! that fails may have kept its events.
 
 use std::sync::Arc;
 
@@ -13,17 +13,19 @@ use harness_core::Journal;
 use harness_core::Record;
 use harness_core::Result;
 
+use crate::act::OnDrop;
 use crate::plan::Fault;
 use crate::plan::Io;
+use crate::plan::Kept;
 use crate::world::State;
 use crate::world::Stored;
 use crate::world::What;
 use crate::world::World;
-use crate::world::kept;
 
 pub struct SimJournal {
     pub world: Arc<World>,
     pub runtime: usize,
+    pub _dropped: OnDrop,
 }
 
 pub fn failed(what: &str) -> Error {
@@ -53,6 +55,9 @@ impl Journal for SimJournal {
         let agent = events[0].agent().expect("a journaled event belongs to an agent");
         let append = world.with(|w| w.begin_append(runtime, events));
         let fault = world.start(Io::Append, runtime, &world.name(agent), Some(agent)).await;
+        if world.plan.append_takes > 0 {
+            world.wait(world.plan.append_takes).await;
+        }
         let fault = match fault {
             Some(Fault::Down) => {
                 world.with(|w| w.take_down(runtime));
@@ -62,8 +67,9 @@ impl Journal for SimJournal {
             _ => fault,
         };
         let keep = match fault {
-            Some(Fault::Fail(keep) | Fault::Crash(keep)) => kept(keep, events.len()),
-            Some(Fault::Down | Fault::Panic) => 0,
+            Some(
+                Fault::Fail(Kept::None) | Fault::Crash(Kept::None) | Fault::Down | Fault::Panic,
+            ) => 0,
             _ => events.len(),
         };
         let refused = world.with(|w| {

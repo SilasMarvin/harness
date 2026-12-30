@@ -46,7 +46,8 @@ use serde::Deserialize;
 
 const PONYTAIL: &str = include_str!("ponytail.md");
 const DIFF_MAX: usize = 6000;
-const SNAPSHOT: &str = "I=$(git rev-parse --git-path em-index) && \
+/// Git reads a relative `GIT_INDEX_FILE` from the top of the repository, not from where it runs.
+const SNAPSHOT: &str = "I=$(git rev-parse --path-format=absolute --git-path em-index) && \
     { cp \"$(git rev-parse --git-path index)\" \"$I\" 2>/dev/null || rm -f \"$I\"; } && \
     GIT_INDEX_FILE=$I git add -A && GIT_INDEX_FILE=$I git write-tree";
 

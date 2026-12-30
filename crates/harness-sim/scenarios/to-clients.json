@@ -1,0 +1,15 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {"Do": {"Wait": 5}},
+          {"Do": {"Send": "Clients"}},
+          {"Do": {"Request": {"to": "Clients", "wait": 100}}},
+          {"Do": {"Request": {"to": "Clients", "wait": 100}}}
+        ]
+      }
+    }
+  ],
+  "clients": [[{"Spawn": {"agent": 0, "lifetime": "detached"}}]]
+}

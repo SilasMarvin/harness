@@ -1,0 +1,46 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          "IgnoreErrors",
+          {
+            "Receive": 5000
+          },
+          {
+            "Do": {
+              "Wait": 100
+            }
+          },
+          "Step"
+        ]
+      }
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "CloseInbox": {
+          "Agent": 0
+        }
+      },
+      {
+        "Wait": 50
+      },
+      {
+        "Interrupt": {
+          "to": {
+            "Agent": 0
+          },
+          "note": "Text"
+        }
+      }
+    ]
+  ]
+}

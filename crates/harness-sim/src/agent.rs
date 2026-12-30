@@ -3,18 +3,23 @@
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::future::Either;
 use futures::stream::BoxStream;
 use harness_core::Agent;
+use harness_core::AgentHandle;
 use harness_core::AgentId;
 use harness_core::Block;
+use harness_core::Content;
 use harness_core::Cx;
+use harness_core::Delivery;
 use harness_core::Delta;
 use harness_core::DynTool;
 use harness_core::Error;
+use harness_core::Json;
 use harness_core::Message;
 use harness_core::ModelRequest;
 use harness_core::Outcome;
@@ -38,6 +43,8 @@ use harness_core::middleware::Middleware;
 use harness_core::middleware::ModelCall;
 use harness_core::middleware::ModelCallReq;
 use harness_core::middleware::Next;
+use harness_core::middleware::Spawn;
+use harness_core::middleware::SpawnReq;
 use harness_core::text_content;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
@@ -50,13 +57,18 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::act::Actor;
+use crate::act::Halt;
+use crate::act::OnDrop;
+use crate::act::took;
 use crate::plan::Act;
 use crate::plan::AgentPlan;
 use crate::plan::Call;
+use crate::plan::Ending;
 use crate::plan::Fault;
 use crate::plan::Io;
 use crate::plan::Micros;
 use crate::plan::PolicyPlan;
+use crate::plan::Reply;
 use crate::plan::Seed;
 use crate::plan::Stop;
 use crate::plan::ToolName;
@@ -78,21 +90,36 @@ pub fn agent(
 ) -> Agent {
     let plan = &world.plan.agents[entry];
     let provider = SimProvider { world: world.clone(), runtime, entry, label: label.into() };
-    let policy = Watched { world: world.clone(), runtime, inner: policy(world, runtime, plan) };
+    let inner = policy(world, runtime, plan, label);
+    let dropped = plan.dropped.clone();
+    let policy = Watched { world: world.clone(), runtime, inner, dropped, held: Mutex::default() };
     let layer = Arc::new(Layer { world: world.clone(), runtime, entry });
+    let tool = |name| {
+        let dropped = OnDrop::alone(Actor::client(world.clone(), runtime), &plan.tools_dropped);
+        SimTool { _dropped: Some(dropped), ..SimTool::new(world.clone(), runtime, name) }
+    };
     let mut agent = Agent::new(Arc::new(provider), Arc::new(policy))
         .name(label)
-        .tool(Arc::new(SimTool::new(world.clone(), runtime, "act")))
-        .tool(Arc::new(SimTool::new(world.clone(), runtime, "finish")))
+        .tool(Arc::new(tool("act")))
+        .tool(Arc::new(tool("finish")))
+        .layer_spawn(Arc::new(FailsAs(plan.spawn_fails)))
         .layer_context(layer.clone())
         .layer_model(layer);
+    if plan.keeps_parked {
+        agent = agent.keep_parked_calls();
+    }
     if let Some(version) = instructions {
-        agent = agent.instructions(format!("instructions {version}"));
+        agent = agent.instructions(self::instructions(version).text());
     }
     agent
 }
 
-fn policy(world: &Arc<World>, runtime: usize, plan: &AgentPlan) -> Arc<dyn Policy> {
+/// The system message of version `version`.
+pub fn instructions(version: u8) -> Arc<Message> {
+    Arc::new(Message::system(format!("instructions {version}")))
+}
+
+fn policy(world: &Arc<World>, runtime: usize, plan: &AgentPlan, label: &str) -> Arc<dyn Policy> {
     let at_once = NonZeroUsize::new(plan.tools_at_once).unwrap_or(NonZeroUsize::MIN);
     let turns = Turns {
         on_max_tokens: OnMaxTokens::Continue {
@@ -102,6 +129,18 @@ fn policy(world: &Arc<World>, runtime: usize, plan: &AgentPlan) -> Arc<dyn Polic
         max_turns: plan.max_turns.and_then(NonZeroU32::new),
         max_tool_concurrency: at_once,
     };
+    // Notes each delivery as the policy appends it, holding what it holds by default.
+    let content = {
+        let (world, label) = (world.clone(), label.to_string());
+        move |delivery: &Delivery| {
+            quiet(|| {
+                if let Some(agent) = world.id(&label) {
+                    took(&world, agent, delivery);
+                }
+                delivery.content().clone()
+            })
+        }
+    };
     match &plan.policy {
         PolicyPlan::Chat => Arc::new(Chat::new(turns)),
         PolicyPlan::Structured => Arc::new(StructuredOutput::<u64>::described_by_prompt(
@@ -109,11 +148,11 @@ fn policy(world: &Arc<World>, runtime: usize, plan: &AgentPlan) -> Arc<dyn Polic
             NonZeroU32::new(2).expect("2 is not 0"),
         )),
         PolicyPlan::Service { batch } => {
-            let service = Service::new(Arc::new(Chat::new(turns)));
+            let service = Service::new(Arc::new(Chat::new(turns))).delivery_content(content);
             Arc::new(if *batch { service.batch_deliveries() } else { service })
         }
         PolicyPlan::Collaborative { finish } => {
-            let policy = Collaborative::new(turns);
+            let policy = Collaborative::new(turns).delivery_content(content);
             Arc::new(if *finish { policy.finish_on_tool("finish") } else { policy })
         }
         PolicyPlan::Moves(moves) => {
@@ -140,8 +179,14 @@ pub fn seed(world: &World, seed: Seed) -> Vec<Arc<Message>> {
         Seed::Exchange => vec![user(), call("seeded"), result("seeded"), user()],
         Seed::OpenCall => vec![call("seeded"), user()],
         Seed::OrphanResult => vec![result("seeded"), user()],
+        Seed::TooDeep => vec![deep_message()],
     };
     messages.into_iter().map(Arc::new).collect()
+}
+
+/// A user message that nests too deep to be kept.
+pub fn deep_message() -> Message {
+    Message::new(Role::User, vec![Json { value: rules::too_deep() }.into()])
 }
 
 struct SimProvider {
@@ -180,6 +225,12 @@ impl SimProvider {
                 pieces.push(Piece::Event(ProviderEvent::Error(error)));
                 return pieces;
             }
+            Some(Fault::LeftOpen) => {
+                let error = ProviderError::stream("sim: cut off");
+                pieces.push(Piece::Event(ProviderEvent::Error(error)));
+                pieces.push(Piece::Never);
+                return pieces;
+            }
             Some(Fault::NoReply) => return pieces,
             Some(Fault::Hang) => {
                 pieces.push(Piece::Never);
@@ -187,36 +238,51 @@ impl SimProvider {
             }
             _ => {}
         }
-        let text = match reply.stop {
-            Stop::Unusable => format!("not a number: {answer}"),
-            _ => answer.to_string(),
+        let id = |i| match fault {
+            Some(Fault::SameIds) => format!("t{number}"),
+            _ if plan.ids_per_reply => format!("t{i}"),
+            _ => format!("t{number}.{i}"),
         };
-        let mut content = text_content(text);
-        for (i, call) in reply.calls.iter().enumerate() {
-            let id = match fault {
-                Some(Fault::SameIds) => format!("t{number}"),
-                _ if plan.ids_per_reply => format!("t{i}"),
-                _ => format!("t{number}.{i}"),
-            };
-            let name = match call.tool {
-                ToolName::Act => "act",
-                ToolName::Finish => "finish",
-                ToolName::Missing => "missing",
-            };
-            let input = serde_json::to_value(call).expect("a call is JSON");
-            content.push(ToolUse { id, name: name.into(), input }.into());
+        let (mut content, stop, usage) = answered(&reply, answer, id);
+        if let Some(Fault::TooDeep) = fault {
+            let input = rules::too_deep();
+            content.push(ToolUse { id: "deep".into(), name: "act".into(), input }.into());
         }
-        let stop = match reply.stop {
-            Stop::MaxTokens => StopReason::MaxTokens,
-            Stop::Pause => StopReason::Pause,
-            Stop::Refusal => StopReason::Refusal,
-            Stop::Usual | Stop::Unusable if !reply.calls.is_empty() => StopReason::ToolUse,
-            Stop::Usual | Stop::Unusable => StopReason::EndTurn,
-        };
-        let usage = Usage { input_tokens: answer, output_tokens: 1, ..Usage::default() };
         pieces.push(Piece::Event(ProviderEvent::Done { content, stop, usage }));
         pieces
     }
+}
+
+/// What a model answers with `reply`: its content, why it stopped and what it used. The text and
+/// the usage hold `number`, and the tool uses the ids that `id` gives them.
+pub fn answered(
+    reply: &Reply,
+    number: u64,
+    id: impl Fn(usize) -> String,
+) -> (Content, StopReason, Usage) {
+    let text = match reply.stop {
+        Stop::Unusable => format!("not a number: {number}"),
+        _ => number.to_string(),
+    };
+    let mut content = text_content(text);
+    for (i, call) in reply.calls.iter().enumerate() {
+        let name = match call.tool {
+            ToolName::Act => "act",
+            ToolName::Finish => "finish",
+            ToolName::Missing => "missing",
+        };
+        let input = serde_json::to_value(call).expect("a call is JSON");
+        content.push(ToolUse { id: id(i), name: name.into(), input }.into());
+    }
+    let stop = match reply.stop {
+        Stop::MaxTokens => StopReason::MaxTokens,
+        Stop::Pause => StopReason::Pause,
+        Stop::Refusal => StopReason::Refusal,
+        Stop::Usual | Stop::Unusable if !reply.calls.is_empty() => StopReason::ToolUse,
+        Stop::Usual | Stop::Unusable => StopReason::EndTurn,
+    };
+    let usage = Usage { input_tokens: number, output_tokens: 1, ..Usage::default() };
+    (content, stop, usage)
 }
 
 impl Provider for SimProvider {
@@ -228,10 +294,10 @@ impl Provider for SimProvider {
         let this = Self { world: self.world.clone(), label: self.label.clone(), ..*self };
         let stream = async move {
             let world = this.world.clone();
-            let agent = world
-                .with(|w| w.names.iter().find(|(_, name)| **name == this.label).map(|(id, _)| *id));
+            let agent = world.id(&this.label);
             if let Some(agent) = agent {
-                world.saw(What::ModelCall { agent, messages: request.messages });
+                let tools = request.tools.iter().map(|tool| tool.name.clone()).collect();
+                world.saw(What::ModelCall { agent, messages: request.messages, tools });
             }
             let number = world.with(|w| w.model_call(&this.label));
             let fault = world.start(Io::Reply, this.runtime, &this.label, agent).await;
@@ -248,7 +314,17 @@ impl Provider for SimProvider {
                             world.wait(micros).await;
                             None
                         }
-                        Piece::Event(event) => Some(event),
+                        Piece::Event(event) => {
+                            if let (Some(agent), ProviderEvent::Delta(Delta::Text(text))) =
+                                (agent, &event)
+                            {
+                                world.saw(What::Streamed { agent, text: text.clone() });
+                            }
+                            if let (Some(agent), ProviderEvent::Error(_)) = (agent, &event) {
+                                world.saw(What::StreamFailed { agent });
+                            }
+                            Some(event)
+                        }
                         Piece::Never => std::future::pending().await,
                     }
                 }
@@ -270,11 +346,16 @@ impl Layer {
     async fn act(&self, acts: &[Act], cx: &Cx, call: &LayerCall<'_>) -> Result<()> {
         let actor = Actor::holding(self.world.clone(), self.runtime, cx.clone());
         let actor = Actor { call: Some(call.number), ..actor };
-        actor.all(acts).await.map_err(|_| Error::Failed("sim: middleware failed".into()))
+        actor.all(acts).await.map_err(|halt| match halt {
+            Halt::Failed => Error::Failed("sim: middleware failed".into()),
+            Halt::With(error) => error,
+        })
     }
 
-    fn call(&self) -> LayerCall<'_> {
-        LayerCall { world: &self.world, number: self.world.number(), returned: false }
+    fn call(&self, agent: AgentId) -> LayerCall<'_> {
+        let number = self.world.number();
+        self.world.saw(What::LayerStarted { agent, call: number });
+        LayerCall { world: &self.world, number, returned: false }
     }
 }
 
@@ -307,8 +388,9 @@ impl Middleware<ContextUpdate> for Layer {
         next: Next<ContextUpdate>,
     ) -> Result<Vec<Arc<Message>>> {
         let plan = &self.world.plan.agents[self.entry];
-        self.world.saw(What::ContextUpdate { agent: input.cx.agent_id() });
-        let call = self.call();
+        let agent = input.cx.agent_id();
+        self.world.saw(What::ContextUpdate { agent });
+        let call = self.call(agent);
         let update = async {
             self.act(&plan.in_context, &input.cx, &call).await?;
             let history = next.run(input).await?;
@@ -327,7 +409,7 @@ impl Middleware<ModelCall> for Layer {
     async fn handle(&self, input: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
         let (world, runtime) = (&self.world, self.runtime);
         let agent = input.cx.agent_id();
-        let call = self.call();
+        let call = self.call(agent);
         let model_call = async {
             self.act(&world.plan.agents[self.entry].in_model, &input.cx, &call).await?;
             let fault = world.start(Io::Model, runtime, &world.name(agent), Some(agent)).await;
@@ -344,16 +426,45 @@ impl Middleware<ModelCall> for Layer {
     }
 }
 
+/// Fails a spawn with the error of another agent.
+struct FailsAs(Option<Ending>);
+
+#[async_trait]
+impl Middleware<Spawn> for FailsAs {
+    async fn handle(&self, input: SpawnReq, next: Next<Spawn>) -> Result<AgentHandle> {
+        match self.0 {
+            Some(ending) => Err(ending.error()),
+            None => next.run(input).await,
+        }
+    }
+}
+
+/// Notes how many agents a spawn is told are live.
+pub struct Counting {
+    pub world: Arc<World>,
+    pub runtime: usize,
+}
+
+#[async_trait]
+impl Middleware<Spawn> for Counting {
+    async fn handle(&self, input: SpawnReq, next: Next<Spawn>) -> Result<AgentHandle> {
+        let (runtime, live) = (self.runtime, input.live_agent_count());
+        self.world.saw(What::Counted { runtime, live });
+        next.run(input).await
+    }
+}
+
 /// A tool whose input is the acts to do.
 pub struct SimTool {
     world: Arc<World>,
     runtime: usize,
     name: &'static str,
+    _dropped: Option<OnDrop>,
 }
 
 impl SimTool {
     pub fn new(world: Arc<World>, runtime: usize, name: &'static str) -> Self {
-        Self { world, runtime, name }
+        Self { world, runtime, name, _dropped: None }
     }
 }
 
@@ -396,7 +507,8 @@ impl DynTool for SimTool {
         let call = world.number();
         let tool_use = cx.tool_use_id().map(str::to_string);
         let invoked = cx.tool_depth() > 0 || tool_use.is_none();
-        world.saw(What::ToolStarted { agent, call, tool_use, invoked });
+        let given = Arc::new(input.clone());
+        world.saw(What::ToolStarted { agent, call, tool_use, invoked, input: given });
         let mut calling = Calling { world, agent, call, cx: cx.clone(), result: None };
         let fault = world.start(Io::Tool, runtime, &world.name(agent), Some(agent)).await;
         let acts = serde_json::from_value::<Call>(input).unwrap_or_default().acts;
@@ -405,9 +517,21 @@ impl DynTool for SimTool {
             Some(Fault::Panic) => panic!("sim: the tool panicked"),
             Some(Fault::Hang) => std::future::pending().await,
             Some(Fault::Error) => false,
-            _ => actor.all(&acts).await.is_ok(),
+            _ => match actor.all(&acts).await {
+                Ok(()) => true,
+                Err(Halt::With(Error::Failed(_)) | Halt::Failed) => false,
+                Err(Halt::With(error)) => {
+                    let error = ToolError::from(error);
+                    calling.result = Some(Err(error.to_string()));
+                    return Err(error);
+                }
+            },
         };
         world.end(fault, runtime, Some(agent)).await;
+        if let Some(Fault::TooDeep) = fault {
+            calling.result = Some(Err("the tool's result nests more than 127 levels deep".into()));
+            return Ok(ToolValue::Json(rules::too_deep()));
+        }
         let text = format!("result {call}");
         if done {
             calling.result = Some(Ok(text.clone()));

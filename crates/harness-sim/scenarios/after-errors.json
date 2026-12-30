@@ -1,0 +1,31 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          "IgnoreErrors",
+          "Step",
+          "PushUser",
+          {"Do": {"Wait": 10}},
+          "PushUser",
+          "Step",
+          "Compact",
+          {"Do": "Record"},
+          {"Receive": 10},
+          {"WaitThroughCx": 10}
+        ]
+      },
+      "replies": [{"calls": [{}]}]
+    }
+  ],
+  "clients": [
+    [
+      {"Spawn": {"agent": 0, "lifetime": "detached"}},
+      {"Send": {"Agent": 0}},
+      {"CloseInbox": {"Agent": 0}},
+      {"Wait": 5},
+      {"Interrupt": {"to": {"Agent": 0}, "note": "Text"}},
+      {"Cancel": {"Agent": 0}}
+    ]
+  ]
+}

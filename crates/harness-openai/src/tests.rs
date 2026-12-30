@@ -28,6 +28,7 @@ use harness_provider_http::Reader;
 use serde_json::json;
 
 use crate::OpenAI;
+use crate::ReasoningField;
 use crate::streaming::Reply;
 use crate::wire::AssistantContent;
 use crate::wire::ContentPart;
@@ -167,6 +168,7 @@ fn message_assistant_with_tool_calls_emits_null_content() {
     let m = wire::Message::Assistant {
         content: AssistantContent::Null,
         reasoning_content: None,
+        reasoning: None,
         tool_calls: vec![ToolCall {
             id: "c1".into(),
             kind: ToolCallKind::Function,
@@ -399,6 +401,22 @@ fn assistant_thinking_is_sent_as_reasoning_content() {
     assert_eq!(entry["reasoning_content"], "First, check the weather.");
     assert_eq!(entry["content"], json!([{"type": "text", "text": "Checking."}]));
     assert_eq!(entry["tool_calls"][0]["id"], "c1");
+}
+
+#[test]
+fn reasoning_is_sent_in_the_one_field_that_is_set() {
+    let builder = || OpenAI::builder().api_key("test-key").model("test-model");
+    let thinking = Block::Thinking(Thinking { text: "hm".into(), signature: None });
+    let req = request(vec![message(Role::Assistant, vec![thinking, Block::text("Yes.")])]);
+    for (provider, field, other) in [
+        (builder(), "reasoning_content", "reasoning"),
+        (builder().reasoning_field(ReasoningField::Reasoning), "reasoning", "reasoning_content"),
+    ] {
+        let sent = serde_json::to_value(provider.build().unwrap().build_wire(&req).unwrap());
+        let message = &sent.unwrap()["messages"][0];
+        assert_eq!(message[field], "hm");
+        assert!(message.get(other).is_none(), "{message}");
+    }
 }
 
 /// The API's content parts for an assistant message are `text` and `refusal`.

@@ -13,7 +13,7 @@
 //!   the database is closed or the machine stops before then, opening it again may find all of
 //!   them.
 //! - **Cancel-safe.** Once its future has been polled, an append completes even if the future is
-//!   dropped.
+//!   dropped, and before any append of the same journal polled after it.
 //!
 //! An append refuses an event [`Event::to_json`] refuses, so what is written loads again. On Unix
 //! it also fails once the database file has been deleted or replaced.
@@ -99,6 +99,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Weak;
+use std::task::Poll;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -126,7 +127,8 @@ const PAGE: usize = 64;
 const MAX_SEQ: u64 = i64::MAX as u64 - 1;
 
 struct Inner {
-    db: Mutex<Connection>,
+    /// Locked in the order it is asked for.
+    db: Arc<tokio::sync::Mutex<Connection>>,
     head: watch::Sender<Result<Option<u64>, Error>>,
 }
 
@@ -488,12 +490,17 @@ fn publish(inner: &Inner, value: Result<Option<u64>, Error>) {
     });
 }
 
+/// Runs `f` with the connection where it may block, after every `run` polled before this one. Once
+/// polled it runs to its end even if this future is dropped.
 async fn run<T: Send + 'static>(
     inner: Arc<Inner>,
     f: impl FnOnce(&Inner, &Connection) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
-    tokio::task::spawn_blocking(move || {
-        let db = inner.db.lock();
+    // The first poll takes this run's place, before the task that waits for its turn starts. In a
+    // task that has used up its budget it would be put off, and others could go first.
+    let mut turn = Box::pin(inner.db.clone().lock_owned());
+    let taken = futures::poll!(tokio::task::unconstrained(&mut turn));
+    let blocking = move |db: tokio::sync::OwnedMutexGuard<Connection>| {
         if !db.is_autocommit() {
             return Err(error("connection has an unfinished transaction; reopen the journal"));
         }
@@ -502,8 +509,16 @@ async fn run<T: Send + 'static>(
             return Err(error("transaction cleanup failed; reopen the journal"));
         }
         result
+    };
+    tokio::spawn(async move {
+        let db = match taken {
+            Poll::Ready(db) => db,
+            Poll::Pending => turn.await,
+        };
+        tokio::task::spawn_blocking(move || blocking(db)).await
     })
     .await
+    .map_err(error)?
     .map_err(error)?
 }
 
@@ -589,7 +604,10 @@ impl SqliteJournal {
             let (head, _) = watch::channel(Ok(head_of(&db)?));
             let owners =
                 Owners { path, file, held: Mutex::default(), released: Mutex::default(), turns };
-            Ok::<_, Error>((Arc::new(Inner { db: Mutex::new(db), head }), Arc::new(owners)))
+            Ok::<_, Error>((
+                Arc::new(Inner { db: Arc::new(tokio::sync::Mutex::new(db)), head }),
+                Arc::new(owners),
+            ))
         })
         .await
         .map_err(error)??;

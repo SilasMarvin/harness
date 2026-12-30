@@ -19,6 +19,7 @@ Users can supply their own implementation of every one of these without forking 
 
 - providers, tools, policies, middleware (spawn, model call, tool call, context update), journals
 - custom events (`CustomEvent` values, which travel as `Event::Custom`) and custom content blocks (`CustomBlock` values, which travel as `Block::Custom`)
+- the executor (`Executor`), which runs every task the runtime starts and times its waits: Tokio unless `HarnessBuilder::executor` says otherwise
 
 The `Event` and `Block` enums themselves are core's. `Block` is closed, so code that handles every block stops compiling when core adds one. A custom block is a tagged JSON object to everything but the code that defines it: it has no text form, as an image has none, and a provider that cannot represent it fails the request unless `LowerBlocks` or another model middleware rewrites it first.
 

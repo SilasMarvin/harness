@@ -1,0 +1,21 @@
+{
+  "agents": [],
+  "clients": [
+    [
+      {
+        "TestAgent": [
+          {
+            "Together": {
+              "each": [
+                [
+                  "Record"
+                ]
+              ],
+              "give_up": 0
+            }
+          }
+        ]
+      }
+    ]
+  ]
+}

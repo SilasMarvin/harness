@@ -19,7 +19,6 @@ use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::Cx;
 use harness_core::Lifetime;
-use harness_core::ModelParams;
 use harness_core::Provider;
 use harness_core::Tool;
 use harness_core::ToolError;
@@ -234,7 +233,6 @@ impl Guard {
         Agent::new(self.judge.clone(), Arc::new(policy))
             .name(JUDGE)
             .instructions(JUDGE_INSTRUCTIONS)
-            .params(ModelParams::new().disable_thinking())
     }
 
     async fn verdict(&self, cx: &Cx, write: String) -> Verdict {

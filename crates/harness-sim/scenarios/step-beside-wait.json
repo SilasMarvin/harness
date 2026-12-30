@@ -1,0 +1,47 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Beside": {
+              "op": "Step",
+              "each": [
+                [
+                  {
+                    "Interrupt": {
+                      "to": "Me",
+                      "note": "None"
+                    }
+                  }
+                ],
+                [
+                  {
+                    "AwaitDelivery": 5000
+                  }
+                ]
+              ]
+            }
+          }
+        ]
+      },
+      "replies": [
+        {
+          "calls": [
+            {}
+          ]
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ]
+}

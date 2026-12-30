@@ -61,9 +61,10 @@ const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 ///
 /// Tool results with `is_error` set are sent prefixed `"Error: "`, since the API has no error
 /// flag. Reasoning streamed as `reasoning_content` or `reasoning`, which compatible servers send,
-/// becomes a [`Thinking`](Block::Thinking) block and is sent back as `reasoning_content`; signed or
-/// redacted thinking is unsupported. For a server that rejects `reasoning_content` in its input,
-/// drop `Thinking` blocks from requests with `harness_middleware::LowerBlocks`.
+/// becomes a [`Thinking`](Block::Thinking) block and is sent back as `reasoning_content`, or in the
+/// field that [`reasoning_field`](OpenAIBuilder::reasoning_field) names; signed or redacted
+/// thinking is unsupported. For a server that rejects reasoning in its input, drop `Thinking`
+/// blocks from requests with `harness_middleware::LowerBlocks`.
 ///
 /// An assistant message is sent as its reasoning, its other content and its tool calls, in that
 /// order, which is the only order the API has; one with only reasoning is sent with empty content.
@@ -93,6 +94,17 @@ pub struct OpenAI {
     max_tokens: Option<u64>,
     include_usage: bool,
     tool_result_images: bool,
+    reasoning_field: ReasoningField,
+}
+
+/// The field of an assistant message that reasoning is sent back in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReasoningField {
+    /// `reasoning_content`.
+    #[default]
+    ReasoningContent,
+    /// `reasoning`.
+    Reasoning,
 }
 
 impl std::fmt::Debug for OpenAI {
@@ -103,6 +115,7 @@ impl std::fmt::Debug for OpenAI {
             .field("max_tokens", &self.max_tokens)
             .field("include_usage", &self.include_usage)
             .field("tool_result_images", &self.tool_result_images)
+            .field("reasoning_field", &self.reasoning_field)
             .finish_non_exhaustive()
     }
 }
@@ -117,7 +130,7 @@ impl OpenAI {
         check_temperature(&req.params)?;
         let mut messages: Vec<wire::Message> = Vec::with_capacity(req.messages.len());
         for m in &req.messages {
-            messages.extend(message_to_wire(m, self.tool_result_images)?);
+            messages.extend(self.message_to_wire(m)?);
         }
         let tools: Vec<wire::Tool> = req
             .tools
@@ -146,6 +159,72 @@ impl OpenAI {
             stop: req.params.stop_sequences.clone(),
             extra: extra_fields(&req.params)?,
         })
+    }
+
+    /// Convert one harness `Message` into OpenAI messages.
+    ///
+    /// A tool message flattens to one OpenAI tool message per `ToolResult` block (OpenAI requires
+    /// one tool message per `tool_call_id`). A message with no blocks maps to none, since
+    /// OpenAI requires content or tool calls. Every other message maps to a single OpenAI
+    /// message.
+    fn message_to_wire(&self, m: &Message) -> Result<Vec<wire::Message>, ProviderError> {
+        match m.role {
+            _ if m.content.is_empty() => Ok(vec![]),
+            Role::Tool => {
+                m.content.iter().map(|b| tool_result_to_wire(b, self.tool_result_images)).collect()
+            }
+            Role::System => Ok(vec![wire::Message::System { content: text_parts(m, "system")? }]),
+            Role::User => Ok(vec![wire::Message::User { content: content_parts(m, "user")? }]),
+            Role::Assistant => {
+                let mut parts: Vec<ContentPart> = Vec::new();
+                let mut reasoning: Option<String> = None;
+                let mut tool_calls: Vec<ToolCall> = Vec::new();
+                for b in &m.content {
+                    match b {
+                        Block::Thinking(th) => {
+                            // The wire has nowhere to carry a signature.
+                            if th.signature.is_some() {
+                                return Err(ProviderError::unsupported(
+                                    "OpenAI Chat Completions cannot represent a signed `thinking` \
+                                 block",
+                                ));
+                            }
+                            reasoning.get_or_insert_default().push_str(&th.text);
+                        }
+                        Block::ToolUse(tu) => tool_calls.push(ToolCall {
+                            id: tu.id.clone(),
+                            kind: ToolCallKind::Function,
+                            function: ToolCallFunction {
+                                name: tu.name.clone(),
+                                arguments: tool_input_object(&tu.input).to_string(),
+                            },
+                        }),
+                        // The API's assistant messages hold text only.
+                        Block::Image(_) => return Err(unsupported(b, "assistant")),
+                        Block::Text(_)
+                        | Block::Json(_)
+                        | Block::ToolResult(_)
+                        | Block::RedactedThinking(_)
+                        | Block::Custom(_) => parts.push(content_part(b, "assistant")?),
+                    }
+                }
+                let content = match (parts.is_empty(), tool_calls.is_empty()) {
+                    (false, _) => AssistantContent::Parts(parts),
+                    (true, false) => AssistantContent::Null,
+                    (true, true) => AssistantContent::Text(String::new()),
+                };
+                let (reasoning_content, reasoning) = match self.reasoning_field {
+                    ReasoningField::ReasoningContent => (reasoning, None),
+                    ReasoningField::Reasoning => (None, reasoning),
+                };
+                Ok(vec![wire::Message::Assistant {
+                    content,
+                    reasoning_content,
+                    reasoning,
+                    tool_calls,
+                }])
+            }
+        }
     }
 }
 
@@ -201,6 +280,7 @@ pub struct OpenAIBuilder {
     max_tokens: Option<u64>,
     include_usage: Option<bool>,
     tool_result_images: bool,
+    reasoning_field: ReasoningField,
     http_client: Option<Client>,
 }
 
@@ -270,6 +350,15 @@ impl OpenAIBuilder {
         self
     }
 
+    /// The field reasoning is sent back in. Defaults to
+    /// [`ReasoningContent`](ReasoningField::ReasoningContent). A server that does not know the
+    /// field may ignore it, and the model then goes on without the reasoning: Ollama reads only
+    /// [`Reasoning`](ReasoningField::Reasoning).
+    pub fn reasoning_field(mut self, field: ReasoningField) -> Self {
+        self.reasoning_field = field;
+        self
+    }
+
     /// Send requests with `client` instead of the default one, which follows no redirects and sets
     /// no connect, read or total timeout, so a stalled connection or stream waits indefinitely.
     ///
@@ -298,66 +387,8 @@ impl OpenAIBuilder {
             max_tokens: self.max_tokens,
             include_usage: self.include_usage.unwrap_or(true),
             tool_result_images: self.tool_result_images,
+            reasoning_field: self.reasoning_field,
         })
-    }
-}
-
-/// Convert one harness `Message` into OpenAI messages.
-///
-/// A tool message flattens to one OpenAI tool message per `ToolResult` block (OpenAI requires one
-/// tool message per `tool_call_id`). A message with no blocks maps to none, since OpenAI requires
-/// content or tool calls. Every other message maps to a single OpenAI message.
-fn message_to_wire(
-    m: &Message,
-    tool_result_images: bool,
-) -> Result<Vec<wire::Message>, ProviderError> {
-    match m.role {
-        _ if m.content.is_empty() => Ok(vec![]),
-        Role::Tool => {
-            m.content.iter().map(|b| tool_result_to_wire(b, tool_result_images)).collect()
-        }
-        Role::System => Ok(vec![wire::Message::System { content: text_parts(m, "system")? }]),
-        Role::User => Ok(vec![wire::Message::User { content: content_parts(m, "user")? }]),
-        Role::Assistant => {
-            let mut parts: Vec<ContentPart> = Vec::new();
-            let mut reasoning_content: Option<String> = None;
-            let mut tool_calls: Vec<ToolCall> = Vec::new();
-            for b in &m.content {
-                match b {
-                    Block::Thinking(th) => {
-                        // The wire has nowhere to carry a signature.
-                        if th.signature.is_some() {
-                            return Err(ProviderError::unsupported(
-                                "OpenAI Chat Completions cannot represent a signed `thinking` \
-                                 block",
-                            ));
-                        }
-                        reasoning_content.get_or_insert_default().push_str(&th.text);
-                    }
-                    Block::ToolUse(tu) => tool_calls.push(ToolCall {
-                        id: tu.id.clone(),
-                        kind: ToolCallKind::Function,
-                        function: ToolCallFunction {
-                            name: tu.name.clone(),
-                            arguments: tool_input_object(&tu.input).to_string(),
-                        },
-                    }),
-                    // The API's assistant messages hold text only.
-                    Block::Image(_) => return Err(unsupported(b, "assistant")),
-                    Block::Text(_)
-                    | Block::Json(_)
-                    | Block::ToolResult(_)
-                    | Block::RedactedThinking(_)
-                    | Block::Custom(_) => parts.push(content_part(b, "assistant")?),
-                }
-            }
-            let content = match (parts.is_empty(), tool_calls.is_empty()) {
-                (false, _) => AssistantContent::Parts(parts),
-                (true, false) => AssistantContent::Null,
-                (true, true) => AssistantContent::Text(String::new()),
-            };
-            Ok(vec![wire::Message::Assistant { content, reasoning_content, tool_calls }])
-        }
     }
 }
 

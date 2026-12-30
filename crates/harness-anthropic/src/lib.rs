@@ -59,6 +59,11 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// request field. An `extra` key naming a field the provider already sets fails the call as
 /// unsupported.
 ///
+/// The API answers a setting its model does not take with a 400, which fails the call. Newer models
+/// refuse `disable_thinking`, any `temperature` but 1, and a `tool_choice` that forces a tool
+/// ([`Required`](ToolChoice::Required) or [`Named`](ToolChoice::Named)); Anthropic's documentation
+/// of each setting names them.
+///
 /// [`Thinking`](Block::Thinking) blocks are sent as given. The Anthropic API rejects one without a
 /// signature with a 400, so for history from another provider, drop or convert unsigned `Thinking`
 /// blocks in requests with `harness_middleware::LowerBlocks`.
@@ -75,6 +80,12 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// API to accept or reject. One whose tag has a `.` in it, as an application's
 /// [`CustomBlock`](harness_core::CustomBlock) should, is none of the API's and is unsupported. A
 /// reply with citations fails the call as unsupported.
+///
+/// Requests offer the model only the agent's own tools, and `extra` cannot add to `tools`. A model
+/// that has tools the API runs all the same, such as those of an `mcp_servers` entry in `extra` or
+/// of a gateway, may call one beside an agent's tool. The API then runs its tool after it has the
+/// agent's results, and refuses a request with anything after them. This provider does not hold
+/// back what follows, such as input that arrived meanwhile, so that call fails.
 ///
 /// The system messages at the start of the history are sent in the request's `system` field. A
 /// later one is sent where it is, as a message with the role `system`, after the user and tool

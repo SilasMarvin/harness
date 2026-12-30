@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -253,17 +255,19 @@ async fn scout_tools_pass_arguments_to_git_and_never_to_a_shell() {
     harness.shutdown().await;
 }
 
-/// Git warns about an uncommitted file with CRLF line endings under `core.autocrlf=input`.
-#[tokio::test]
-async fn a_build_shows_the_diff_of_a_step_git_warns_about() {
-    let repo = tempfile::tempdir().unwrap();
-    let dir = repo.path().canonicalize().unwrap();
+/// A repository in `dir` with one commit, made with `config` set.
+fn commit(dir: &Path, config: &str) {
     std::fs::write(dir.join("README"), "hello\n").unwrap();
-    let git = "git init -q && git config core.autocrlf input && git add -A && \
-               git -c user.name=t -c user.email=t@t commit -qm init";
-    assert!(Command::new("sh").arg("-c").arg(git).current_dir(&dir).status().unwrap().success());
-    std::fs::write(dir.join("notes.txt"), "mine\r\n").unwrap();
+    let git = format!(
+        "git init -q && {config} && git add -A && \
+         git -c user.name=t -c user.email=t@t commit -qm init"
+    );
+    assert!(Command::new("sh").arg("-c").arg(git).current_dir(dir).status().unwrap().success());
+}
 
+/// What the EM reads from an approved `build` in `dir` whose engineer writes `finished` to
+/// `done.txt`.
+async fn built_in(dir: PathBuf) -> String {
     let steps = json!([{"what": "Create done.txt", "check": "test -f done.txt"}]);
     let em_model = Arc::new(ScriptedProvider::new([
         Step::tool_use("p", "propose_plan", json!({"goal": "Add done.txt.", "steps": steps})),
@@ -295,6 +299,26 @@ async fn a_build_shows_the_diff_of_a_step_git_warns_about() {
     let requests = em_model.requests();
     let results = requests.last().unwrap().messages.last().unwrap();
     let built = results.content.iter().find_map(Block::as_tool_result).unwrap();
-    let built = render_text(&built.content);
+    render_text(&built.content)
+}
+
+/// Git warns about an uncommitted file with CRLF line endings under `core.autocrlf=input`.
+#[tokio::test]
+async fn a_build_shows_the_diff_of_a_step_git_warns_about() {
+    let repo = tempfile::tempdir().unwrap();
+    let dir = repo.path().canonicalize().unwrap();
+    commit(&dir, "git config core.autocrlf input");
+    std::fs::write(dir.join("notes.txt"), "mine\r\n").unwrap();
+    let built = built_in(dir).await;
+    assert!(built.contains("+finished"), "{built}");
+}
+
+#[tokio::test]
+async fn a_build_works_in_a_directory_below_the_top_of_its_repository() {
+    let repo = tempfile::tempdir().unwrap();
+    let dir = repo.path().canonicalize().unwrap().join("service");
+    std::fs::create_dir(&dir).unwrap();
+    commit(repo.path(), "true");
+    let built = built_in(dir).await;
     assert!(built.contains("+finished"), "{built}");
 }

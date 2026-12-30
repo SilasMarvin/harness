@@ -26,9 +26,9 @@ change the code in its own git worktree, and the variant you pick of the lead's 
   `Middleware<ToolCall>` (`Confine`) refuses file paths outside the worktree, `BashTool` gets an
   environment without credentials, and a `Worktrees` guard removes every worktree and branch
   after each message, on errors and on Ctrl-C.
-- `Agent::params` spreads the N across models and temperatures, with
-  `ModelParams::disable_thinking` so the temperature applies; `TurnWarning` tells each engineer
-  when the turns of its `TurnLimit` run out; a runtime `Middleware<ModelCall>` meters calls and tokens per
+- The template gives each of the N its own provider and `Agent::params`, which spread them across
+  models and, with `--temperatures`, temperatures; `TurnWarning` tells each engineer when the turns
+  of its `TurnLimit` run out; a runtime `Middleware<ModelCall>` meters calls and tokens per
   `Provider::model`; `Retry` rides out rate limits.
 
 ## Run
@@ -40,19 +40,21 @@ cargo run -p fan-out -- --preset code --test "cargo test" --target ~/src/app
 echo 1 | cargo run -p fan-out -- --preset code --task "Fix TASKS.md item 1."   # unattended
 ```
 
-Flags: `--n N` (default 4), `--instructions TEXT` replaces the engineers' role, `--lead TEXT`
-the lead's instructions, `--models mix|pro|fast` puts the engineers on `HARNESS_MODEL`,
-`HARNESS_FAST_MODEL`, or alternates (default); temperatures spread from 0.2 to 1.0. In `code`,
-engineers also cycle through four styles (minimal, test-first, refactor, polish), and at the pick
-prompt `1` or `2` lands that variant, `none` drops them all, and anything else is the next
-request. [`examples/README.md`](../../examples/README.md) lists the environment variables.
+Flags: `--n N` (default 4), `--instructions TEXT` replaces the engineers' role, `--lead TEXT` the
+lead's instructions, `--models mix|pro|fast` puts the engineers on `HARNESS_MODEL`,
+`HARNESS_FAST_MODEL`, or alternates (default). `--temperatures` spreads the engineers over
+temperatures from 0.2 to 1.0, with `ModelParams::disable_thinking` so that they apply; newer Claude
+models refuse both settings, and every engineer then fails. In `code`, engineers also cycle through
+four styles (minimal, test-first, refactor, polish), and at the pick prompt `1` or `2` lands that
+variant, `none` drops them all, and anything else is the next request.
+[`examples/README.md`](../../examples/README.md) lists the environment variables.
 
 ## Observed
 
-Observed 2026-10-14 on Xiaomi MiMo v2.6, trimmed. `ask` with `--n 3`, two requests: 1m31s and 27k
-tokens, then 38s and 20k tokens. The lead settled the engineers' disagreements from the code they
-quoted, and on the follow-up, which reached the engineers with its previous answer, it refused to
-invent a ranking the replies did not support.
+Observed 2026-10-14 on Xiaomi MiMo v2.6, with the spread of temperatures, trimmed. `ask` with `--n
+3`, two requests: 1m31s and 27k tokens, then 38s and 20k tokens. The lead settled the engineers'
+disagreements from the code they quoted, and on the follow-up, which reached the engineers with its
+previous answer, it refused to invent a ranking the replies did not support.
 
 ```
 » ask × 3 on /private/var/folders/.../fan-out-NmKhMy

@@ -1,0 +1,12 @@
+{
+  "agents": [{"policy": "Chat", "replies": [{"calls": [{"recovers": true}]}]}],
+  "clients": [
+    [
+      {"Spawn": {"agent": 0, "lifetime": "detached"}},
+      {"Wait": 10},
+      {"Resume": {"agent": 0, "give_up": 10}},
+      {"Resume": {"agent": 0}}
+    ]
+  ],
+  "faults": {"Listed": {"append a0 2": "Down", "recover a0 0": "Hang"}}
+}
