@@ -272,6 +272,9 @@ impl Driver {
                         }
                     };
                     if inner.finishing {
+                        // What was sent to a spawn that failed comes before its finish. The policy
+                        // of any other agent has returned, which closed its inbox.
+                        inner.state_closed(after);
                         let route = self.rt.router.retire(self, || publish(&mut *after));
                         after.release(route);
                         inner.silent = true;

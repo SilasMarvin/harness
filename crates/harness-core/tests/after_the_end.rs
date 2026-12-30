@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -49,6 +50,7 @@ use harness_core::middleware::Next;
 use harness_core::middleware::Operation;
 use harness_core::middleware::Spawn;
 use harness_core::middleware::ToolCall;
+use harness_core::text_content;
 use harness_testing::MemoryJournal;
 use harness_testing::Step;
 
@@ -221,6 +223,21 @@ async fn a_dropped_call_fails_once_its_report_is_written_though_nothing_else_is(
 }
 
 /// Also when the finish could not be written.
+/// The journal fails the spawn, and takes the finish that follows it.
+#[tokio::test]
+async fn what_was_sent_to_a_spawn_that_failed_is_dropped_before_its_finish() {
+    let fails = |append, _: &[Arc<Event>]| (append == 1).then_some(Fault::Fail);
+    let journal = FaultyJournal::new(&Arc::default(), fails);
+    let harness = Harness::builder(journal).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(16).unwrap());
+    let reservation = harness.reserve_inbox();
+    harness.endpoint().send(reservation.id(), text_content("never read")).unwrap();
+    let spawned = harness.spawn(looping([])).inbox(&reservation).execute().await;
+    assert!(matches!(spawned.err(), Some(Error::Journal(_))));
+    harness.shutdown().await;
+    assert_eq!(tags(&mut events).await, ["delivery_dropped", "agent_finished"]);
+}
+
 #[tokio::test]
 async fn an_agent_that_has_finished_emits_nothing() {
     for fails in [false, true] {
