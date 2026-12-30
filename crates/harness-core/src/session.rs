@@ -728,6 +728,9 @@ pub struct LastReply {
     /// as an injected system prompt, retrieved context, or tool schemas. Output tokens can also
     /// count reasoning the provider does not return in the message, so the count can overstate
     /// the history.
+    ///
+    /// Never true for a reply that [`Session::append_reply`] appended, even a sample whose request
+    /// held every message: other messages may have been appended since it was drawn.
     pub measures_context: bool,
 }
 
