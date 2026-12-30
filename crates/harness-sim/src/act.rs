@@ -251,10 +251,11 @@ impl Actor {
                         self.world.interrupt(self.runtime, id, *note, None);
                     }
                 }
-                Act::InterruptDelivery { to, back, note } => {
+                Act::InterruptDelivery { to, back, note, of } => {
                     let Some(id) = self.agent(*to) else { return Ok(()) };
+                    let Some(of) = self.agent(of.unwrap_or(*to)) else { return Ok(()) };
                     let accepted = self.world.with(|w| {
-                        let accepted = w.accepted.get(&id)?;
+                        let accepted = w.accepted.get(&of)?;
                         accepted.len().checked_sub(back + 1).map(|at| accepted[at].0)
                     });
                     if let Some(delivery) = accepted {
@@ -379,8 +380,9 @@ impl Actor {
                             self.all(then).await?;
                         }
                         Either::Right(((), held)) => {
-                            self.world.saw(What::Unpolled { begun });
+                            let unpolled = self.world.saw(What::Unpolled { begun });
                             self.all(then).await?;
+                            self.world.saw(What::Polled { unpolled });
                             held.await?;
                         }
                     }
@@ -403,8 +405,9 @@ impl Actor {
                     if let Poll::Ready(done) = polled {
                         return done;
                     }
-                    self.world.saw(What::Unpolled { begun });
+                    let unpolled = self.world.saw(What::Unpolled { begun });
                     self.world.wait(*after).await;
+                    self.world.saw(What::Polled { unpolled });
                     acting.await?;
                 }
                 Act::FailHolding(acts) => {

@@ -20,6 +20,7 @@ use crate::plan::AgentPlan;
 use crate::plan::Fault;
 use crate::plan::Io;
 use crate::plan::Micros;
+use crate::plan::Move;
 use crate::plan::Plan;
 use crate::plan::PolicyPlan;
 use crate::policy::ELSEWHERE;
@@ -422,6 +423,12 @@ impl Checker<'_> {
         self.entry(agent).is_some_and(|plan| matches!(plan.policy, PolicyPlan::Moves(_)))
     }
 
+    fn ignores_errors(&self, agent: AgentId) -> bool {
+        self.entry(agent).is_some_and(|plan| {
+            matches!(&plan.policy, PolicyPlan::Moves(moves) if moves.contains(&Move::IgnoreErrors))
+        })
+    }
+
     /// Whether the policy of `agent` is one that waits for deliveries whenever it has nothing else
     /// to do.
     fn serves(&self, agent: AgentId) -> bool {
@@ -543,10 +550,16 @@ impl Checker<'_> {
     }
 
     /// Whether something that was begun at `begun` and ended at `ended` may have been over earlier,
-    /// as nobody polled it.
+    /// as nobody polled it until the moment it ended.
     fn polled_late(&self, begun: usize, ended: Option<usize>) -> bool {
-        self.between(begun, ended.unwrap_or(self.w.seen.len()))
-            .any(|(_, what)| matches!(what, What::Unpolled { begun: since } if *since <= begun))
+        self.between(begun, ended.unwrap_or(self.w.seen.len())).any(|(at, what)| {
+            let What::Unpolled { begun: since } = what else { return false };
+            *since <= begun
+                && self
+                    .between(at, self.w.seen.len())
+                    .find(|(_, what)| matches!(what, What::Polled { unpolled } if *unpolled == at))
+                    .is_none_or(|(again, _)| ended.is_some_and(|e| self.at(again) >= self.at(e)))
+        })
     }
 
     /// How the spawn or resume seen at `call` ended, and where.
@@ -1417,6 +1430,14 @@ impl Checker<'_> {
             }
             // `replacements` checks each refusal.
             Error::StaleCheckpoint if self.is_moves(agent) => None,
+            // A policy that goes on after an error may leave tool uses open.
+            Error::UnansweredToolUses(open)
+                if self.ignores_errors(agent)
+                    && open.len()
+                        == rules::check(&replay(self.records_at(agent, at)).history).1 =>
+            {
+                None
+            }
             Error::UnansweredToolUses(open)
                 if self.kept_parked(agent, at).iter().eq(open.iter().collect::<BTreeSet<_>>()) =>
             {

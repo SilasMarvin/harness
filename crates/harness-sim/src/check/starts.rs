@@ -36,6 +36,7 @@ impl Checker<'_> {
             self.writes_nothing_after_refusal(append, &mut found);
         }
         self.refused_starts(&mut found);
+        self.late_starts(&mut found);
         self.test_agents(&mut found);
         self.shutdowns(&mut found);
         for (check, tag, detail) in found {
@@ -261,6 +262,48 @@ impl Checker<'_> {
         }
     }
 
+    /// A spawn or resume returns as soon as the agent's policy runs. It and an abandon end at once
+    /// when what they belong to is stopped.
+    fn late_starts(&self, found: &mut Found) {
+        for (asked, what) in self.between(0, self.w.seen.len()) {
+            let (runtime, parent) = match what {
+                What::Spawning { runtime, parent, .. } => (*runtime, *parent),
+                What::Resuming { runtime, .. } => (*runtime, None),
+                _ => continue,
+            };
+            let Some((returned, how)) = self.returned(asked) else { continue };
+            if how == "dropped" || self.polled_late(asked, Some(returned)) {
+                continue;
+            }
+            let phase = self.w.seen[asked].phase;
+            let stops = parent.and_then(|parent| self.life_of(parent, asked));
+            let stops = stops.map_or_else(Vec::new, |life| self.stops(life, returned));
+            let stop = stops
+                .iter()
+                .filter_map(|(_, done, _)| *done)
+                .chain(self.shutting_down(runtime, phase))
+                .find(|stop| *stop > asked && self.at(*stop) < self.at(returned));
+            if let Some(stop) = stop {
+                let detail =
+                    format!("#{asked} returned at #{returned}, and was stopped at #{stop}");
+                found.push(("start", "outlasts-stop", detail));
+            }
+        }
+        for life in &self.lives {
+            let Some((returned, "returned")) = life.started_by else { continue };
+            let Some(started) = life.started else { continue };
+            if self.at(returned) > self.at(started) && !self.polled_late(life.asked, Some(returned))
+            {
+                let detail = format!(
+                    "{} ran from #{started} on, and #{} returned at #{returned}",
+                    self.name(life.agent),
+                    life.asked
+                );
+                found.push(("start", "late", detail));
+            }
+        }
+    }
+
     /// A spawn, resume or abandon that fails says why.
     fn refused_starts(&self, found: &mut Found) {
         for (i, seen) in self.w.seen.iter().enumerate() {
@@ -302,9 +345,14 @@ impl Checker<'_> {
                 Error::Cancelled => match &self.w.seen[asked].what {
                     What::Spawning { parent: Some(parent), .. } => {
                         self.life_of(*parent, asked).is_none_or(|life| {
-                            self.may_stop(life, i)
-                                || self.call_over(life, i)
-                                || life.ended.is_some_and(|ended| ended < i)
+                            let stopped = self.cause_of(life).and_then(|(_, cause, _)| cause);
+                            let down = self.shutting_down(runtime, seen.phase);
+                            let over = self.call_over(life, i)
+                                || life.ended.is_some_and(|ended| ended < i);
+                            let shut_down = stopped == Some(CancelCause::ShutDown)
+                                && (!over
+                                    || down.is_some_and(|down| self.at(down) < self.at(asked)));
+                            !shut_down && (self.may_stop(life, i) || over)
                         })
                     }
                     What::Resuming { agent, .. } => self.between(asked, i).any(|(_, what)| {
@@ -400,12 +448,19 @@ impl Checker<'_> {
     }
 
     /// Whether the spawn seen at `asked`, which failed at `at`, may have found the reservation
-    /// `into` taken: by another spawn, or in the other runtime.
+    /// `into` taken: by another spawn, or in the other runtime. One that was invalid took nothing.
     fn may_refuse_inbox(&self, into: AgentId, asked: usize, at: usize) -> bool {
         let What::Spawning { runtime: by, .. } = self.w.seen[asked].what else { return false };
         self.between(0, at).any(|(i, what)| match what {
-            What::Spawning { runtime, into: Some(other), .. } => {
-                i != asked && *other == into || *other == into && *runtime != by
+            What::Spawning { runtime, into: Some(other), .. } if *other == into => {
+                let took_nothing = |(returned, _): (usize, &str)| {
+                    returned < asked
+                        && matches!(
+                            &self.w.seen[returned].what,
+                            What::Spawned { result: Outcome::Err(Error::InvalidSpawn(_)), .. }
+                        )
+                };
+                i != asked && !self.returned(i).is_some_and(took_nothing) || *runtime != by
             }
             What::Reserved { runtime, inbox } => *inbox == into && *runtime != by,
             _ => false,
@@ -447,9 +502,24 @@ impl Checker<'_> {
                     })
             })
         };
+        // The id is free when a start that failed returns. One that a stop ended may run on.
+        let failed = |asked: usize| {
+            self.returned(asked).is_some_and(|(at, how)| {
+                let stopped = matches!(
+                    &self.w.seen[at].what,
+                    What::Spawned { result: Outcome::Err(Error::Cancelled | Error::ShutDown), .. }
+                        | What::Resumed {
+                            result: Outcome::Err(Error::Cancelled | Error::ShutDown),
+                            ..
+                        }
+                );
+                how == "failed" && at < from && !stopped
+            })
+        };
         let runs = self.lives.iter().any(|life| {
             (life.agent, life.runtime, life.phase) == (agent, runtime, phase)
                 && life.asked < to
+                && !failed(life.asked)
                 && !is_over(life.from)
                 && life.finish.and_then(|finish| self.appends[&finish].done).is_none_or(|(d, _)| {
                     // Its id is let go some time after that.
@@ -460,6 +530,7 @@ impl Checker<'_> {
         let writes = self.appends.range(..to).any(|(at, append)| {
             (append.agent, append.runtime, append.phase) == (agent, runtime, phase)
                 && !is_over(*at)
+                && !(append.starts().is_some() && self.asked(append).is_some_and(failed))
                 && append.done.is_none_or(|(done, _)| done > from || self.at(done) == self.at(from))
         });
         let starting = self.between(0, to).any(|(i, what)| {
@@ -475,6 +546,7 @@ impl Checker<'_> {
                 && self.w.seen[i].phase == phase
                 && (!is_over(i) || waited)
                 && !given_up(i)
+                && !failed(i)
                 && self.returned(i).is_none_or(|(returned, _)| {
                     returned > from || self.at(returned) == self.at(from)
                 })
@@ -518,7 +590,16 @@ impl Checker<'_> {
                         })
                 })
             };
-            let may_run = || self.is_registered(*agent, *runtime, stop, i) || given_up();
+            // An inbox that is only reserved can be closed, and nothing else.
+            let reserved = || {
+                matches!(of, Stopping::CloseInbox(_))
+                    && self.between(0, stop).any(|(_, what)| {
+                        matches!(what, What::Reserved { runtime: r, inbox }
+                            if (inbox, r) == (agent, runtime))
+                    })
+            };
+            let may_run =
+                || self.is_registered(*agent, *runtime, stop, i) || given_up() || reserved();
             let noted = match of {
                 Stopping::Interrupt(_, Some(note), _) => {
                     !note.tool_uses().is_empty() || rules::is_too_deep(note)
@@ -686,13 +767,15 @@ impl Checker<'_> {
                 );
                 found.push(("shutdown", "early", detail));
             }
-            let later = self
-                .appends
-                .range(returned..)
-                .find(|(_, append)| append.phase == phase && append.runtime == *runtime);
+            // It waits for the writes that were asked for, and none follow it.
+            let mut appends = self.appends.iter();
+            let later = appends.find(|(at, append)| {
+                (append.phase, append.runtime) == (phase, *runtime)
+                    && (**at > returned || append.done.is_none_or(|(done, _)| done > returned))
+            });
             if let Some((at, append)) = later {
                 let detail = format!(
-                    "append #{at} of {} is after the shutdown that returned at #{returned}",
+                    "append #{at} of {} ends after the shutdown that returned at #{returned}",
                     self.name(append.agent)
                 );
                 found.push(("shutdown", "append", detail));

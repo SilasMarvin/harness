@@ -201,11 +201,14 @@ pub enum Act {
         to: To,
         note: Note,
     },
-    /// Interrupts the work that serves a delivery `to` accepted, `back` before the latest.
+    /// Interrupts the work that serves a delivery `to` accepted, `back` before the latest. With
+    /// `of`, it names one that agent accepted instead.
     InterruptDelivery {
         to: To,
         back: usize,
         note: Note,
+        #[serde(default)]
+        of: Option<To>,
     },
     Cancel(To),
     CloseInbox(To),
@@ -966,7 +969,8 @@ impl Generator {
 
     fn interrupt_delivery(&mut self) -> Act {
         let to = To::Agent(self.rng.below(self.agents));
-        Act::InterruptDelivery { to, back: self.rng.below(3), note: self.note() }
+        let of = self.rng.one_in(8).then(|| To::Agent(self.rng.below(self.agents)));
+        Act::InterruptDelivery { to, back: self.rng.below(3), note: self.note(), of }
     }
 
     /// Several things done to one agent at the same moment.
@@ -975,7 +979,12 @@ impl Generator {
         let mut acts = vec![Act::Wait(self.time())];
         for _ in 0..2 + self.rng.below(3) {
             acts.push(match self.rng.below(9) {
-                8 => Act::InterruptDelivery { to, back: self.rng.below(2), note: self.note() },
+                8 => Act::InterruptDelivery {
+                    to,
+                    back: self.rng.below(2),
+                    note: self.note(),
+                    of: None,
+                },
                 0..=2 => Act::Send(to),
                 3 => Act::Request { to, wait: Some(self.time()) },
                 4 | 5 => Act::Interrupt { to, note: self.note() },

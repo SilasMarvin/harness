@@ -375,6 +375,10 @@ pub enum What {
     Unpolled {
         begun: usize,
     },
+    /// What was not polled since that was seen at `unpolled` is polled again.
+    Polled {
+        unpolled: usize,
+    },
     /// An inbox is reserved under a number.
     Reserved {
         runtime: usize,
@@ -1160,6 +1164,7 @@ impl What {
                 format!("notice  {agent}: its finish")
             }
             What::Unpolled { begun } => format!("what began since #{begun} is not polled"),
+            What::Polled { unpolled } => format!("what #{unpolled} says is polled again"),
             What::Reserved { runtime, inbox } => {
                 format!("reserve {} in runtime {runtime}", name(inbox))
             }

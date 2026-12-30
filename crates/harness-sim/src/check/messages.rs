@@ -528,6 +528,24 @@ impl Checker<'_> {
     /// Time passes only once nothing can run, so an agent with a delivery to take does not wait
     /// for input when it does.
     fn delays(&self, messages: &Messages<'_>, found: &mut Vec<(String, String)>) {
+        for (token, message) in messages {
+            let queued = match message.request {
+                Some(_) => Some(message.begun),
+                None => message.ended,
+            };
+            let to_clients = message.queued == Some(true) && self.name(message.to) == "clients";
+            let Some(queued) = queued.filter(|_| to_clients) else { continue };
+            // The clients always wait at their endpoint.
+            let over = message.taken.map_or(Micros::MAX, |taken| self.at(taken));
+            if over > self.at(queued)
+                && message.phase == self.w.seen[queued].phase
+                && self.ends.get(message.phase) == Some(&End::Done)
+            {
+                let detail =
+                    format!("the clients wait at their endpoint with {token} in its inbox");
+                found.push(("late".into(), detail));
+            }
+        }
         for life in self.sound() {
             let (Some(started), Some(ended)) = (life.started, life.ended) else { continue };
             let slow_load = self.fired(life.agent, Io::Load, &[], started..ended);
@@ -535,7 +553,7 @@ impl Checker<'_> {
             if !self.is_moves(life.agent) && (slow_load || !reads_inbox) {
                 continue;
             }
-            let (mut waiting, mut peeking) = (0, BTreeSet::new());
+            let (mut waiting, mut peeking) = (0, BTreeMap::new());
             let mut busy = Busy::default();
             for (i, what) in self.between(started, ended) {
                 if self.at(i) > self.at(i - 1) {
@@ -544,7 +562,8 @@ impl Checker<'_> {
                         true => waiting > 0 && busy.has_no_append(),
                         false => busy.is_idle() && !self.has_children(life, i),
                     };
-                    let waits = receives || !peeking.is_empty();
+                    let polled = |begun: &usize| !self.polled_late(*begun, Some(i));
+                    let waits = receives || peeking.values().any(polled);
                     let left = messages.iter().find(|(_, message)| {
                         (message.to, message.runtime) == (life.agent, life.runtime)
                             && message.begun > self.has_inbox_from(life)
@@ -562,10 +581,10 @@ impl Checker<'_> {
                 match what {
                     What::Awaiting { run, own, wait, .. } if *run == started => match own {
                         true => waiting += 1,
-                        false => _ = peeking.insert(*wait),
+                        false => _ = peeking.insert(*wait, i),
                     },
                     What::Awaited { run, wait, .. } if *run == started => {
-                        waiting -= i32::from(!peeking.remove(wait));
+                        waiting -= i32::from(peeking.remove(wait).is_none());
                     }
                     What::Session { agent, call: "recv", .. } if *agent == life.agent => {
                         waiting += 1
@@ -643,6 +662,8 @@ impl Checker<'_> {
         if let Some(finish) = life.and_then(|life| life.finish)
             && let Some((finished, _)) = self.appends[&finish].done
             && self.at(finished) < over
+            // Whoever ran the agent next may have taken one that was still on its way.
+            && message.taken.is_none_or(|taken| taken < finished)
             && polled
             && message.queued != Some(false)
             && (message.ended.is_some() || good)
@@ -774,7 +795,7 @@ impl Checker<'_> {
             let Some(message) = messages.get(token.as_str()) else { continue };
             let Some(request) = &message.request else { continue };
             let waits = message.ended.map_or(Micros::MAX, |ended| self.at(ended)) > seen.at;
-            if !waits || !self.passes(i) {
+            if !waits || !self.passes(i) || self.polled_late(message.begun, message.ended) {
                 continue;
             }
             match agent {

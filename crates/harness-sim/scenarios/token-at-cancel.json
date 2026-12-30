@@ -1,0 +1,16 @@
+{
+  "agents": [
+    {
+      "policy": {"Moves": ["Step"]},
+      "replies": [{"calls": [{"acts": [{"Wait": 10}, "HoldToken", {"Wait": 100}]}]}]
+    }
+  ],
+  "clients": [
+    [
+      {"Spawn": {"agent": 0, "lifetime": "detached"}},
+      {"Wait": 5},
+      {"Wait": 5},
+      {"Cancel": {"Agent": 0}}
+    ]
+  ]
+}
