@@ -1,8 +1,7 @@
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::ops::Deref;
-use std::ops::DerefMut;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use futures::stream::BoxStream;
 use harness_kernel::ContextEnd;
@@ -70,8 +69,7 @@ pub struct Session {
     params: ModelParams,
     context_chain: Next<ContextUpdate>,
     model_chain: Next<ModelCall>,
-    /// The history when an operation last returned or was dropped.
-    live: Live,
+    seen: Seen,
     /// See [`restored_len`](Self::restored_len).
     pub(crate) restored: usize,
     /// Instructions a resume could not apply while calls it left parked are open.
@@ -95,25 +93,23 @@ impl Session {
         context_chain: Next<ContextUpdate>,
         model_chain: Next<ModelCall>,
     ) -> Self {
-        let live = Live::default();
-        let (restored, instructions) = (0, None);
-        Self { cx, provider, params, context_chain, model_chain, live, restored, instructions }
+        let (seen, restored, instructions) = (Seen::default(), 0, None);
+        Self { cx, provider, params, context_chain, model_chain, seen, restored, instructions }
     }
 
     fn driver(&self) -> &Arc<Driver> {
         self.cx.driver()
     }
 
-    /// Bring [`history`](Self::history) and [`last_reply`](Self::last_reply) up to date, and return
-    /// the history's length.
-    pub(crate) fn sync(&mut self) -> usize {
-        self.live = self.driver().live();
-        self.live.history.len()
+    /// The history as the agent has it now.
+    fn live(&self) -> &Live {
+        self.seen.latest(self.driver().live())
     }
 
-    /// The session for one operation, however it ends.
-    fn synced(&mut self) -> Synced<'_> {
-        Synced(self)
+    /// Forget the histories seen, which nothing borrows. While the session holds none, the agent's
+    /// grows in place.
+    fn forget_seen(&mut self) {
+        self.seen = Seen::default();
     }
 
     /// Ask for `request`, which brings `bodies`.
@@ -126,10 +122,10 @@ impl Session {
         &self.cx
     }
 
-    /// The agent's history, as of the last of this session's methods to return or be dropped.
-    /// A write that a dropped method had asked for may still change it, before the next operation.
+    /// The agent's history. It changes only by this session's operations, but one that was dropped
+    /// may still append to it until the next has returned.
     pub fn history(&self) -> &[Arc<Message>] {
-        &self.live.history
+        &self.live().history
     }
 
     /// How many messages at the head of the history the agent was spawned with came from its
@@ -175,8 +171,8 @@ impl Session {
     pub async fn push(&mut self, message: impl Into<Arc<Message>>) -> Result<()> {
         let message = checked_message(message.into(), "the message")?;
         let shape = message.clone();
-        let session = self.synced();
-        let pushed = session.driver().ask(Asked::Push, vec![Body::Message(message)], |op, ids| {
+        self.forget_seen();
+        let pushed = self.driver().ask(Asked::Push, vec![Body::Message(message)], |op, ids| {
             Input::Begin { op, request: Request::Push(vec![ids.shape(&shape)]) }
         });
         pushed.await.map(drop)
@@ -219,8 +215,8 @@ impl Session {
         let replacement = checked_messages(replacement, "the replacement")?;
         let shapes = replacement.clone();
         let body = Body::Context(replacement);
-        let session = self.synced();
-        let replaced = session.driver().ask(Asked::Checkpoint, vec![body], |op, ids| {
+        self.forget_seen();
+        let replaced = self.driver().ask(Asked::Checkpoint, vec![body], |op, ids| {
             Input::Begin { op, request: Request::Checkpoint(ids.shapes(&shapes)) }
         });
         replaced.await.map(drop)
@@ -242,7 +238,7 @@ impl Session {
     pub async fn build_request(&mut self) -> Result<ModelRequest> {
         self.update_context().await?;
         Ok(ModelRequest {
-            messages: self.live.history.to_vec(),
+            messages: self.live().history.to_vec(),
             tools: self.tools().specs().to_vec(),
             params: self.params.clone(),
         })
@@ -251,14 +247,14 @@ impl Session {
     /// Run the context middleware, over the history with the instructions that a resume could not
     /// apply, and replace the history with what it returns.
     async fn update_context(&mut self) -> Result<()> {
-        let mut session = self.synced();
-        let driver = session.driver().clone();
-        let mut waiting = session.begin(Asked::Context, Vec::new(), Request::Context);
+        self.forget_seen();
+        let driver = self.driver().clone();
+        let mut waiting = self.begin(Asked::Context, Vec::new(), Request::Context);
         let (scope, stop) = waiting.run().await?;
         let scope = CallScope::new(driver.clone(), scope);
         // An operation dropped before this one may have changed the history until just now.
-        let Live { history: before, mut last_reply } = driver.live();
-        let history = match &session.instructions {
+        let Live { history: before, mut last_reply, .. } = driver.live();
+        let history = match &self.instructions {
             Some(instructions) => {
                 if let Some(reply) = &mut last_reply {
                     reply.measures_context = false;
@@ -267,9 +263,9 @@ impl Session {
             }
             None => before.to_vec(),
         };
-        let cx = session.cx.for_chain(scope.id(), stop.clone());
+        let cx = self.cx.for_chain(scope.id(), stop.clone());
         let input = ContextUpdateReq { history, last_reply, cx };
-        let ended = until_stopped(&stop, session.context_chain.clone().run(input)).await;
+        let ended = until_stopped(&stop, self.context_chain.clone().run(input)).await;
         scope.close().await;
         let ended = ended.and_then(|messages| checked_messages(messages, "the updated context"));
         let op = waiting.op();
@@ -292,13 +288,13 @@ impl Session {
             }
         }
         waiting.await?;
-        session.instructions = None;
+        self.instructions = None;
         Ok(())
     }
 
     /// Tool uses of the latest assistant message that no later tool result answers.
     pub fn unanswered_tool_uses(&self) -> Vec<ToolUse> {
-        unanswered(&self.live.history).into_iter().cloned().collect()
+        unanswered(&self.live().history).into_iter().cloned().collect()
     }
 
     /// The tool results in the history that answer `outcome`'s tool uses, in tool-use order,
@@ -307,11 +303,11 @@ impl Session {
     /// not answered yet has no entry. Empty when `outcome`'s message is not in the history, as
     /// for a [`sample`](Self::sample).
     pub fn tool_results(&self, outcome: &Outcome) -> Vec<&ToolResult> {
-        let Some(at) = self.live.history.iter().rposition(|m| Arc::ptr_eq(m, &outcome.message))
+        let Some(at) = self.live().history.iter().rposition(|m| Arc::ptr_eq(m, &outcome.message))
         else {
             return Vec::new();
         };
-        let results: Vec<&ToolResult> = self.live.history[at + 1..]
+        let results: Vec<&ToolResult> = self.live().history[at + 1..]
             .iter()
             .take_while(|m| m.role != Role::Assistant)
             .flat_map(|m| &m.content)
@@ -331,7 +327,7 @@ impl Session {
     /// is the history's last message, its stop reason tells a policy resuming an agent a finished
     /// answer from one cut short.
     pub fn last_reply(&self) -> Option<&LastReply> {
-        self.live.last_reply.as_ref()
+        self.live().last_reply.as_ref()
     }
 
     /// One model call, then [`dispatch`](Self::dispatch) of the reply's tool uses, at most
@@ -372,9 +368,9 @@ impl Session {
     /// nevertheless, and as nobody has seen its tool uses, they are answered with `cancelled`
     /// results before the next operation.
     pub async fn call(&mut self, request: ModelRequest) -> Result<Outcome> {
-        let session = self.synced();
-        let waiting = session.begin(Asked::Call, Vec::new(), Request::Call);
-        session.run_model_chain(waiting, request, true).await
+        self.forget_seen();
+        let waiting = self.begin(Asked::Call, Vec::new(), Request::Call);
+        self.run_model_chain(waiting, request, true).await
     }
 
     /// Append `outcome`, the reply of a model call made elsewhere, as by an agent of another
@@ -387,12 +383,12 @@ impl Session {
     /// does what dropping a `call` that has its reply does.
     pub async fn append_reply(&mut self, outcome: Outcome) -> Result<()> {
         checked_message(outcome.message.clone(), "the reply")?;
-        let session = self.synced();
-        let mut waiting = session.begin(Asked::Call, Vec::new(), Request::Call);
+        self.forget_seen();
+        let mut waiting = self.begin(Asked::Call, Vec::new(), Request::Call);
         let (scope, _) = waiting.run().await?;
-        drop(CallScope::new(session.driver().clone(), scope));
+        drop(CallScope::new(self.driver().clone(), scope));
         let measured = false;
-        session.replied(&waiting, String::new(), Ok(outcome), |outcome| Body::Reply {
+        self.replied(&waiting, String::new(), Ok(outcome), |outcome| Body::Reply {
             outcome,
             measured,
         });
@@ -496,8 +492,9 @@ impl Session {
     /// Dropping the future stops the calls as an interrupt does. The next operation waits until
     /// they and their sub-agents have finished and every call is answered.
     pub async fn dispatch(&mut self, max_concurrency: NonZeroUsize) -> Result<()> {
+        self.forget_seen();
         let request = Request::Dispatch { max: max_concurrency.get() };
-        self.synced().begin(Asked::Dispatch, Vec::new(), request).await.map(drop)
+        self.begin(Asked::Dispatch, Vec::new(), request).await.map(drop)
     }
 
     /// The next delivery to this agent's inbox, waiting for one. Fails with [`Error::Closed`]
@@ -511,12 +508,11 @@ impl Session {
     /// once the interrupt is journaled, without taking a delivery. Cancel-safe: dropping the
     /// future leaves every delivery queued.
     pub async fn recv(&mut self) -> Result<Delivery> {
-        let mut session = self.synced();
         loop {
             let ready = |op, _: &mut _| Input::Receive { op, how: Receive::Ready };
-            session.driver().ask(Asked::Receive, Vec::new(), ready).await?;
+            self.driver().ask(Asked::Receive, Vec::new(), ready).await?;
             // Taken in the poll that finds it ready, so a drop cannot come between.
-            if let Some(delivery) = session.try_recv()? {
+            if let Some(delivery) = self.try_recv()? {
                 return Ok(delivery);
             }
         }
@@ -553,26 +549,27 @@ impl Session {
     }
 }
 
-/// Brings the session's view of the history up to date when it is dropped.
-struct Synced<'a>(&'a mut Session);
-
-impl Deref for Synced<'_> {
-    type Target = Session;
-
-    fn deref(&self) -> &Session {
-        self.0
-    }
+/// The histories a session has seen, the latest last: it lends each out for as long as it is
+/// borrowed itself.
+#[derive(Default)]
+struct Seen {
+    live: Live,
+    next: OnceLock<Box<Seen>>,
 }
 
-impl DerefMut for Synced<'_> {
-    fn deref_mut(&mut self) -> &mut Session {
-        self.0
-    }
-}
-
-impl Drop for Synced<'_> {
-    fn drop(&mut self) {
-        self.0.sync();
+impl Seen {
+    /// The latest history seen, `now` included.
+    fn latest(&self, now: Live) -> &Live {
+        let version = now.version;
+        let mut now = Some(Box::new(Seen { live: now, next: OnceLock::new() }));
+        let mut at = self;
+        while at.live.version < version {
+            at = at.next.get_or_init(|| now.take().expect("it is newer, so it ends the search"));
+        }
+        while let Some(next) = at.next.get() {
+            at = next;
+        }
+        &at.live
     }
 }
 

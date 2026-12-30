@@ -140,6 +140,8 @@ pub(crate) struct Resumed {
 /// The agent's history as its journal has it.
 #[derive(Clone, Default)]
 pub(crate) struct Live {
+    /// Greater after every change.
+    pub(crate) version: u64,
     pub(crate) history: Arc<Vec<Arc<Message>>>,
     pub(crate) last_reply: Option<LastReply>,
 }
@@ -623,7 +625,8 @@ impl Inner {
         let mut entries = None;
         if let Some(resumed) = resumed {
             self.ids = resumed.ids;
-            self.live = Live { history: Arc::new(resumed.history), last_reply: resumed.last_reply };
+            let history = Arc::new(resumed.history);
+            self.live = Live { version: 1, history, last_reply: resumed.last_reply };
             self.instructions = resumed.instructions;
             entries = Some(resumed.entries);
         }

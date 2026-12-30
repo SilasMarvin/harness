@@ -316,7 +316,7 @@ impl Drop for PolicyGuard {
 
 async fn run_policy(driver: &Arc<Driver>, start: Start) -> Result<Arc<Message>> {
     let Start { policy, mut session, brought } = start;
-    session.restored = session.sync() - brought;
+    session.restored = session.history().len() - brought;
     let run = AGENT_TASK.scope(driver.id, policy.run(&mut session));
     let result = AssertUnwindSafe(run).catch_unwind().await;
     result.unwrap_or_else(|panic| {
