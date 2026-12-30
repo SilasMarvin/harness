@@ -344,7 +344,8 @@ impl Checker<'_> {
             }
             let name = self.name(message.to);
             if queued {
-                let closed = self.closes(message.to, message.phase, message.begun);
+                let closed =
+                    self.closes(message.to, (message.phase, message.runtime), message.begun);
                 let mut closed = closed.filter_map(|(begun, done)| Some((begun, done?)));
                 if let Some((begun, closed)) = closed.rfind(|(_, done)| *done < message.begun)
                     && !self.registers(message.to, begun, ended)
@@ -359,7 +360,9 @@ impl Checker<'_> {
                 Some(Outcome::Err(Error::Unreachable(_))) | None => true,
                 Some(_) => false,
             };
-            if !refused || self.closes(message.to, message.phase, ended).next().is_some() {
+            if !refused
+                || self.closes(message.to, (message.phase, message.runtime), ended).next().is_some()
+            {
                 continue;
             }
             let up = self.lives.iter().any(|life| {
@@ -504,17 +507,18 @@ impl Checker<'_> {
         }
     }
 
-    /// The closes of the inbox of `agent` in `phase` that began before `before`: where each began
-    /// and where it returned.
+    /// The closes of the inbox `agent` has in `runtime` that began in `phase` and before `before`:
+    /// where each began and where it returned.
     pub(super) fn closes(
         &self,
         agent: AgentId,
-        phase: usize,
+        (phase, runtime): (usize, usize),
         before: usize,
     ) -> impl DoubleEndedIterator<Item = (usize, Option<usize>)> {
         let mut closes = Vec::new();
         for (i, what) in self.between(0, before) {
-            if matches!(what, What::Stopping { stop: Stopping::CloseInbox(a), .. } if *a == agent)
+            if matches!(what, What::Stopping { runtime: r, stop: Stopping::CloseInbox(a) }
+                if (*r, *a) == (runtime, agent))
                 && self.w.seen[i].phase == phase
             {
                 closes.push((i, self.stopped_at(i)));

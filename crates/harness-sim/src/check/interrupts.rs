@@ -401,7 +401,8 @@ impl Checker<'_> {
                 let beside = |other: &Op<'_>| !other.is_wait() && other.overlaps(op.begun, ended);
                 let must_report = match op.call {
                     "recv" | WAIT => {
-                        let mut closed = self.closes(life.agent, life.phase, op.begun);
+                        let mut closed =
+                            self.closes(life.agent, (life.phase, life.runtime), op.begun);
                         let closed = closed.any(|(begun, done)| {
                             life.started.is_some_and(|started| begun > started)
                                 && done.is_some_and(|done| done < op.begun)
@@ -598,7 +599,8 @@ impl Checker<'_> {
         let name = self.name(life.agent);
         for op in ops.iter().filter(|op| op.is_wait() && op.is_interrupted()) {
             let Some(ended) = op.ended else { continue };
-            let closed = self.closes(life.agent, life.phase, ended).next().is_some();
+            let closed =
+                self.closes(life.agent, (life.phase, life.runtime), ended).next().is_some();
             if !closed && !self.is_stopped(life, ended) {
                 let detail = format!(
                     "{name}: an interrupt ended its wait for input at #{ended}, with its inbox open"
@@ -624,7 +626,8 @@ impl Checker<'_> {
                 !op.is_wait() && (op.overlaps(it.begun, it.ended) || op.ended.is_some_and(just))
             };
             // A wait is over once the inbox is closed, whenever its policy learns of it.
-            let closed = self.closes(life.agent, life.phase, it.ended).next().is_some();
+            let closed =
+                self.closes(life.agent, (life.phase, life.runtime), it.ended).next().is_some();
             let sure =
                 !closed && ops.iter().any(|op| waits(&op)) && !ops.iter().any(|op| works(&op));
             // It was asked just before the interrupt, and again just after.
@@ -664,7 +667,10 @@ impl Checker<'_> {
                         };
                         over < op.begun && !ops.iter().any(beside)
                     })
-                    && self.closes(life.agent, life.phase, wait.begun + 1).next().is_none()
+                    && self
+                        .closes(life.agent, (life.phase, life.runtime), wait.begun + 1)
+                        .next()
+                        .is_none()
             });
             let Some(waited) = waited else { continue };
             // The wait begins some time after it is seen to.

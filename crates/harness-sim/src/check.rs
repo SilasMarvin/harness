@@ -873,10 +873,10 @@ impl Checker<'_> {
                     found.push(("live-state", String::new(), detail));
                 }
                 // A close may have come before the start, while the inbox was reserved.
-                let mut closes = self.closes(life.agent, life.phase, at);
+                let mut closes = self.closes(life.agent, (life.phase, life.runtime), at);
                 let may_be = closes.next().is_some();
                 let from = self.has_inbox_from(life);
-                let mut closes = self.closes(life.agent, life.phase, at);
+                let mut closes = self.closes(life.agent, (life.phase, life.runtime), at);
                 // What is shown was read a little before it is seen here.
                 let earlier = |done: usize| self.at(done) < self.at(at);
                 let closed = closes.any(|(begun, done)| begun > from && done.is_some_and(earlier));
@@ -1540,7 +1540,7 @@ impl Checker<'_> {
                 None
             }
             Error::Closed
-                if self.closes(agent, life.phase, at).next().is_some()
+                if self.closes(agent, (life.phase, life.runtime), at).next().is_some()
                     || life.ended.is_some_and(|ended| ended < at) =>
             {
                 None

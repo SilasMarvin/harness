@@ -31,7 +31,7 @@ const SCENARIOS: &[(&str, &str)] = scenarios![
     "request-held-past-the-finish" "request-of-a-finished-agent" "spawn-in-a-shutdown"
     "cancel-at-spawn" "cancel-as-calls-start" "tools-not-offered" "reasoning"
     "reasoning-over-a-parked-call" "call-ends-before-its-sub-agent" "reservation-in-a-shutdown"
-    "resume-as-another-finishes" "close-between-starts"
+    "resume-as-another-finishes" "close-between-starts" "close-in-another-runtime"
 ];
 
 /// Each scenario and its name.
