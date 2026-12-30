@@ -84,7 +84,11 @@ impl Checker<'_> {
 
     /// Nothing of an agent is published after its finish, until it is resumed.
     fn after_finish(&self, found: &mut Found) {
-        let mut finished: BTreeMap<_, usize> = BTreeMap::new();
+        let mut finishes: BTreeMap<*const Event, &Append> = BTreeMap::new();
+        for append in self.appends.values().filter(|append| append.finishes()) {
+            finishes.extend(append.events.iter().map(|event| (Arc::as_ptr(event), append)));
+        }
+        let mut finished: BTreeMap<_, (usize, usize)> = BTreeMap::new();
         for (i, seen) in self.w.seen.iter().enumerate() {
             let (What::Received { runtime, event } | What::Telemetry { runtime, event }) =
                 &seen.what
@@ -94,12 +98,15 @@ impl Checker<'_> {
             let Some(agent) = event.agent() else { continue };
             let of = (seen.phase, *runtime, agent);
             match &**event {
-                Event::AgentFinished(_) => _ = finished.insert(of, i),
+                Event::AgentFinished(_) => {
+                    let asked = finishes.get(&Arc::as_ptr(event)).map_or(i, |append| append.seen);
+                    finished.insert(of, (asked, i));
+                }
                 Event::AgentSpawned(_) => _ = finished.remove(&of),
                 event => {
-                    if let Some(finish) = finished.get(&of) {
+                    if let Some((asked, finish)) = finished.get(&of) {
                         let dropped = matches!(event, Event::DeliveryDropped(_));
-                        if dropped && self.drops_for_a_start(of, *finish, i) {
+                        if dropped && self.drops_for_a_start(of, *asked, i) {
                             continue;
                         }
                         let detail = format!(
@@ -114,15 +121,19 @@ impl Checker<'_> {
         }
     }
 
-    /// Whether a delivery dropped at `at`, after the finish seen at `finish`, may have been sent to
-    /// a start of the agent that failed, which is no run of it, or to an abandon whose own finish
-    /// was still to come.
+    /// Whether a delivery dropped at `at`, after the finish whose append was seen at `finish`, may
+    /// have been sent to a start of the agent that failed, which is no run of it, or to an abandon
+    /// whose own finish was still to come.
     fn drops_for_a_start(
         &self,
         (phase, runtime, agent): (usize, usize, AgentId),
         finish: usize,
         at: usize,
     ) -> bool {
+        let abandoned = self.appends.range(finish + 1..).any(|(_, append)| {
+            append.abandons()
+                && (append.phase, append.runtime, append.agent) == (phase, runtime, agent)
+        });
         self.between(0, at).any(|(asked, what)| {
             let abandons = match what {
                 What::Resuming { runtime: r, agent: a, .. } if (*r, *a) == (runtime, agent) => {
@@ -136,9 +147,7 @@ impl Checker<'_> {
             let returned = self.returned(asked);
             let over_before = returned.is_some_and(|(r, _)| self.at(r) < self.at(finish));
             let failed = !matches!(returned, Some((_, "returned")));
-            self.w.seen[asked].phase == phase
-                && !over_before
-                && (failed || abandons && asked > finish)
+            self.w.seen[asked].phase == phase && !over_before && (failed || abandons && abandoned)
         })
     }
 
