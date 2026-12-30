@@ -250,26 +250,27 @@ struct Checker<'a> {
     found: Vec<Violation>,
 }
 
-/// Whether `agent` has not started in `runtime`, has finished, or is about to.
+/// Whether `agent` has finished, is about to, or has not started in `runtime`, as far as a
+/// subscriber can know: a run has started once its `AgentSpawned` was received.
 pub fn is_ending(w: &State, agent: AgentId, runtime: usize) -> bool {
     let mut ending = false;
+    let mut starting = None;
     for seen in w.seen.iter().filter(|s| s.phase == w.phase) {
         match &seen.what {
             What::Append { runtime: r, agent: a, events } if *a == agent && *r == runtime => {
-                ending = events.iter().any(|e| {
-                    matches!(&**e, Event::AgentSpawned(_) | Event::AgentFinished(_))
-                });
+                let start = events.iter().find(|e| matches!(&***e, Event::AgentSpawned(_)));
+                ending = start.is_some()
+                    || events.iter().any(|e| matches!(&**e, Event::AgentFinished(_)));
+                starting = start;
             }
-            What::Appended { append, ok } => {
-                if let What::Append { runtime: r, agent: a, events } = &w.seen[*append].what
-                    && *a == agent
-                {
-                    let starts = events.iter().any(|e| matches!(&**e, Event::AgentSpawned(_)));
-                    if !ok {
-                        ending = true;
-                    } else if starts && *r == runtime {
-                        ending = false;
-                    }
+            What::Appended { append, ok: false } => {
+                if let What::Append { agent: a, .. } = &w.seen[*append].what {
+                    ending |= *a == agent;
+                }
+            }
+            What::Received { event, .. } => {
+                if starting.is_some_and(|start| Arc::ptr_eq(start, event)) {
+                    ending = false;
                 }
             }
             What::PolicyEnded { agent: a, .. } if *a == agent => ending = true,
@@ -306,6 +307,7 @@ pub fn all(
     checker.writes();
     checker.finishes();
     checker.live_states();
+    checker.replacements();
     checker.model_calls();
     checker.causes();
     checker.errors();
@@ -750,11 +752,23 @@ impl Checker<'_> {
                 else {
                     continue;
                 };
-                let records = self.records_at(life.agent, at);
+                let shown = if Some(at) == life.ended { self.shown(life.agent, at) } else { None };
+                let shown = shown.unwrap_or(at);
+                let (records, latest) =
+                    (self.records_at(life.agent, shown), self.records_at(life.agent, at));
                 let name = self.name(life.agent);
                 let excused =
                     life.failure.is_some_and(|f| f < at) || life.dropped.is_some_and(|d| d < at);
-                if let Some(difference) = differs(state, &records, excused) {
+                // It waits for its inbox through its `Cx`, and an interrupt which that reports
+                // shows once an operation of the session returns.
+                let waits =
+                    matches!(self.policy(life.agent), Some(PolicyPlan::Collaborative { .. }));
+                let excused = excused
+                    || waits
+                        && records
+                            .last()
+                            .is_some_and(|r| matches!(&*r.event, Event::AgentInterrupted(_)));
+                if let Some(difference) = differs(state, &records, &latest, excused) {
                     let detail = format!("{name} at #{at}: {difference}");
                     found.push(("live-state", self.write_tag(life.agent), detail));
                 }
@@ -776,6 +790,106 @@ impl Checker<'_> {
         }
         for (check, tag, detail) in found {
             self.broke(check, tag, detail);
+        }
+    }
+
+    /// A message leaves the history only by a checkpoint made by someone who had seen it: the
+    /// policy, whose session shows what was there when its last operation returned, or a context
+    /// layer, which gets the history as it is.
+    fn replacements(&mut self) {
+        let mut found = Vec::new();
+        for (&at, append) in &self.appends {
+            let kept = append.kept.map_or(0, |(_, kept)| kept);
+            for (n, event) in append.events[..kept].iter().enumerate() {
+                let Event::ContextCheckpoint(checkpoint) = &**event else { continue };
+                let agent = append.agent;
+                if self.shared.contains(&agent) {
+                    continue;
+                }
+                let Some(seen) = self.seen_for_checkpoint(agent, at) else { continue };
+                let earlier = self.appends.range(seen..at).filter(|(_, a)| a.agent == agent);
+                let messages = earlier.flat_map(|(_, a)| {
+                    let landed = a.kept.filter(|(landed, _)| *landed > seen);
+                    &a.events[..landed.map_or(0, |(_, kept)| kept)]
+                });
+                for lost in messages.chain(&append.events[..n]) {
+                    if let Event::MessageAppended(lost) = &**lost
+                        && !checkpoint.messages.iter().any(|m| Arc::ptr_eq(m, &lost.message))
+                        && append.starts().is_none()
+                    {
+                        let detail = format!(
+                            "{}: checkpoint #{at} drops {}, which its policy had not seen",
+                            self.name(agent),
+                            message(&lost.message)
+                        );
+                        found.push(("message-lost", String::new(), detail));
+                    }
+                }
+            }
+        }
+        for (at, seen) in self.w.seen.iter().enumerate() {
+            let What::SessionEnded { agent, error: Some(Error::StaleCheckpoint), .. } = &seen.what
+            else {
+                continue;
+            };
+            let asked = self.w.seen[..at]
+                .iter()
+                .rposition(|s| matches!(&s.what, What::Session { agent: a, .. } if a == agent));
+            let shown = asked.and_then(|asked| self.shown(*agent, asked));
+            let grew = self.appends.range(..at).any(|(_, append)| {
+                let done = append.done.is_some_and(|(done, _)| Some(done) > shown && done < at);
+                let changes = append.events.iter().any(|e| {
+                    matches!(&**e, Event::MessageAppended(_) | Event::ContextCheckpoint(_))
+                });
+                append.agent == *agent && done && changes
+            });
+            if !grew {
+                let detail = format!(
+                    "{}: checkpoint refused at #{at}, though nothing had changed",
+                    self.name(*agent)
+                );
+                found.push(("checkpoint-refused", String::new(), detail));
+            }
+        }
+        for (check, tag, detail) in found {
+            self.broke(check, tag, detail);
+        }
+    }
+
+    fn policy(&self, agent: AgentId) -> Option<&PolicyPlan> {
+        let name = self.w.name(agent);
+        let entry = name.trim_start_matches('a').split('.').next()?.parse::<usize>().ok()?;
+        Some(&self.plan.agents[entry].policy)
+    }
+
+    /// When the session of `agent` last had to show the history as it was, before `at`. `None` if
+    /// its policy is not the simulator's own.
+    fn shown(&self, agent: AgentId, at: usize) -> Option<usize> {
+        let mut own = false;
+        for (i, seen) in self.w.seen[..at].iter().enumerate().rev() {
+            match &seen.what {
+                What::SessionEnded { agent: a, .. } if *a == agent => return Some(i),
+                What::PolicyStarted { agent: a, .. } if *a == agent => return own.then_some(i),
+                What::Session { agent: a, .. } if *a == agent => own = true,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// When whoever made the checkpoint that `agent` journals at `at` was last shown its history.
+    /// `None` if a policy that is not the simulator's own made it.
+    fn seen_for_checkpoint(&self, agent: AgentId, at: usize) -> Option<usize> {
+        let before = self.w.seen[..at].iter().enumerate();
+        let (asked, call) = before.rev().find_map(|(i, seen)| match &seen.what {
+            What::Session { agent: a, call } if *a == agent => Some((i, *call)),
+            What::ContextUpdate { agent: a } if *a == agent => Some((i, "context")),
+            _ => None,
+        })?;
+        match call {
+            "checkpoint" => self.shown(agent, asked + 1),
+            "context" => Some(asked),
+            _ => None,
         }
     }
 
@@ -1089,9 +1203,9 @@ impl Checker<'_> {
                     (*agent, error.clone())
                 }
                 // The checks of the journal and of the live history see that it changed neither.
-                What::SessionEnded { call: REFUSED_PUSH, error: Some(Error::Failed(why)), .. }
-                    if why.starts_with("the message cannot be appended: ") =>
-                {
+                What::SessionEnded {
+                    call: REFUSED_PUSH, error: Some(Error::Failed(why)), ..
+                } if why.starts_with("the message cannot be appended: ") => {
                     continue;
                 }
                 What::SessionEnded { agent, call, error: Some(error) } => {
@@ -1148,13 +1262,7 @@ impl Checker<'_> {
                     && (faults.is_empty() || faults.contains(fault))
             })
         };
-        let is_moves = |checker: &Self| {
-            let name = checker.w.name(agent);
-            let entry = name.trim_start_matches('a').split('.').next().and_then(|n| n.parse().ok());
-            entry.is_some_and(|entry: usize| {
-                matches!(checker.plan.agents[entry].policy, PolicyPlan::Moves(_))
-            })
-        };
+        let is_moves = |checker: &Self| matches!(checker.policy(agent), Some(PolicyPlan::Moves(_)));
         let refused_reply =
             fired(Io::Reply, &[Fault::SameIds]) || fired(Io::Model, &[Fault::OtherRole]);
         let unexplained = || Some(self.broken(agent).unwrap_or_else(|| "unexplained".into()));
@@ -1181,12 +1289,8 @@ impl Checker<'_> {
                 None
             }
             _ if refused_reply && self.broken(agent).is_none() => None,
-            Error::Failed(why)
-                if why.starts_with("invalid context checkpoint: ")
-                    && self.grew_under_checkpoint(life, at) =>
-            {
-                None
-            }
+            // `replacements` checks each refusal.
+            Error::StaleCheckpoint if is_moves(self) => None,
             Error::UnansweredToolUses(_) if is_moves(self) && life.dropped.is_some() => None,
             Error::Failed(_) | Error::AgentTaskFailed(_)
                 if self.broken(agent).is_none() && stopped =>
@@ -1195,20 +1299,6 @@ impl Checker<'_> {
             }
             _ => unexplained(),
         }
-    }
-
-    /// Whether an operation the policy of `life` had dropped still changed the history after the
-    /// policy asked for the checkpoint it last made before `at`.
-    fn grew_under_checkpoint(&self, life: &Life, at: usize) -> bool {
-        let asked = self.w.seen[life.from..at].iter().rposition(|seen| {
-            matches!(seen.what, What::Session { agent, call: "checkpoint" } if agent == life.agent)
-        });
-        let asked = asked.map(|asked| life.from + asked);
-        let (Some(asked), Some(dropped)) = (asked, life.dropped) else { return false };
-        let grew = |append: &Append| {
-            append.agent == life.agent && append.done.is_some_and(|(done, _)| done > asked)
-        };
-        dropped < asked && self.appends.range(life.from..at).any(|(_, append)| grew(append))
     }
 
     /// An interrupt is reported exactly once.
@@ -1629,13 +1719,15 @@ fn how<T>(outcome: &Outcome<T>) -> &'static str {
     }
 }
 
-/// How `live` differs from what `records` replay to. If `excused`, the records of the last append
-/// may be missing from it.
-fn differs(live: &Live, records: &[&Stored], excused: bool) -> Option<String> {
+/// How `live` differs from what `records` replay to, and its turn, which is of the moment, from
+/// `latest`. If `excused`, the records of the last append may be missing from it.
+fn differs(live: &Live, records: &[&Stored], latest: &[&Stored], excused: bool) -> Option<String> {
     let whole = replay(records.iter().copied());
+    let turn = replay(latest.iter().copied()).turn;
+    let turns = turn == live.turn || excused && live.turn.checked_add(1) == Some(turn);
     let same = |state: &Replayed| {
         texts(&state.history) == texts(&live.history)
-            && state.turn == live.turn
+            && turns
             && state.last == live.last
             && state.interrupted == live.interrupted
     };
@@ -1666,7 +1758,7 @@ fn differs(live: &Live, records: &[&Stored], excused: bool) -> Option<String> {
         live.last,
         live.interrupted,
         texts(&whole.history),
-        whole.turn,
+        turn,
         whole.last,
         whole.interrupted
     ))

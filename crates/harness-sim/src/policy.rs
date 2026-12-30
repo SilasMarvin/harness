@@ -34,19 +34,8 @@ pub struct Watched {
     pub inner: Arc<dyn Policy>,
 }
 
-/// What `session` holds at one point, though an operation it dropped may be changing it.
+/// What `session` shows.
 pub fn live(session: &Session) -> Live {
-    loop {
-        let (live, again) = (read(session), read(session));
-        let same = live.history.len() == again.history.len()
-            && (live.turn, live.interrupted) == (again.turn, again.interrupted);
-        if same {
-            return live;
-        }
-    }
-}
-
-fn read(session: &Session) -> Live {
     let history = session.history().to_vec();
     let last = session.last_reply().map(|reply| {
         let ends = history.last().is_some_and(|m| Arc::ptr_eq(m, &reply.outcome.message));
@@ -222,6 +211,12 @@ impl Moves {
                 self.push_refused(session, Message::new(Role::Tool, Vec::new())).await;
             }
             Move::Compact => {
+                let Some(kept) = rules::compact(session.history()) else { return Ok(()) };
+                let made = self.call(agent, "checkpoint", session.checkpoint_context(kept)).await;
+                if !matches!(made, Err(Error::StaleCheckpoint)) {
+                    return made;
+                }
+                // The session now shows what the first replacement would have lost.
                 if let Some(kept) = rules::compact(session.history()) {
                     self.call(agent, "checkpoint", session.checkpoint_context(kept)).await?;
                 }
