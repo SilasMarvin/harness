@@ -557,14 +557,15 @@ impl Checker<'_> {
     }
 
     /// Where the inbox of `life` was there at the latest: once whoever starts it had asked, and an
-    /// earlier life was over.
+    /// earlier start was over.
     fn has_inbox_from(&self, life: &Life) -> usize {
-        let earlier = self.lives.iter().filter(|other| {
-            (other.agent, other.phase, other.runtime) == (life.agent, life.phase, life.runtime)
-                && other.from < life.from
+        // The writes of what was there before include those of a start that failed, which had an
+        // inbox and left no life.
+        let before = self.appends.range(..life.from).map(|(_, append)| append);
+        let before = before.filter(|append| {
+            (append.agent, append.phase, append.runtime) == (life.agent, life.phase, life.runtime)
         });
-        let done = |other: &Life| other.finish.and_then(|finish| self.appends[&finish].done);
-        let over = earlier.filter_map(|other| done(other).map(|(done, _)| done)).max();
+        let over = before.filter_map(|append| append.done.map(|(done, _)| done)).max();
         over.map_or(life.asked, |over| over.max(life.asked))
     }
 
