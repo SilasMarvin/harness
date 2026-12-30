@@ -336,6 +336,8 @@ pub enum Move {
     CompactAndWatch(Micros),
     /// Go on after `Error::Interrupted` rather than fail; a policy fails by default.
     IgnoreInterrupts,
+    /// Go on after any error, so that operations follow a failed write and a stop.
+    IgnoreErrors,
     /// Something any code with the agent's `Cx` can do.
     Do(Act),
     Panic,
@@ -861,6 +863,7 @@ impl Generator {
             20 if self.rng.one_in(3) => Move::CompactAndWatch(self.time()),
             20 => Move::Compact,
             21 if self.rng.one_in(3) => Move::WaitThroughCx(self.time()),
+            21 if self.rng.one_in(3) => Move::IgnoreErrors,
             21 => Move::IgnoreInterrupts,
             23 if self.rng.one_in(2) => Move::Do(Act::Record),
             22 if self.rng.one_in(6) => Move::Panic,

@@ -89,6 +89,7 @@ impl Checker<'_> {
                 self.stale(life, &interrupts, &ops, &mut found);
                 self.journaled_by_return(life, &ops, &mut found);
                 self.replies_asked(life, &ops, &mut found);
+                self.first_ends(life, &ops, &mut found);
             } else {
                 self.work_stops(life, &interrupts, &mut found);
             }
@@ -261,6 +262,36 @@ impl Checker<'_> {
                 || self.between(op.begun, at).any(|(_, what)| shows(what));
             took(op) || begins && goes_on && begun
         })
+    }
+
+    /// An operation begun after a write failed says that, whatever else ended it, and one begun
+    /// after a stop does not say that it was interrupted.
+    fn first_ends(&self, life: &Life, ops: &[Op<'_>], found: &mut Found) {
+        let failed = life.failure.and_then(|failure| self.appends[&failure].done);
+        for op in ops {
+            let Some(error) = op.error else { continue };
+            let after = |at: usize| self.at(at) < self.at(op.begun);
+            let failed = failed.is_some_and(|(failed, _)| after(failed));
+            let stopped = self
+                .stops(life, op.begun)
+                .iter()
+                .any(|(begun, done, _)| *begun > life.from && done.is_some_and(after));
+            let wrong = match error {
+                Error::Interrupted => failed || stopped,
+                Error::Cancelled | Error::Closed => failed,
+                _ => false,
+            };
+            if wrong {
+                let detail = format!(
+                    "{}: the {} at #{} fails with `{error}`, and {} came first",
+                    self.name(life.agent),
+                    op.call,
+                    op.begun,
+                    if failed { "a failed write" } else { "a stop" }
+                );
+                found.push(("outranked", detail));
+            }
+        }
     }
 
     /// The first session call that needs the model or a tool after an interrupt of work in progress

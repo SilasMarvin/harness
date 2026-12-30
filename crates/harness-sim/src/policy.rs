@@ -308,7 +308,7 @@ impl Moves {
                     race(await_delivery(world, &cx, world.run_of(agent), true), world.wait(*wait));
                 futures::join!(self.compact(session), watch).0?;
             }
-            Move::IgnoreInterrupts => {}
+            Move::IgnoreInterrupts | Move::IgnoreErrors => {}
             Move::Do(act) => {
                 let actor = Actor::holding(world.clone(), self.runtime, session.cx().clone());
                 let _ = actor.act(act).await;
@@ -339,17 +339,19 @@ impl Policy for Moves {
     }
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
-        let ignores = self.moves.contains(&Move::IgnoreInterrupts);
+        let all = self.moves.contains(&Move::IgnoreErrors);
+        let interrupts = self.moves.contains(&Move::IgnoreInterrupts);
+        let ignores = |error: &Error| all || interrupts && matches!(error, Error::Interrupted);
         if !session.unanswered_tool_uses().is_empty() {
             let agent = session.cx().agent_id();
             match self.call(agent, "dispatch", session.dispatch(self.at_once)).await {
-                Err(Error::Interrupted) if ignores => {}
+                Err(error) if ignores(&error) => {}
                 dispatched => dispatched?,
             }
         }
         for made in &self.moves {
             match self.make(session, made).await {
-                Err(Error::Interrupted) if ignores => {}
+                Err(error) if ignores(&error) => {}
                 made => made?,
             }
         }

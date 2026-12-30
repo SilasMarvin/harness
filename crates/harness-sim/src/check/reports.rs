@@ -512,10 +512,13 @@ impl Checker<'_> {
                 .w
                 .seen
                 .partition_point(|other| (other.phase, other.at) < (seen.phase, self.at(*since)));
-            let earliest = self.told_of(&self.records_at(*agent, moment), moment);
+            // The handle is of that life, whoever ran the agent since.
+            let mut earliest = self.told_of(&self.records_at(*agent, moment), moment);
+            earliest.retain(|record| record.append < life.to);
             let mut appends: Vec<usize> = vec![earliest.last().map_or(0, |last| last.append)];
             let known = earliest.len();
-            let latest = self.records_at(*agent, i);
+            let mut latest = self.records_at(*agent, i);
+            latest.retain(|record| record.append < life.to);
             appends.extend(latest.iter().skip(known).map(|record| record.append));
             let is = |append: &usize| {
                 let state = replay(self.records_to(*agent, *append));

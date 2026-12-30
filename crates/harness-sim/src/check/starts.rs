@@ -338,9 +338,10 @@ impl Checker<'_> {
                             || rules::check(seed).0.is_some()
                             || seed.iter().any(|message| rules::is_too_deep(message))
                     }
-                    // It cannot follow a call that stays open.
+                    // It cannot follow a call that was open when the journal was read.
                     What::Resuming { agent, prompt, .. } => {
-                        prompt.is_some() && !self.kept_parked(*agent, i).is_empty()
+                        prompt.is_some()
+                            && (asked..=i).any(|at| !self.kept_parked(*agent, at).is_empty())
                     }
                     _ => false,
                 },
