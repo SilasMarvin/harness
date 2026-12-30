@@ -76,12 +76,14 @@ pub enum Message {
     },
 }
 
-/// `assistant` content is `null` (when only `tool_calls` is set) or an array of
-/// content parts; the bare-string form is never emitted, since it cannot hold images.
+/// `assistant` content is `null` (when `tool_calls` is set and there is no other content), an array
+/// of content parts, or a string, emitted only empty: the API requires content without
+/// `tool_calls`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AssistantContent {
     Null,
+    Text(String),
     Parts(Vec<ContentPart>),
 }
 

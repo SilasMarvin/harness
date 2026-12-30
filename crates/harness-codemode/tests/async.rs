@@ -438,9 +438,9 @@ async fn calls_beyond_the_pending_bounds_wait_and_other_bounds_refuse() -> Resul
             8,
             vec![String::new(); 32],
         ),
-        // A lone surrogate is not valid JSON, which a call that would wait is refused for too.
+        // Arguments the host cannot parse, which a call that would wait is refused for too.
         (
-            "const all=Array.from({length:8},(_,i)=>tools.nap({label:'n'+i})); try{await tools.nap({label:'\\ud800'});}catch(e){await Promise.all(all); return e.message;}",
+            "const all=Array.from({length:8},(_,i)=>tools.nap({label:'n'+i})); let deep=[]; for(let i=0;i<200;i++) deep=[deep]; try{await tools.nap({deep});}catch(e){await Promise.all(all); return e.message;}",
             json!("the tool arguments are not valid JSON"),
             8,
             twelve[..8].to_vec(),

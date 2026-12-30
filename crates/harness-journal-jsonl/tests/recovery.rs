@@ -117,6 +117,53 @@ async fn a_file_that_is_not_a_journal_is_refused_and_left_alone() {
     assert_eq!(std::fs::read(&path).unwrap(), b"{");
 }
 
+/// A file system may have written some pages of an append and not others when the machine stops.
+/// The missing ones read as zeros.
+#[tokio::test]
+async fn a_first_append_whose_first_page_is_a_hole_leaves_an_empty_journal() {
+    const PAGE: usize = 4096;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    let agent = AgentId::new();
+    let long = || note(agent, json!("x".repeat(3 * PAGE)));
+    let short = || note(agent, json!("short"));
+    let written = async |appends: &[&[Arc<Event>]]| {
+        let _ = std::fs::remove_file(&path);
+        let journal = JsonlJournal::open(&path).await.unwrap();
+        for events in appends {
+            journal.append(events).await.unwrap();
+        }
+        std::fs::read(&path).unwrap()
+    };
+    let with_hole = |bytes: &[u8], len: usize| [&vec![0; len], &bytes[len..]].concat();
+
+    let first = written(&[&[long(), short()]]).await;
+    for pages in 1..=3 {
+        std::fs::write(&path, with_hole(&first, pages * PAGE)).unwrap();
+        let journal = JsonlJournal::open(&path).await.unwrap_or_else(|e| panic!("{e}"));
+        let agents: Vec<AgentId> = journal.agents().try_collect().await.unwrap();
+        assert!(agents.is_empty());
+        journal.append(&[short()]).await.unwrap();
+        drop(journal);
+        let journal = JsonlJournal::open(&path).await.unwrap();
+        assert_eq!(journal.load(agent).try_collect::<Vec<_>>().await.unwrap().len(), 1);
+    }
+    refused(&path, &with_hole(&first, PAGE - 1)).await;
+
+    let followed = written(&[&[long(), short()], &[short()]]).await;
+    let error = refused(&path, &with_hole(&followed, PAGE)).await;
+    assert!(error.contains("a later append follows damaged records"), "{error}");
+
+    // Nothing shows that these are journals.
+    let one_record = with_hole(&written(&[&[long()]]).await, PAGE);
+    let text = [&[0; PAGE][..], b"text\n"].concat();
+    for bytes in [one_record, text] {
+        let error = refused(&path, &bytes).await;
+        assert!(error.contains("holds no acknowledged record"), "{error}");
+    }
+    refused(&path, &[&[0; PAGE][..], b"text\nmore text\n"].concat()).await;
+}
+
 #[tokio::test]
 async fn a_complete_line_that_is_not_a_record_is_refused() {
     let dir = tempfile::tempdir().unwrap();

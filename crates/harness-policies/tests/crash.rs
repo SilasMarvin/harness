@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +26,7 @@ use harness_core::Record;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::StopReason;
+use harness_core::ToolUse;
 use harness_core::text_content;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
@@ -32,8 +34,10 @@ use harness_policies::Collaborative;
 use harness_policies::ServeEnd;
 use harness_policies::Served;
 use harness_policies::Service;
+use harness_policies::StructuredOutput;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
+use serde_json::json;
 
 /// Cut off once, then finished.
 fn cut_off_once(request: &ModelRequest) -> (Content, StopReason) {
@@ -402,4 +406,129 @@ async fn a_policy_killed_at_any_append_ends_as_it_would_have() {
             }
         }
     }
+}
+
+/// Replies with no JSON until it is told that its reply was rejected.
+fn wrong_then_right(request: &ModelRequest) -> (Content, StopReason) {
+    match request.messages.iter().any(|m| m.text().contains("could not be used")) {
+        false => says("Sure! The numbers are one and two.", StopReason::EndTurn),
+        true => says("[1, 2]", StopReason::EndTurn),
+    }
+}
+
+/// A service whose inner policy takes only a list of numbers, within `attempts`.
+fn numbers(attempts: u32) -> Arc<dyn Policy> {
+    let attempts = NonZeroU32::new(attempts).unwrap();
+    Arc::new(Service::new(Arc::new(StructuredOutput::<Vec<u32>>::new(turns(), attempts))))
+}
+
+#[tokio::test]
+async fn a_reply_the_inner_policy_rejects_is_no_answer_after_a_crash() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let agent = Agent::new(Model::new(wrong_then_right), numbers(3));
+    let handle = harness.spawn(agent).execute().await.unwrap();
+    let delivery = harness.endpoint().send(handle.id(), text_content("two numbers")).unwrap();
+    handle.close_inbox();
+    assert_eq!(handle.join().await.unwrap().text(), "[1, 2]");
+    harness.shutdown().await;
+
+    // The process stopped once the first reply was journaled.
+    let records = journal.records();
+    let end = records.iter().position(|r| is_message(&r.event, Role::Assistant)).unwrap();
+    let journal = journal_of(&records[..=end]).await;
+    let harness = Harness::builder(journal.clone()).build();
+    let model = Model::new(wrong_then_right);
+    let agent = Agent::new(model.clone(), numbers(3));
+    let handle = harness.resume(handle.id(), agent).execute().await.unwrap();
+    handle.close_inbox();
+    let answer = handle.join().await.unwrap();
+    harness.shutdown().await;
+
+    let records = journal.records();
+    let served: Vec<Served> = records.iter().filter_map(|r| r.custom()?.ok()).collect();
+    assert_eq!(served.len(), 1);
+    assert_eq!(served[0].deliveries, [delivery]);
+    assert!(matches!(served[0].end, ServeEnd::Answered { .. }));
+    assert_eq!(answer.text(), "[1, 2]", "after {} model calls", model.calls());
+}
+
+#[tokio::test]
+async fn the_reply_of_a_failed_serve_is_not_the_result_of_a_resumed_service() {
+    let last = |event: &Event| matches!(event, Event::AgentFinished(_));
+    for (attempts, result, calls) in [(1, "", 1), (2, "[1, 2]", 2)] {
+        let model = Model::new(wrong_then_right);
+        let (id, records) = kept(numbers(attempts), model.clone(), last).await;
+        assert_eq!(model.calls(), calls);
+        for records in [compacted(records.clone()), records] {
+            let model = Model::new(wrong_then_right);
+            let resumed = resumed(id, &records, numbers(attempts), model.clone()).await;
+            assert_eq!((resumed.unwrap().as_str(), model.calls()), (result, 0), "{attempts}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_answer_stays_the_result_when_a_later_delivery_cannot_be_appended() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let agent = Agent::new(Model::new(answers_all), service());
+    let handle = harness.spawn(agent).prompt("prompt").execute().await.unwrap();
+    harness.endpoint().send(handle.id(), unappendable()).unwrap();
+    handle.close_inbox();
+    assert_eq!(handle.join().await.unwrap().text(), "answer to prompt");
+    harness.shutdown().await;
+    let model = Model::new(answers_all);
+    let result = resumed(handle.id(), &journal.records(), service(), model.clone()).await;
+    assert_eq!((result.unwrap().as_str(), model.calls()), ("answer to prompt", 0));
+}
+
+/// Content no user message may hold.
+fn unappendable() -> Content {
+    vec![Block::ToolUse(ToolUse { id: "c1".into(), name: "echo".into(), input: json!({}) })]
+}
+
+/// One run of a batching service, given two sends with one that cannot be appended between them.
+async fn batch_run(journal: Arc<MemoryJournal>, id: AgentId) -> Vec<DeliveryId> {
+    let harness = Harness::builder(journal).build();
+    let inbox = harness.reserve_inbox_at(id).unwrap();
+    let contents = [text_content("a"), unappendable(), text_content("c")];
+    let main = harness.endpoint();
+    let sent = contents.map(|content| main.send(id, content).unwrap());
+    let policy = Service::new(Arc::new(Chat::new(turns()))).batch_deliveries();
+    let agent = Agent::new(Model::new(answers_all), Arc::new(policy));
+    if let Ok(handle) = harness.spawn(agent).inbox(&inbox).execute().await {
+        handle.close_inbox();
+        let _ = handle.join().await;
+    }
+    harness.shutdown().await;
+    sent.to_vec()
+}
+
+#[tokio::test]
+async fn a_batch_killed_at_any_append_ends_every_delivery_in_it_once() {
+    let mut first = 1;
+    loop {
+        let (journal, id) = (Arc::new(MemoryJournal::new()), AgentId::new());
+        journal.fail_after(first);
+        let sent = batch_run(journal.clone(), id).await;
+        let kept = journal.records();
+        let journal = journal_of(&kept).await;
+        next_run(journal.clone(), id, None).await;
+        let outcome = Outcome::of(&journal.records());
+        let answered = |ends: &[&ServeEnd]| matches!(ends, [ServeEnd::Answered { .. }]);
+        for (delivery, text) in [(sent[0], "a"), (sent[2], "c")] {
+            let ends = outcome.ends_naming(delivery);
+            let expected = if has_message(&kept, text) { answered(&ends) } else { ends.is_empty() };
+            assert!(expected, "killed after {first} appends: {text} ended as {ends:?}");
+        }
+        let ends = outcome.ends_naming(sent[1]);
+        let refused = matches!(ends[..], [] | [ServeEnd::Failed { .. }]);
+        assert!(refused, "killed after {first} appends: {ends:?}");
+        if kept.iter().any(|r| matches!(&*r.event, Event::AgentFinished(_))) {
+            break;
+        }
+        first += 1;
+    }
+    assert!(first > 5, "it was killed at {first} appends");
 }

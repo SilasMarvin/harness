@@ -13,6 +13,7 @@ use harness_core::Image;
 use harness_core::ToolOutput;
 use serde_json::Value;
 
+use crate::MAX_SAFE_INTEGER;
 use crate::VmLimits;
 
 /// Deeper schemas are declared `unknown`, so a pathological schema cannot blow up the
@@ -317,6 +318,7 @@ impl<'a> Printer<'a> {
     fn of_type(&mut self, kind: &str, schema: &Value, indent: usize, depth: usize) -> String {
         match kind {
             "string" => "string".into(),
+            "integer" if may_exceed_number(schema) => "number | bigint".into(),
             "integer" | "number" => "number".into(),
             "boolean" => "boolean".into(),
             "null" => "null".into(),
@@ -625,6 +627,16 @@ fn bound<'v>(schema: &'v Value, keyword: &str) -> Option<&'v Value> {
     }
 }
 
+/// Whether `schema`, of an integer, says that it can be too large for a JavaScript number: its
+/// format is of 64 bits, and its bounds, if any, leave room.
+fn may_exceed_number(schema: &Value) -> bool {
+    let wide = matches!(schema["format"].as_str(), Some("int64" | "uint64"));
+    let bounded = ["minimum", "maximum"].iter().all(|keyword| {
+        schema[keyword].as_f64().is_some_and(|bound| bound.abs() <= MAX_SAFE_INTEGER as f64)
+    });
+    wide && !bounded
+}
+
 fn is_numeric_format(format: &str) -> bool {
     ["int", "uint", "float", "double"].iter().any(|prefix| format.starts_with(prefix))
 }
@@ -928,6 +940,22 @@ declare const tools: {
         let input = json!({"type": "object", "properties": {"far": {"$ref": "other.json#/x"}, "deep": deep}});
         let actual = declare("t", input, None);
         assert!(actual.contains("far?: unknown;") && actual.contains("Array<unknown>"), "{actual}");
+    }
+
+    #[test]
+    fn an_integer_a_number_may_not_hold_is_declared_as_a_bigint_too() {
+        let integer = |more: Value| {
+            let mut schema = json!({"type": ["integer", "null"], "format": "int64"});
+            schema.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let input = json!({"type": "object", "required": ["n"], "properties": {"n": schema}});
+            let declared = declare("t", input, None);
+            declared.contains("n: number | bigint | null;")
+        };
+        assert!(integer(json!({})));
+        assert!(integer(json!({"format": "uint64", "minimum": 0})));
+        assert!(integer(json!({"minimum": 0, "maximum": 9007199254740992_u64})));
+        assert!(!integer(json!({"minimum": 0, "maximum": 9007199254740991_u64})));
+        assert!(!integer(json!({"format": "uint32"})));
     }
 
     #[test]

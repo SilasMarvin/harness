@@ -4,6 +4,7 @@
 //! the journal says, in its order, and takes from its subscription only that text and when to read
 //! on. An event a slow follower loses is then one it reads a little later.
 
+use std::pin::pin;
 use std::sync::Arc;
 
 use acp::Client;
@@ -68,16 +69,23 @@ pub struct Follower {
     pub position: Position,
     /// The model call whose text is being streamed.
     pub streaming: Option<u64>,
-    /// What the client has of that text.
+    /// What the client has of the text of the attempt being streamed.
     pub streamed: String,
 }
 
 impl Follower {
-    /// Follow the agent until the subscription ends. `events` began before the agent did anything
-    /// the client does not have.
+    /// Follow the agent until it finishes. `events` began before the agent did anything the client
+    /// does not have.
     pub async fn run(mut self, mut events: Events) -> acp::Result<()> {
-        let agent = self.session.agent();
-        while let Some(event) = events.next().await {
+        let session = self.session.clone();
+        let agent = session.agent();
+        // An agent whose journal failed publishes no event as it finishes.
+        let mut finished = pin!(session.finished());
+        loop {
+            let event = tokio::select! {
+                Some(event) = events.next() => event,
+                _ = &mut finished => break,
+            };
             if event.agent().is_some_and(|of| of != agent) {
                 continue;
             }
@@ -92,6 +100,10 @@ impl Follower {
                     let ahead = call.turn.is_none_or(|turn| turn <= self.position.turns);
                     self.streaming = (!ahead).then_some(call.call);
                 }
+                // The reply is this attempt's, whatever one that failed streamed.
+                Event::ModelAttemptStarted(attempt) if self.streaming == Some(attempt.call) => {
+                    self.streamed.clear();
+                }
                 Event::TextDelta(delta) if self.streaming == Some(delta.call) => {
                     self.streamed.push_str(&delta.text);
                     self.send(agent_text(&delta.text))?;
@@ -100,7 +112,7 @@ impl Follower {
                 _ => {}
             }
         }
-        Ok(())
+        self.read_on().await
     }
 
     /// Send what the journal has gained.
@@ -130,7 +142,6 @@ impl Follower {
                 }
                 Ok(())
             }
-            Event::AgentFinished(finished) => self.session.finished(finished.error.as_deref()),
             _ => {
                 if let Some(asked) = record.custom::<PermissionAsked>() {
                     self.ask(&asked.map_err(failed)?.tool_use)

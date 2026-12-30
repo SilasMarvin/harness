@@ -38,8 +38,9 @@ type Check<T> = dyn Fn(&T, &Session) -> std::result::Result<(), String> + Send +
 /// [`check`](Self::check). A reply wrapped in a single Markdown code fence is accepted. A reply
 /// that fails is kept in history and answered with a user message, [`REJECTED_PROMPT`] with the
 /// reason in it, and the agent continues. After `max_attempts` failed replies the agent fails with
-/// [`Error::Failed`]. An interrupt fails it with [`Error::Interrupted`], and so does resuming it
-/// with no new input after one.
+/// [`Error::Failed`]. The attempts are counted per run: a resumed agent, or the next serve of a
+/// [`Service`](crate::Service), has all of them again. An interrupt fails it with
+/// [`Error::Interrupted`], and so does resuming it with no new input after one.
 ///
 /// Built with [`new`](Self::new), it tells the model `T`'s JSON Schema in a system message,
 /// [`SCHEMA_INSTRUCTIONS`] with the schema in it, added to every request; the history does not keep

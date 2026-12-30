@@ -761,6 +761,47 @@ async fn an_agent_runs_in_one_runtime_at_a_time() {
 }
 
 #[tokio::test]
+async fn an_agent_whose_finish_could_not_be_appended_is_held_no_longer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let (poll, busy) = (Duration::from_millis(10), Duration::from_millis(50));
+    let journal = SqliteJournal::open(&path, poll, busy).await.unwrap();
+    let other = open(&path).await;
+    let [mine, others, stale, unwritable] = [(); 4].map(|()| AgentId::new());
+    for agent in [mine, others, stale, unwritable] {
+        journal.append(&[spawned(agent)]).await.unwrap();
+    }
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+    for agent in [mine, others, stale] {
+        journal.append(&[finished(agent)]).await.unwrap_err();
+    }
+    raw.execute_batch("ROLLBACK").unwrap();
+    let not_durable = Arc::new(Event::from(harness_core::event::Custom {
+        agent: unwritable,
+        kind: "note".into(),
+        data: serde_json::json!({}),
+        durable: false,
+    }));
+    journal.append(&[not_durable, finished(unwritable)]).await.unwrap_err();
+
+    // The database names this journal as the agents' owner until it next commits.
+    other.append(&[resumed(others)]).await.unwrap_err();
+    journal.append(&[spawn_event_after(mine, true, Some(1))]).await.unwrap();
+    other.append(&[resumed(others)]).await.unwrap();
+    other.append(&[resumed(unwritable)]).await.unwrap();
+
+    // Each agent is held again by the journal that resumed it.
+    for (journal, agent) in [(&journal, mine), (&other, mine), (&journal, others)] {
+        journal.append(&[resumed(agent)]).await.unwrap_err();
+    }
+    let result = journal.append(&[spawn_event_after(stale, true, Some(2))]).await;
+    assert!(matches!(result, Err(Error::StaleResume(agent)) if agent == stale), "{result:?}");
+    journal.append(&[finished(mine)]).await.unwrap();
+    other.append(&[finished(others)]).await.unwrap();
+}
+
+#[tokio::test]
 async fn abandoning_an_agent_another_runtime_runs_fails() {
     use harness_core::Agent;
     use harness_core::Harness;
