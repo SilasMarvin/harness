@@ -40,7 +40,8 @@ pub fn client() -> reqwest::Result<Client> {
 /// - A redirect the client did not follow names where it leads, and is never retryable.
 ///
 /// A connection that fails, or a body that ends before the reply does, is a retryable
-/// [`Transport`](ProviderErrorKind::Transport) error.
+/// [`Transport`](ProviderErrorKind::Transport) error. A body with no event in it, such as an error
+/// page sent as a success, is one too, and its start is in the message.
 pub fn stream_reply(
     request: RequestBuilder,
     reply: impl Reply,

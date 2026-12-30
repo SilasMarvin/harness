@@ -32,12 +32,15 @@ pub struct Reader<R> {
     room: usize,
     /// `None` once the last event was returned.
     reply: Option<R>,
+    /// The body's first [`ProviderError::MAX_BODY_LEN`] bytes, until an event was read.
+    start: Option<Vec<u8>>,
 }
 
 impl<R: Reply> Reader<R> {
     /// A reader of the body from its first byte.
     pub fn new(reply: R) -> Self {
-        Self { events: EventSplitter::new(MAX_EVENT), room: MAX_REPLY, reply: Some(reply) }
+        let events = EventSplitter::new(MAX_EVENT);
+        Self { events, room: MAX_REPLY, reply: Some(reply), start: Some(Vec::new()) }
     }
 
     pub(crate) fn is_finished(&self) -> bool {
@@ -50,16 +53,23 @@ impl<R: Reply> Reader<R> {
     pub fn feed(&mut self, mut bytes: &[u8]) -> Vec<ProviderEvent> {
         let mut out = Vec::new();
         let mut deltas = Vec::new();
+        if let Some(start) = &mut self.start {
+            let more = bytes.len().min(ProviderError::MAX_BODY_LEN - start.len());
+            start.extend_from_slice(&bytes[..more]);
+        }
         while let Some(reply) = &mut self.reply {
             let last = match self.events.next(&mut bytes) {
                 Ok(None) => break,
-                Ok(Some(data)) => match self.room.checked_sub(data.len()) {
-                    Some(room) => {
-                        self.room = room;
-                        reply.read(&data, &mut deltas)
+                Ok(Some(data)) => {
+                    self.start = None;
+                    match self.room.checked_sub(data.len()) {
+                        Some(room) => {
+                            self.room = room;
+                            reply.read(&data, &mut deltas)
+                        }
+                        None => Err(ProviderError::stream("the reply is too large to read")),
                     }
-                    None => Err(ProviderError::stream("the reply is too large to read")),
-                },
+                }
                 Err(e) => Err(e),
             };
             out.extend(deltas.drain(..).map(ProviderEvent::Delta));
@@ -73,9 +83,16 @@ impl<R: Reply> Reader<R> {
 
     /// The body ended. Returns a retryable
     /// [`Transport`](harness_core::ProviderErrorKind::Transport) error, unless the last event
-    /// was already returned.
+    /// was already returned. If the body held no event, as an error page or a JSON error does, the
+    /// message has up to [`MAX_BODY_LEN`](ProviderError::MAX_BODY_LEN) bytes of its start.
     pub fn end(&mut self) -> Option<ProviderEvent> {
-        self.fail(ProviderError::transport("the response ended before the reply was complete"))
+        let mut message = String::from("the response ended before the reply was complete");
+        let start = self.start.take().unwrap_or_default();
+        let start = String::from_utf8_lossy(&start);
+        if !start.trim().is_empty() {
+            message.push_str(&format!(", with no event in it: {}", start.trim()));
+        }
+        self.fail(ProviderError::transport(message))
     }
 
     /// Reading the body failed with `error`, which is returned unless the last event was already.
@@ -205,6 +222,31 @@ mod tests {
         assert_eq!(error.kind, ProviderErrorKind::Stream);
         assert!(error.message.contains("too large"), "{error}");
         assert!(reader.feed(b"data: late\n\n").is_empty() && reader.end().is_none());
+    }
+
+    #[test]
+    fn a_body_that_is_no_event_stream_is_shown_in_the_error() {
+        const ENDED: &str = "the response ended before the reply was complete";
+        let json = r#"{"error": {"message": "Bad key"}}"#;
+        let page = format!("<!doctype html>\n\n<p>data: none</p>\n{}", "x".repeat(5000));
+        let start = &page[..ProviderError::MAX_BODY_LEN];
+        for (body, shown) in [
+            ("", String::new()),
+            (" \n\n", String::new()),
+            ("data: a\n\n{", String::new()),
+            (json, format!(", with no event in it: {json}")),
+            (&page, format!(", with no event in it: {start}")),
+        ] {
+            for chunk in [1, 7, 5000] {
+                let mut reader = Reader::new(Endless);
+                for bytes in body.as_bytes().chunks(chunk) {
+                    reader.feed(bytes);
+                }
+                let Some(ProviderEvent::Error(error)) = reader.end() else { panic!("{body}") };
+                assert_eq!(error.message, format!("{ENDED}{shown}"));
+                assert_eq!(error.kind, ProviderErrorKind::Transport);
+            }
+        }
     }
 
     /// The events in `bytes` fed `chunk` bytes at a time, and the error that ended them.
