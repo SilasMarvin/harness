@@ -1,0 +1,14 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {"Do": {"Background": [{"Interrupt": {"to": "Me", "note": "Text"}}, {"AwaitDelivery": 0}]}},
+          {"Beside": {"op": "Dispatch", "stays": true, "each": [[{"CloseInbox": "Me"}]]}},
+          {"StepFor": 0}
+        ]
+      }
+    }
+  ],
+  "clients": [[{"Spawn": {"agent": 0, "lifetime": "detached"}}]]
+}

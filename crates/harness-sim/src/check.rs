@@ -857,10 +857,11 @@ impl Checker<'_> {
                 let name = self.name(life.agent);
                 let excused = life.failure.is_some_and(|failure| failure < at);
                 let excused = excused || self.waited_through_cx(life, at);
-                // A receive waits for no write, so what an operation before it left may be
-                // journaled as it returns and not show yet.
+                // Neither a receive nor a push that is refused for its content waits for a write.
+                // So what an operation before it left may be journaled as it returns, and not show
+                // yet.
                 let agrees = |told: &[&Stored]| differs(state, told, &latest, excused).is_none();
-                let received = self.received_from(shown).is_some_and(|from| {
+                let received = self.begun(shown, &["recv", REFUSED_PUSH]).is_some_and(|from| {
                     let before = (0..from).rfind(|seen| self.at(*seen) < self.at(from));
                     (before.map_or(0, |before| before + 1)..=from)
                         .any(|told| agrees(&self.told_of(&records, told)))
@@ -1005,11 +1006,14 @@ impl Checker<'_> {
             })
     }
 
-    /// Where the `recv` that ended at `ended` began, if one did.
-    fn received_from(&self, ended: usize) -> Option<usize> {
-        let What::SessionEnded { agent, call: "recv", op, .. } = &self.w.seen[ended].what else {
+    /// Where the operation that ended at `ended` began, if it is one of `calls`.
+    fn begun(&self, ended: usize, calls: &[&str]) -> Option<usize> {
+        let What::SessionEnded { agent, call, op, .. } = &self.w.seen[ended].what else {
             return None;
         };
+        if !calls.contains(call) {
+            return None;
+        }
         let begins = |(_, what): &(usize, &What)| matches!(what, What::Session { agent: a, op: o, .. } if (a, o) == (agent, op));
         self.between(0, ended).find(begins).map(|(at, _)| at)
     }
@@ -1117,24 +1121,27 @@ impl Checker<'_> {
                         // An interrupt's note may have followed the request that it samples, or
                         // sends though something else had the report of that interrupt. It may
                         // be written before the request is seen to be built.
-                        let noted = |built: usize| {
-                            self.appends_of(life).any(|(at, append)| {
-                                let is_it =
-                                    |e: &Arc<Event>| matches!(&**e, Event::AgentInterrupted(_));
-                                at < i
-                                    && (at >= built || self.at(at) == self.at(built))
-                                    && append.events.iter().any(is_it)
-                            })
-                        };
-                        let sampled = built.filter(|built| samples || noted(*built));
                         let request = texts(messages);
+                        let is_note = |e: &Arc<Event>| matches!(&**e, Event::AgentInterrupted(_));
+                        let was_built = built.is_some_and(|built| {
+                            let since = |at: usize| at >= built || self.at(at) == self.at(built);
+                            let mut notes = self
+                                .appends_of(life)
+                                .filter(|(at, append)| {
+                                    *at < i && since(*at) && append.events.iter().any(is_note)
+                                })
+                                .map(|(at, _)| at)
+                                .peekable();
+                            (samples || notes.peek().is_some())
+                                && (at(built) == request || notes.any(|note| at(note) == request))
+                        });
                         // A policy may send a request again.
                         let again =
                             sent.replace(request.clone()).is_some_and(|sent| sent == request);
                         if life.failure.is_none_or(|failure| failure > i)
                             && !again
                             && at(i) != request
-                            && sampled.is_none_or(|built| at(built) != request)
+                            && !was_built
                         {
                             let detail =
                                 format!("{name}: the request at #{i} is not the journaled history");

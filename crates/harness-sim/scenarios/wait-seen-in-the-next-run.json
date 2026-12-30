@@ -1,0 +1,7 @@
+{
+  "agents": [{"policy": {"Moves": [{"Do": {"Background": [{"AwaitDelivery": 0}]}}, "PushUser"]}}],
+  "clients": [
+    [{"Spawn": {"agent": 0, "lifetime": "detached", "reserve": true}}],
+    [{"OnFinish": {"agent": 0, "wait": 5000, "acts": [{"Resume": {"agent": 0, "elsewhere": true}}]}}]
+  ]
+}

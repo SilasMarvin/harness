@@ -429,7 +429,7 @@ impl Checker<'_> {
                             returned.last().is_some_and(|(returned, _)| {
                                 self.at(returned) == self.at(taken)
                                     && self.at(returned) <= self.at(i)
-                                    && self.received_from(returned).is_some_and(|from| from < i)
+                                    && self.begun(returned, &["recv"]).is_some_and(|from| from < i)
                             })
                         })
                     };
@@ -465,9 +465,9 @@ impl Checker<'_> {
                 What::Tried { agent, took: false } => (*agent, None),
                 _ => continue,
             };
-            let Some(life) = self.life_of(agent, i).filter(|life| self.is_sound(life)) else {
-                continue;
-            };
+            // One that is over may be seen to be only once the agent runs again.
+            let life = self.life_of(agent, begun.unwrap_or(i));
+            let Some(life) = life.filter(|life| self.is_sound(life)) else { continue };
             let mut mine = messages.values().filter(|message| {
                 (message.to, message.runtime, message.phase) == (agent, life.runtime, life.phase)
                     && message.begun < i
