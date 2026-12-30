@@ -1,0 +1,12 @@
+{
+  "schedule": {"seed": 0, "order": "Uniform", "preempt": 0.001, "preempt_hot": 0.2, "at": []},
+  "agents": [{"policy": {"Moves": [{"StepFor": 0}, {"CompactAndWatch": 100}, "Step"]}}],
+  "clients": [
+    [
+      {"Spawn": {"agent": 0, "lifetime": "detached"}},
+      {"Interrupt": {"to": {"Agent": 0}, "note": "Text"}},
+      {"Resume": {"agent": 0, "elsewhere": true, "prompt": true}},
+      {"Send": {"Agent": 0}}
+    ]
+  ]
+}
