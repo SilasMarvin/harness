@@ -770,8 +770,9 @@ impl Checker<'_> {
         let from = self.has_inbox_from(life);
         let to_it = |token: &str| {
             self.between(from, at).any(|(_, what)| {
-                matches!(what, What::Sending { token: t, to, .. }
-                    | What::Requesting { token: t, to, .. } if t == token && *to == agent)
+                matches!(what, What::Sending { token: t, to, runtime: r, .. }
+                    | What::Requesting { token: t, to, runtime: r, .. }
+                    if t == token && (*to, *r) == (agent, runtime))
             })
         };
         let took = self.between(from, at).any(|(_, what)| match what {
