@@ -854,6 +854,14 @@ impl Generator {
             0 => dropped = self.callback(),
             _ => woken = self.callback(),
         }
+        // `Cx::cancel_token` asks that no waker it wakes panics.
+        if act.any(&|act| matches!(act, Act::AwaitToken(_))) {
+            for does in woken.iter_mut().chain(&mut dropped) {
+                if matches!(does, Act::Panic) {
+                    *does = Act::Emit;
+                }
+            }
+        }
         Act::Hostile { act: act.into(), woken, dropped, after: self.time() }
     }
 
