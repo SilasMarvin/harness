@@ -432,15 +432,18 @@ impl Checker<'_> {
             let good = match error {
                 Error::ShutDown => self.is_going_down(runtime, seen.phase, i),
                 Error::Cancelled => match &self.w.seen[asked].what {
-                    What::Spawning { parent: Some(_), .. } => {
+                    What::Spawning { parent: Some(_), lifetime, .. } => {
                         self.spawner(asked).is_none_or(|life| {
                             let stopped = self.cause_of(life).and_then(|(_, cause, _)| cause);
                             let down = self.shutting_down(runtime, seen.phase);
                             let over = self.call_over(life, i)
                                 || life.ended.is_some_and(|ended| ended < i);
                             let by = if over { asked } else { i };
+                            // Of what stops an agent only the first counts, also for its spawns.
+                            let of_agent = *lifetime == Lifetime::Agent && !over;
                             let shut_down = stopped == Some(CancelCause::ShutDown)
-                                && down.is_some_and(|down| self.at(down) < self.at(by));
+                                && (of_agent
+                                    || down.is_some_and(|down| self.at(down) < self.at(by)));
                             !shut_down && (self.may_stop(life, i) || over)
                         })
                     }
