@@ -38,8 +38,17 @@ impl State {
         }
     }
 
-    /// Do what the input made possible.
+    /// Do what the input made possible, then what a lost write made possible.
     pub(super) fn settle(&mut self, out: &mut Vec<Effect>) {
+        self.advance(out);
+        if !self.write_next(out) {
+            self.advance(out);
+            self.write_next(out);
+        }
+    }
+
+    /// Take every step that waits for nothing.
+    pub(super) fn advance(&mut self, out: &mut Vec<Effect>) {
         self.finish_resume(out);
         self.dispatch(out);
         self.begin_pending(out);
@@ -48,9 +57,6 @@ impl State {
         }
         if self.phase == Phase::Finishing && self.children_closed && matches!(self.op, Op::None) {
             self.finish();
-        }
-        if !self.write_next(out) {
-            self.write_next(out);
         }
     }
 
@@ -219,6 +225,8 @@ impl State {
             return;
         }
         self.phase = Phase::Finishing;
+        // The finish answers its calls.
+        self.landed = None;
         self.close_inbox(out);
         for waiting in drain(&mut self.pending) {
             if !waiting.dropped {

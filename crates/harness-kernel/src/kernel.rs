@@ -2,6 +2,8 @@
 
 mod calls;
 mod inbox;
+#[cfg(test)]
+mod invariant;
 mod ops;
 mod start;
 mod stop;

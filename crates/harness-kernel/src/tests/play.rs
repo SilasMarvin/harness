@@ -125,16 +125,14 @@ pub fn choices(world: &World, menu: &Menu) -> Vec<Input> {
         next.push(Input::Record { op });
     }
     if menu.drops {
-        // The latest ticket, too, whose reply may have been sent and not seen.
+        // The operation begun last, too, whose reply may have been sent and not seen.
         let dropped = world
             .asked
             .iter()
             .filter(|(_, a)| matches!(a.want, Want::Op(_) | Want::Receive(_)))
             .map(|(op, _)| *op);
         let mut dropped: Vec<u64> = dropped.collect();
-        if !dropped.contains(&world.ticket) && phase == Phase::Running {
-            dropped.push(world.ticket);
-        }
+        dropped.extend(world.last_begun().filter(|op| !world.asked.contains_key(op)));
         next.extend(dropped.into_iter().map(Input::Drop));
     }
     if menu.inbox {

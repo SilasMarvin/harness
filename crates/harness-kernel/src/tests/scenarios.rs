@@ -263,3 +263,26 @@ fn a_tools_wait_for_a_delivery_does_not_end_the_work_and_the_policys_does() {
         assert_eq!(told, expected);
     }
 }
+
+#[test]
+fn a_model_call_dropped_after_the_policy_returned_is_answered_by_the_finish_alone() {
+    let mut state = running(false, vec![user()]);
+    let ended = Input::ModelEnded { op: 2, reply: Some(assistant(&[1])), text: true };
+    feed(&mut state, [begin(2, Request::Call), ended, DURABLE, Input::Returned]);
+    let last = Effect::Write(vec![result(1, Source::Cancelled), finish(None)]);
+    assert_eq!(step(&mut state, Input::ChildrenClosed), [last]);
+    let closing = state.clone();
+    assert_eq!(step(&mut state, Input::Drop(2)), []);
+    assert_eq!(state, closing);
+}
+
+#[test]
+fn an_agent_whose_last_result_cannot_be_written_still_finishes() {
+    let mut state = running(false, vec![user(), assistant(&[1, 2])]);
+    let ended = |call| Input::CallEnded { dispatch: 2, call, end: CallEnd::Returned };
+    let dispatch = begin(2, Request::Dispatch { max: 2 });
+    feed(&mut state, [dispatch, ended(1), ended(2), Input::Returned, Input::ChildrenClosed]);
+    state.spoil_queue();
+    assert_eq!(step(&mut state, DURABLE), [Effect::Write(vec![finish(None)])]);
+    assert_eq!(step(&mut state, DURABLE), [Effect::Over { journaled: true }]);
+}

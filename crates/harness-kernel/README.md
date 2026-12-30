@@ -84,6 +84,8 @@ Stops and interrupts:
 - An interrupt is answered once. `Reported`: every open call is answered, and the note and the
   interrupt are journaled, in one write, and only then does an operation report it. `Ignored`: there
   was no work, it was already interrupted, or it ended first.
+- A stop, a failed write or the return of the policy answers at once every interrupt whose report is
+  not already queued.
 - Cancels and interrupts answer parked calls. A shutdown, a finish and a dropped dispatch leave them
   open, if the agent keeps parked calls.
 

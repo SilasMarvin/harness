@@ -39,6 +39,9 @@ pub struct Asked {
     stopped: bool,
     /// Its chain or its dispatch was running when the work was interrupted.
     interrupted: bool,
+    /// An interrupt that waits although nothing can report it any more, as its report was asked
+    /// for before.
+    reporting: bool,
     /// The interrupts journaled when it was asked.
     reports: usize,
     /// The messages of the history when it was asked, for an operation that appends.
@@ -142,6 +145,10 @@ impl World {
         }
     }
 
+    pub fn last_begun(&self) -> Option<u64> {
+        (self.last > 0).then_some(self.last)
+    }
+
     pub fn running(&self) -> bool {
         self.state.phase() == Phase::Running
     }
@@ -187,14 +194,20 @@ impl World {
             ensure!(effects.is_empty(), "{input:?} did {effects:?}");
             ensure!(self.state == before.state, "{input:?} changed the state");
         }
-        if !before.may_interrupt()
-            && let Some(op) = ticket(&input)
-        {
-            let waits = self.asked.get(&op).is_some_and(|a| a.want == Want::Interrupt);
-            ensure!(!waits, "an interrupt that nothing can report waits");
-        }
+        self.check_interrupts()?;
         self.rest_if_idle();
+        self.check_state()?;
         self.after(&before, &effects)
+    }
+
+    /// The kernel's own invariant, and that it owes an answer to whoever waits for one.
+    fn check_state(&self) -> Check {
+        let sound = self.state.invariant(self.writing.as_deref());
+        ensure!(sound.is_ok(), "broken: {sound:?}");
+        let mut owed = self.state.owed();
+        owed.sort_unstable();
+        ensure!(owed.iter().eq(self.asked.keys()), "it owes {owed:?}");
+        Ok(())
     }
 
     /// The policy does nothing but wait for input. With the inbox closed, a wait lasts only while
@@ -240,6 +253,22 @@ impl World {
         }
     }
 
+    /// Once nothing can report an interrupt any more, each is answered in that step, but for one
+    /// whose report the journal is to get.
+    fn check_interrupts(&mut self) -> Check {
+        if self.may_interrupt() {
+            return Ok(());
+        }
+        let waiting = self.asked.values_mut().filter(|a| a.want == Want::Interrupt);
+        let mut count = 0;
+        for asked in waiting {
+            asked.reporting = true;
+            count += 1;
+        }
+        ensure!(count <= usize::from(!self.failed), "{count} interrupts wait for nothing");
+        Ok(())
+    }
+
     fn may_interrupt(&self) -> bool {
         self.stop.is_none() && !self.failed && !self.returned && !self.over
     }
@@ -261,7 +290,8 @@ impl World {
         let early = self.stop.is_some();
         let ask = |want| {
             let (stopped, interrupted) = (early && matches!(want, Want::Start(_)), false);
-            let asked = Some(Asked { want, stopped, interrupted, reports, entries });
+            let asked =
+                Some(Asked { want, stopped, interrupted, reporting: false, reports, entries });
             Expected { asked, nothing: false }
         };
         let mut nothing = false;
@@ -681,6 +711,7 @@ impl World {
             (Want::Interrupt, Ok(Outcome::Ignored)) => {
                 let current = self.pending.first() == Some(&op);
                 ensure!(!current, "the interrupt of current work ignored");
+                ensure!(!asked.reporting || self.failed, "an interrupt ignored late");
                 self.pending.retain(|p| *p != op);
                 ensure!(self.marks.iter().all(|m| m.1 != op), "a queued delivery's was ignored");
             }

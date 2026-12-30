@@ -8,10 +8,10 @@ use super::world::World;
 use crate::*;
 
 /// Marsaglia's xorshift64.
-struct Random(u64);
+pub struct Random(pub u64);
 
 impl Random {
-    fn below(&mut self, n: usize) -> usize {
+    pub fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -19,7 +19,7 @@ impl Random {
     }
 }
 
-const MENU: Menu = Menu {
+pub const MENU: Menu = Menu {
     ops: true,
     samples: true,
     dispatch: &[1, 2],
