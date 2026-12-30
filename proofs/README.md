@@ -56,6 +56,7 @@ inputs given and the effects returned, which [`Machine/Io.lean`](Machine/Io.lean
 | At most one write is unacknowledged. After a failed one only the finish is written, after the finish nothing. `Finished` is the last entry of its write | `writes_orderly` |
 | The first `Stop` is the one that is recorded, unless the finish was due by then, and `Finished` names it. Without a failed write, the calls left open are parked, and the agent keeps parked calls and was at most shut down | `stop_recorded`, `finish_closes` |
 | No ticket is answered twice, and once the agent is over each one it took is answered | `one_reply` |
+| An interrupt answered `Reported` is in the write acknowledged right before, with an answer to every open call, and is reported once | `interrupt_reported` |
 
 The code has one more limit here: a list holds at most `usize::MAX` items. The theorems are about
 runs whose inputs are together no larger than a 32nd of that. The size counts each input, each
@@ -106,6 +107,7 @@ reaches it.
 | `Machine/Drained.lean`, `Machine/Writes.lean` | When the kernel writes |
 | `Machine/Stops.lean`, `Machine/Finishes.lean` | What becomes of a stop, and what the finish says |
 | `Machine/Owed.lean`, `Machine/Answers.lean` | The tickets the kernel has yet to answer, and why each is answered once |
+| `Machine/Reports.lean` | The interrupts the kernel has yet to report, and what is written with a report |
 | `Machine/Load.lean`, `Machine/Known.lean`, `Machine/Size.lean`, `Machine/Room.lean` | How long the lists of a state can get |
 | `Machine/Refine/` | The proof that each translated function returns what the model does |
 | `Check.lean` | The exported theorems, and the check of what they rest on |

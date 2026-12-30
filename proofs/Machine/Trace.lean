@@ -34,6 +34,13 @@ def handed (log : List Event) : List Entry := log.flatMap fun
   | .effect (.write items) => items.map (·.entry)
   | _ => []
 
+/-- The write that the journal has not answered, if there is one. -/
+def inFlight (log : List Event) : Option (List Item) := log.foldl (init := none) fun last e =>
+  match e with
+  | .effect (.write items) => some items
+  | .input (.written _) => none
+  | _ => last
+
 /-- The journal answered the write of `es` with `how`. -/
 def Answered (log : List Event) (es : List Entry) (how : Written) : Prop :=
   ∃ past rest, log = past ++ .input (.written how) :: rest ∧ (book past).flight = some es
@@ -112,6 +119,26 @@ inductive Continues (log : List Event) : List Entry → Prop
   | spawned : .spawned true ∉ handed log → Continues log []
   | resumed {op : Nat} {base : List Entry} {seed : List Msg} :
     .input (.resume op base seed) ∈ log → .spawned false ∉ handed log → Continues log base
+
+/-- The item reports the interrupt with ticket `op`. -/
+def Item.reports (op : Nat) : Item → Bool
+  | ⟨.interrupted _, .interrupt other⟩ => other = op
+  | _ => false
+
+/-- How many items that were handed to the journal report the interrupt `op`. -/
+def reports (op : Nat) (log : List Event) : Nat :=
+  (log.flatMap fun
+    | .effect (.write items) => items
+    | _ => []).countP (·.reports op)
+
+/-- `items` report the interrupt `op`, after the journal `base` that the agent continues and the
+entries `durable`. -/
+structure Reports (base durable : List Entry) (op : Nat) (items : List Item) : Prop where
+  last : ∃ front note, items = front ++ [⟨.interrupted note, .interrupt op⟩]
+  /-- Each call that was open is answered in the same write. -/
+  answers : ∀ call ∈ openCalls (origin base) (later base ++ durable),
+    ∃ item ∈ items, item.entry.answers call
+  closed : openCalls (origin base) (later base ++ (durable ++ items.map (·.entry))) = []
 
 /-- What a write that finishes the agent says. `base` is the journal the agent continues. -/
 structure Finishing (keepParked : Bool) (base : List Entry) (past : List Event)

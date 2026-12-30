@@ -2,6 +2,7 @@ import History.Theorems
 import Machine.Answers
 import Machine.Finishes
 import Machine.Refine.Step
+import Machine.Reports
 
 /-!
 # The state machine keeps its promises
@@ -248,5 +249,34 @@ theorem one_reply (r : Run keepParked run g) (b : Bounded (View.log run)) :
   · have h1 := all op
     rw [k.good.sound.owes_none (h.begun.done (by simpa using ho)), List.nil_append] at h1
     exact List.count_pos_iff.mp (h1 ▸ List.count_pos_iff.mpr hop)
+
+/-! ## 6. Interrupts -/
+
+/-- `Reported` answers the interrupt whose report is the write in flight, right after that is
+acknowledged as durable. The report answers every open call. No interrupt is reported twice, even
+in a write that fails. -/
+theorem interrupt_reported (r : Run keepParked run g) (b : Bounded (View.log run)) :
+    ∃ base, Continues (View.log run) base ∧
+      (∀ past op rest, View.log run = past ++ .effect (.reply op (.ok .reported)) :: rest →
+        ∃ before items, past = before ++ [.input (.written .durable)] ∧
+          inFlight before = some items ∧ Reports base (durable before) op items) ∧
+      ∀ op, reports op (View.log run) ≤ 1 := by
+  obtain ⟨k, a, p⟩ := r.model (P := fun s => s.Answers none ∧ s.Reported) b ⟨.new _, .new _⟩
+    fun _ _ k c p => ⟨p.1.step k.good c, p.2.step k.good c⟩
+  obtain ⟨base, h1, -, h2, -⟩ := writes_legal r b
+  refine ⟨base, h1, fun past op rest e => ?_, fun op => ?_⟩
+  · obtain ⟨before, items, rfl, h3, h4⟩ := p.told past op rest (by simpa using e)
+    refine ⟨before, items, rfl, h3, h4.answers ?_⟩
+    obtain ⟨front, more, rfl, h5⟩ := inFlight_split h3
+    have h6 : durable (front ++ .effect (.write items) :: more) = durable front := by
+      rw [durable, List.append_cons, book_aside h5, book_snoc]; rfl
+    rw [h6]
+    exact h2 front items _ (by rw [e]; simp; rfl)
+  · have h3 := p.once op
+    have h4 := a.all op
+    have h5 := List.nodup_iff_count.mp (State.admitted_distinct (View.log run)).1 op
+    have h6 := State.reported_owed (Refine.between (View.log run) g) op
+    simp only [Refine.between_log, List.count_append] at h3 h4
+    omega
 
 end Machine

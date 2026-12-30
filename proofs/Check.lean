@@ -41,7 +41,9 @@ def exported : List Name := [
   -- 4. The finish.
   ``Machine.stop_recorded, ``Machine.finish_closes,
   -- 5. One reply for each ticket.
-  ``Machine.one_reply]
+  ``Machine.one_reply,
+  -- 6. Interrupts.
+  ``Machine.interrupt_reported]
 
 def standard : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
