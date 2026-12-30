@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::Block;
 use harness_core::Content;
+use harness_core::DeliveryId;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
@@ -19,6 +20,7 @@ use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
 use harness_core::Result;
 use harness_core::Role;
+use harness_core::StopReason;
 use harness_core::event::DropReason;
 use harness_core::middleware::Middleware;
 use harness_core::middleware::ModelCall;
@@ -27,6 +29,8 @@ use harness_core::middleware::Next;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
+use harness_policies::ServeEnd;
+use harness_policies::Served;
 use harness_policies::Service;
 use harness_policies::Serving;
 use harness_policies::StructuredOutput;
@@ -290,8 +294,6 @@ async fn a_service_serves_past_a_prompt_whose_turn_fails() {
 
 #[tokio::test]
 async fn a_resumed_service_does_not_repeat_a_turn_that_stopped_short() {
-    use harness_core::StopReason;
-
     let harness = Harness::builder(Arc::new(harness_testing::MemoryJournal::new())).build();
     for stop in [
         StopReason::EndTurn,
@@ -331,8 +333,6 @@ async fn a_resumed_service_does_not_repeat_a_turn_that_stopped_short() {
 
 #[tokio::test]
 async fn a_service_resumed_after_a_failed_delivery_turn_serves_the_next_delivery() {
-    use harness_core::StopReason;
-
     let harness = Harness::builder(Arc::new(harness_testing::MemoryJournal::new())).build();
     let provider =
         Arc::new(ScriptedProvider::new([Step::text("refused").stop(StopReason::Refusal)]));
@@ -447,8 +447,6 @@ async fn a_service_appends_the_content_its_delivery_hook_builds() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_service_continues_a_cut_off_reply_up_to_the_bound() {
-    use harness_core::StopReason;
-
     for (max, expected) in [(1, Ok("tial")), (0, Err(()))] {
         let provider = Arc::new(ScriptedProvider::new([
             Step::text("par").stop(StopReason::MaxTokens),
@@ -684,7 +682,7 @@ async fn a_resumed_service_serves_a_restored_seed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_service_records_serving_before_each_serve() {
+async fn a_service_records_when_each_serve_begins_and_ends() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
     let main = harness.endpoint();
@@ -696,7 +694,7 @@ async fn a_service_records_serving_before_each_serve() {
     );
     let reservation = harness.reserve_inbox();
     let id = reservation.id();
-    main.send(id, text("a send")).unwrap();
+    let sent = main.send(id, text("a send")).unwrap();
     let spawn = async {
         tokio::task::yield_now().await;
         harness.spawn(agent).inbox(&reservation).execute().await.unwrap()
@@ -709,13 +707,24 @@ async fn a_service_records_serving_before_each_serve() {
     handle.join().await.unwrap();
 
     let events = journal.events_of(id);
+    let mut named: Vec<Vec<DeliveryId>> = Vec::new();
     let order: Vec<String> = events
         .iter()
         .filter_map(|e| match &**e {
-            Event::Custom(custom) => {
-                let serving = custom.parse::<Serving>().unwrap().unwrap();
-                Some(format!("serving, requests only: {}", serving.requests_only))
-            }
+            Event::Custom(custom) => Some(match custom.parse::<Serving>() {
+                Some(serving) => {
+                    let serving = serving.unwrap();
+                    named.push(serving.deliveries);
+                    format!("serving, requests only: {}", serving.requests_only)
+                }
+                None => {
+                    let served = custom.parse::<Served>().unwrap().unwrap();
+                    let stop = Some(StopReason::EndTurn);
+                    assert_eq!(served.end, ServeEnd::Answered { stop });
+                    assert_eq!(Some(&served.deliveries), named.last(), "it names the same");
+                    "served".into()
+                }
+            }),
             Event::MessageAppended(m) if m.message.role == Role::User => Some(m.message.text()),
             _ => None,
         })
@@ -726,9 +735,13 @@ async fn a_service_records_serving_before_each_serve() {
             "serving, requests only: false",
             "a send",
             "a request",
+            "served",
             "serving, requests only: true",
             "another request",
+            "served",
         ]
     );
+    assert_eq!(named.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
+    assert_eq!(named[0][0], sent, "a sender finds what it sent by the id it was given");
     harness.shutdown().await;
 }

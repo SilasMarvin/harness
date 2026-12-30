@@ -159,6 +159,7 @@ environment variables they read. After the quickstart, in order:
 - [`service-chat`](examples/service-chat): a long-lived agent, journaled and resumed.
 - [`agent-cli`](examples/agent-cli): a coding agent with a sub-agent, printing every event.
 - [`collaborative-review`](examples/collaborative-review): two peer agents sending to each other.
+- [`acp-agent`](examples/acp-agent): a coding agent for an editor, over the Agent Client Protocol.
 
 The [`showcase`](showcase) harnesses are larger agent architectures, each a few hundred to a thousand
 lines with a terminal UI.

@@ -1,0 +1,32 @@
+[package]
+name = "acp-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "A coding agent an editor drives over the Agent Client Protocol, with permission requests, cancellation, and sessions that survive a restart."
+
+[[bin]]
+name = "acp-agent"
+path = "src/main.rs"
+
+[dependencies]
+harness-core           = { workspace = true }
+harness-policies       = { workspace = true }
+harness-anthropic      = { workspace = true }
+harness-journal-sqlite = { workspace = true }
+harness-tools          = { workspace = true }
+agent-client-protocol  = { version = "5.10", features = ["stdio"] }
+tokio                  = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync"] }
+futures                = { workspace = true }
+async-trait            = { workspace = true }
+serde                  = { workspace = true, features = ["derive"] }
+parking_lot            = { workspace = true }
+anyhow                 = { workspace = true }
+
+[dev-dependencies]
+harness-testing        = { workspace = true }
+serde_json             = { workspace = true }
+tempfile               = { workspace = true }
+tokio                  = { workspace = true, features = ["time"] }

@@ -156,6 +156,45 @@ async fn turn_limit_warns_in_the_requests_within_its_last_turns() {
     harness.shutdown().await;
 }
 
+/// Calls the model once, then samples it twice, and finishes with the second sample.
+struct SamplesAfterATurn;
+
+#[async_trait::async_trait]
+impl harness_core::Policy for SamplesAfterATurn {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SamplesAfterATurn".into()
+    }
+
+    async fn run(
+        &self,
+        session: &mut harness_core::Session,
+    ) -> harness_core::Result<Arc<harness_core::Message>> {
+        let request = session.build_request().await?;
+        session.call(request.clone()).await?;
+        session.sample(request.clone()).await?;
+        Ok(session.sample(request).await?.message)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turn_limit_leaves_samples_alone() {
+    let provider =
+        Arc::new(ScriptedProvider::new([Step::text("a"), Step::text("b"), Step::text("c")]));
+    let limit = TurnLimit::new(1).warn_within(1, |left| format!("{left} turns left"));
+    let agent =
+        Agent::new(provider.clone(), Arc::new(SamplesAfterATurn)).layer_model(Arc::new(limit));
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let result = harness.spawn(agent).prompt("go").execute().await.unwrap().join().await;
+    assert_eq!(result.unwrap().text(), "c", "a sample is no turn, so none is refused");
+    let warned: Vec<bool> = provider
+        .requests()
+        .iter()
+        .map(|request| request.messages.iter().any(|m| m.role == Role::System))
+        .collect();
+    assert_eq!(warned, [true, false, false]);
+    harness.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tokens_count_cached_input() {
     let usage = Usage {
