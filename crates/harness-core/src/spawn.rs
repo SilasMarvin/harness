@@ -32,6 +32,7 @@ use crate::driver::Under;
 use crate::driver::start_pump;
 use crate::error::CancelCause;
 use crate::error::Error;
+use crate::error::ErrorKind;
 use crate::error::Result;
 use crate::event::AgentFinished;
 use crate::event::AgentSpawned;
@@ -146,6 +147,7 @@ pub(crate) async fn abandon(runtime: &Arc<RuntimeShared>, id: AgentId) -> Result
         agent: id,
         message: None,
         error: Some(ABANDONED.into()),
+        error_kind: Some(ErrorKind::Other),
         cancel_cause: None,
     }));
     let (rt, running) = (runtime.clone(), runtime.enter()?);

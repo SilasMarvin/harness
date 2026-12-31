@@ -674,6 +674,7 @@ mod tests {
                 agent,
                 message: message.map(|m| Arc::new(Message::assistant(m))),
                 error: error.map(Into::into),
+                error_kind: None,
                 cancel_cause: None,
             }
         }

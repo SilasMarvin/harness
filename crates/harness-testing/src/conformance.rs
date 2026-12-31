@@ -140,7 +140,7 @@ fn spawned_after(agent: AgentId, resumed: bool, after: Option<u64>) -> Arc<Event
 }
 
 fn finished(agent: AgentId) -> Arc<Event> {
-    event(AgentFinished { agent, message: None, error: None, cancel_cause: None })
+    event(AgentFinished { agent, message: None, error: None, error_kind: None, cancel_cause: None })
 }
 
 fn note(agent: AgentId, data: Value) -> Arc<Event> {
@@ -252,6 +252,7 @@ fn every_event(agent: AgentId) -> Vec<Arc<Event>> {
             agent,
             message: Some(Arc::new(Message::assistant("done"))),
             error: Some("boom".into()),
+            error_kind: None,
             cancel_cause: None,
         }),
     ]

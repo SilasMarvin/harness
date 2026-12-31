@@ -48,7 +48,7 @@ impl harness_provider_http::Reply for Reply {
         deltas: &mut Vec<Delta>,
     ) -> Result<Option<ProviderEvent>, ProviderError> {
         let event = serde_json::from_str(data)
-            .map_err(|e| ProviderError::stream(format!("sse json: {e}")))?;
+            .map_err(|e| ProviderError::stream("malformed event").with_detail(&e.to_string()))?;
         match event {
             StreamEvent::Ping | StreamEvent::Unknown => return Ok(None),
             StreamEvent::Error { error } => return Err(stream_error(error)),
@@ -161,6 +161,7 @@ fn stop_reason_of(s: String) -> StopReason {
         "max_tokens" => StopReason::MaxTokens,
         "stop_sequence" => StopReason::StopSequence,
         "refusal" => StopReason::Refusal,
+        "model_context_window_exceeded" => StopReason::ContextOverflow,
         "pause_turn" => StopReason::Pause,
         _ => StopReason::Other(s),
     }
@@ -185,6 +186,7 @@ fn merge_usage(usage: &mut harness_core::Usage, update: Usage) {
 fn stream_error(error: ErrorPayload) -> ProviderError {
     let kind = match error.kind.as_deref() {
         _ if is_spend_limit(&error) => ProviderErrorKind::Other,
+        _ if is_context_overflow(&error) => ProviderErrorKind::ContextOverflow,
         Some("overloaded_error") => ProviderErrorKind::Overloaded,
         Some("rate_limit_error") => ProviderErrorKind::RateLimited,
         Some("api_error" | "timeout_error") => ProviderErrorKind::Server,
@@ -194,11 +196,16 @@ fn stream_error(error: ErrorPayload) -> ProviderError {
         }
         _ => ProviderErrorKind::Stream,
     };
-    let message = match error.kind {
-        Some(k) => format!("{k}: {}", error.message),
-        None => error.message,
-    };
-    ProviderError::new(kind, message)
+    let code = error.kind.as_deref().unwrap_or_default();
+    ProviderError::new(kind, "in-stream error").with_code(code).with_detail(&error.message)
+}
+
+/// Whether `error` says the request is larger than the context window. The API gives that no code of
+/// its own.
+pub(crate) fn is_context_overflow(error: &ErrorPayload) -> bool {
+    error.kind.as_deref() == Some("invalid_request_error")
+        && (error.message.starts_with("prompt is too long")
+            || error.message.contains("exceed context limit"))
 }
 
 /// Whether `error` reports the monthly spend cap, which fails every request until it is raised.
@@ -230,7 +237,9 @@ impl StreamingBlock {
             return Err(citations_unsupported());
         }
         let block = serde_json::from_value(block)
-            .map_err(|e| ProviderError::stream(format!("malformed content block: {e}")))?;
+            .map_err(|e| {
+                ProviderError::stream("malformed content block").with_detail(&e.to_string())
+            })?;
         let body = match block {
             ContentBlock::Text { text } => Body::Text(text),
             ContentBlock::Thinking { thinking, signature } => {
@@ -363,7 +372,10 @@ impl Body {
                     data.insert("input".into(), input);
                 }
                 Custom::deserialize(Value::Object(data))
-                    .map_err(|e| ProviderError::stream(e.to_string()))?
+                    .map_err(|e| {
+                        ProviderError::stream("malformed block of an unknown type")
+                            .with_detail(&e.to_string())
+                    })?
                     .into()
             }
         })

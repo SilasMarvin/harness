@@ -482,6 +482,7 @@ mod tests {
             agent: AgentId::new(),
             message: None,
             error: None,
+            error_kind: None,
             cancel_cause: None,
         }))
     }

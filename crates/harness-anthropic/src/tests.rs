@@ -702,7 +702,7 @@ async fn assembler_maps_in_stream_overloaded_error_to_retryable_overloaded() {
     assert_eq!(err.kind, ProviderErrorKind::Overloaded);
     assert!(err.is_retryable());
     assert_eq!(err.status, None);
-    assert!(err.message.contains("overloaded"), "{err}");
+    assert_eq!((err.code(), err.detail()), (Some("overloaded_error"), Some("overloaded")));
 }
 
 #[tokio::test]
@@ -721,7 +721,7 @@ async fn in_stream_errors_have_the_kind_they_would_have_as_a_response() {
         let event = json!({"type": "error", "error": {"type": kind, "message": "why"}});
         let err = stream_error(assemble(vec![sse(&event.to_string())])).await;
         assert_eq!(err.kind, expected, "{kind}");
-        assert_eq!(err.message, format!("{kind}: why"));
+        assert_eq!((err.code(), err.detail()), (Some(kind), Some("why")));
     }
 }
 
@@ -884,10 +884,11 @@ fn http_errors_are_classified_by_status() {
         (500, ProviderErrorKind::Server, true),
         (503, ProviderErrorKind::Server, true),
     ] {
-        let err = http_error(status, r#"{"type":"error","error":{"type":"x","message":"m"}}"#);
+        let body = r#"{"type":"error","error":{"type":"x","message":"m"}}"#;
+        let err = http_error(status, body);
         assert_eq!((err.kind, err.is_retryable(), err.status), (kind, retryable, Some(status)));
-        assert!(err.message.contains(&status.to_string()), "{err}");
-        assert!(err.message.contains(r#""message":"m""#), "body missing from: {err}");
+        assert_eq!((&*err.message, err.detail()), (&*format!("http {status}"), Some(body)));
+        assert_eq!(err.code(), Some("x"));
     }
 }
 
@@ -899,12 +900,20 @@ fn overloaded_error_body_is_overloaded_whatever_the_status() {
     assert!(err.is_retryable());
 }
 
-#[test]
-fn http_error_body_is_truncated() {
-    let body = "é".repeat(harness_core::ProviderError::MAX_BODY_LEN);
-    let err = http_error(400, &body);
-    assert!(err.message.len() < body.len(), "body must be truncated");
-    assert!(err.message.ends_with('…'));
+#[tokio::test]
+async fn a_prompt_too_long_for_the_context_window_is_a_context_overflow() {
+    let error = |kind: &str, message: &str| {
+        json!({"type": "error", "error": {"type": kind, "message": message}}).to_string()
+    };
+    let (invalid, too_long) =
+        ("invalid_request_error", "prompt is too long: 214513 tokens > 200000 maximum");
+    for (body, kind) in [
+        (error(invalid, too_long), ProviderErrorKind::ContextOverflow),
+        (error(invalid, "messages: required"), ProviderErrorKind::InvalidRequest),
+    ] {
+        assert_eq!(http_error(400, &body).kind, kind, "{body}");
+        assert_eq!(stream_error(assemble(vec![sse(&body)])).await.kind, kind, "{body}");
+    }
 }
 
 const MESSAGE_START: &str = r#"{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"model":"claude-test","usage":{"input_tokens":10,"output_tokens":1,"cache_read_input_tokens":7,"cache_creation_input_tokens":3}}}"#;
@@ -955,12 +964,9 @@ async fn assembler_maps_every_stop_reason() {
         ("max_tokens", StopReason::MaxTokens),
         ("stop_sequence", StopReason::StopSequence),
         ("refusal", StopReason::Refusal),
+        ("model_context_window_exceeded", StopReason::ContextOverflow),
         ("pause_turn", StopReason::Pause),
         ("interrupted", StopReason::Other("interrupted".into())),
-        (
-            "model_context_window_exceeded",
-            StopReason::Other("model_context_window_exceeded".into()),
-        ),
     ] {
         let (_, stop, _) = done(assemble(stop_events(wire))).await;
         assert_eq!(stop, expected, "{wire}");
@@ -1138,8 +1144,9 @@ async fn http_error_includes_status_and_response_body_but_not_request() {
     assert_eq!(err.kind, ProviderErrorKind::Overloaded);
     assert_eq!(err.status, Some(529));
     assert!(err.is_retryable());
-    assert!(err.message.contains("busy"), "{err}");
-    assert!(!err.message.contains(secret), "request body leaked into: {err}");
+    assert!(err.detail().unwrap().contains("busy"), "{err}");
+    assert!(!format!("{err}{err:?}").contains("busy"), "the body is in the text of {err}");
+    assert!(!err.detail().unwrap().contains(secret), "the request is in the detail of {err}");
 }
 
 async fn request_head(p: Anthropic, server: tokio::task::JoinHandle<String>) -> String {
@@ -1289,10 +1296,7 @@ async fn a_reply_cut_short_keeps_no_tool_uses_and_no_open_block_but_text() {
         ("max_tokens", harness_core::StopReason::MaxTokens),
         ("stop_sequence", harness_core::StopReason::StopSequence),
         ("refusal", harness_core::StopReason::Refusal),
-        (
-            "model_context_window_exceeded",
-            harness_core::StopReason::Other("model_context_window_exceeded".into()),
-        ),
+        ("model_context_window_exceeded", harness_core::StopReason::ContextOverflow),
         (
             "schema_enforcement_failed",
             harness_core::StopReason::Other("schema_enforcement_failed".into()),

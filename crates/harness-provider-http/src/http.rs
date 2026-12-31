@@ -33,6 +33,8 @@ pub fn client() -> reqwest::Result<Client> {
 /// A response that is not a success fails as [`ProviderError::http`] says, with these refinements:
 ///
 /// - `classify` may change the error for what the body says, given up to 64 KiB of it.
+/// - [`request_id`](ProviderError::request_id) is what the `request-id` header says, or else
+///   `x-request-id`.
 /// - A 408 or 409 can be retried, and an `x-should-retry` header of `true` or `false` overrides
 ///   whether an error can be.
 /// - [`retry_after`](ProviderError::retry_after) is what the `retry-after-ms` header asks for, or
@@ -41,7 +43,8 @@ pub fn client() -> reqwest::Result<Client> {
 ///
 /// A connection that fails, or a body that ends before the reply does, is a retryable
 /// [`Transport`](ProviderErrorKind::Transport) error. A body with no event in it, such as an error
-/// page sent as a success, is one too, and its start is in the message.
+/// page sent as a success, is one too, and its start is in the
+/// [detail](ProviderError::detail).
 pub fn stream_reply(
     request: RequestBuilder,
     reply: impl Reply,
@@ -129,6 +132,9 @@ async fn response_error(
     let body = String::from_utf8_lossy(&body);
     let mut error = classify(ProviderError::http(status, &body), &body);
     error.message.push_str(&unread.unwrap_or_default());
+    if let Some(id) = header(&headers, "request-id").or_else(|| header(&headers, "x-request-id")) {
+        error = error.with_request_id(id);
+    }
     with_retry_headers(error, &headers)
 }
 
@@ -136,8 +142,11 @@ async fn response_error(
 fn redirect_error(status: u16, headers: &HeaderMap) -> ProviderError {
     let to = headers.get("location").map(|to| String::from_utf8_lossy(to.as_bytes()).into_owned());
     let to = to.as_deref().and_then(|to| to.split(['?', '#']).next()).unwrap_or("no address");
-    let body = format!("the server redirects to {to}, and the redirect was not followed");
-    ProviderError::http(status, &body).with_kind(ProviderErrorKind::Other)
+    let mut error = ProviderError::http(status, "").with_kind(ProviderErrorKind::Other);
+    error.message.push_str(&format!(
+        ": the server redirects to {to}, and the redirect was not followed"
+    ));
+    error
 }
 
 /// Applies `x-should-retry`, which overrides the status, and the rule that a 408 or 409 can be
@@ -295,7 +304,7 @@ mod tests {
     async fn an_error_response_that_never_ends_is_cut_off() {
         let (listener, mut events) = exchange().await;
         let server = async {
-            let head = "HTTP/1.1 500 Oops\r\nretry-after: 7\r\n\r\n";
+            let head = "HTTP/1.1 500 Oops\r\nretry-after: 7\r\nrequest-id: req_1\r\n\r\n";
             let mut socket = answer(&listener, head).await;
             while socket.write_all(&[b'x'; 8192]).await.is_ok() {}
         };
@@ -306,8 +315,10 @@ mod tests {
         });
         let error = error_of(event);
         assert_eq!((error.kind, error.status), (ProviderErrorKind::Server, Some(500)));
-        assert!(error.message.len() < 3000, "{}", error.message.len());
+        assert_eq!(error.message, "http 500");
+        assert!(error.detail().unwrap().len() < 3000);
         assert_eq!(error.retry_after, Some(Duration::from_secs(7)));
+        assert_eq!(error.request_id(), Some("req_1"));
     }
 
     #[tokio::test]
@@ -380,7 +391,7 @@ mod tests {
         assert_eq!(error.retry_after, Some(MAX_RETRY_AFTER));
         assert_eq!(
             (error.kind, &*error.message),
-            (ProviderErrorKind::RateLimited, "http 429: body")
+            (ProviderErrorKind::RateLimited, "http 429")
         );
     }
 

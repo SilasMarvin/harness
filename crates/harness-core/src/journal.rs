@@ -589,6 +589,7 @@ mod tests {
                 agent,
                 message: None,
                 error: Some("boom".into()),
+                error_kind: None,
                 cancel_cause: None,
             })),
         };

@@ -62,6 +62,7 @@ use crate::content::Message;
 use crate::content::Role;
 use crate::depth::checked_content;
 use crate::error::Error;
+use crate::error::ErrorKind;
 use crate::error::Result;
 use crate::event::AgentSpawned;
 use crate::event::DeliveryDropped;
@@ -188,11 +189,12 @@ impl Live {
 struct Failure {
     error: Guarded<Error>,
     text: String,
+    kind: ErrorKind,
 }
 
 impl Failure {
     fn new(error: Error) -> Self {
-        Self { text: foreign::text(&error), error: Guarded::new(error) }
+        Self { text: foreign::text(&error), kind: error.kind(), error: Guarded::new(error) }
     }
 
     /// The same for an error that core made, which may be under the lock.

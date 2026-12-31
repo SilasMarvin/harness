@@ -954,8 +954,8 @@ async fn http_error_includes_status_and_response_body() {
     assert_eq!(err.kind, ProviderErrorKind::RateLimited);
     assert_eq!(err.status, Some(429));
     assert!(err.is_retryable());
-    assert!(err.message.contains("slow down"), "{err}");
-    assert!(!err.message.contains("\"messages\""), "request body leaked into: {err}");
+    assert!(err.detail().unwrap().contains("slow down"), "{err}");
+    assert!(!err.detail().unwrap().contains("\"messages\""), "the request is in {err}");
 }
 
 async fn assemble_result(
@@ -1019,7 +1019,8 @@ async fn assembler_classifies_in_stream_errors() {
         let chunk = format!(r#"{{"error":{error}}}"#);
         let err = assemble_result(vec![sse(&chunk)]).await.unwrap_err();
         assert_eq!(err.kind, expected, "{error}");
-        assert!(err.message.contains(error), "{err} must carry {error}");
+        assert_eq!(err.detail(), Some(error));
+        assert_eq!(err.message, "in-stream error");
     }
 }
 
@@ -1347,11 +1348,13 @@ fn an_exhausted_balance_and_an_overloaded_model_are_told_from_their_status() {
         (429, json!({"code": null, "type": "insufficient_quota"}), "Other"),
         (503, json!({"code": "server_is_overloaded"}), "Overloaded"),
         (503, json!({}), "Server"),
-        (400, json!({"code": "context_length_exceeded"}), "InvalidRequest"),
+        (400, json!({"code": "context_length_exceeded"}), "ContextOverflow"),
     ] {
         let body = json!({"error": error}).to_string();
         let err = crate::classify(harness_core::ProviderError::http(status, &body), &body);
         assert_eq!(format!("{:?}", err.kind), kind, "{status} {body}");
+        let code = error["code"].as_str().or(error["type"].as_str());
+        assert_eq!(err.code(), code, "{body}");
     }
     let err = crate::classify(harness_core::ProviderError::http(502, "<html>"), "<html>");
     assert_eq!(err.kind, ProviderErrorKind::Server);

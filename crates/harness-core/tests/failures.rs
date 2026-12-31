@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::SeqCst;
@@ -15,17 +16,21 @@ use common::brief;
 use common::brief_history;
 use common::policy;
 use common::provider;
+use common::ToolLoop;
 use futures::FutureExt;
 use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentId;
 use harness_core::Error;
+use harness_core::ErrorKind;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Journal;
 use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::Outcome;
+use harness_core::ProviderError;
+use harness_core::ProviderErrorKind;
 use harness_core::Record;
 use harness_core::Result;
 use harness_core::StopReason;
@@ -33,6 +38,8 @@ use harness_core::Usage;
 use harness_core::event::AgentSpawned;
 use harness_core::text_content;
 use harness_testing::MemoryJournal;
+use harness_testing::ScriptedProvider;
+use harness_testing::Step;
 
 /// Says how many messages its history holds.
 fn counts() -> Agent {
@@ -290,4 +297,33 @@ async fn a_replacement_that_breaks_a_rule_is_refused_with_the_rule_it_breaks() {
     let events = brief(&journal.events_of(handle.id()));
     assert_eq!(events, ["agent_spawned", r#"user "go""#, r#"assistant "reply""#, "finished"]);
     harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_api_sent_with_an_error_reaches_the_caller_but_no_event() {
+    const SENT: &str = "quoted from the prompt";
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
+    let error = ProviderError::http(429, SENT).with_code("rate_limit_error");
+    let provider = Arc::new(ScriptedProvider::new(vec![Step::provider_error(error)]));
+    let agent = Agent::new(provider, Arc::new(ToolLoop));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let Err(Error::Provider(error)) = handle.join().await else { panic!() };
+    assert_eq!(error.detail(), Some(SENT));
+    harness.shutdown().await;
+
+    let mut finish = None;
+    while let Ok(event) = events.recv().await {
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(!json.contains(SENT) && !format!("{event:?}").contains(SENT), "{json}");
+        if let Event::AgentFinished(finished) = &*event {
+            finish = Some((finished.error.clone().unwrap(), finished.error_kind));
+        }
+    }
+    let (text, kind) = finish.unwrap();
+    assert!(text.contains("http 429 (rate_limit_error)"), "{text}");
+    assert_eq!(kind, Some(ErrorKind::Provider(ProviderErrorKind::RateLimited)));
+    let records = serde_json::to_string(&journal.records()).unwrap();
+    assert!(records.contains("rate_limit_error") && !records.contains(SENT), "{records}");
 }

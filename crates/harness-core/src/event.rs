@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::content::Content;
 use crate::content::Message;
 use crate::error::CancelCause;
+use crate::error::ErrorKind;
 use crate::id::AgentId;
 use crate::lineage::Lineage;
 use crate::provider::StopReason;
@@ -98,9 +99,24 @@ pub struct AgentFinished {
     pub message: Option<Arc<Message>>,
     /// The agent's error, or `None` if it succeeded.
     pub error: Option<String>,
+    /// The kind of `error`; `None` if there is none, or if the event was journaled before kinds
+    /// were.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "any_error_kind"
+    )]
+    pub error_kind: Option<ErrorKind>,
     /// Why the agent was cancelled, whatever its policy returned; `None` if it was not.
     #[serde(deserialize_with = "required")]
     pub cancel_cause: Option<CancelCause>,
+}
+
+/// Reads a kind of any shape, which a later build may have journaled, as [`ErrorKind::Other`] if this
+/// build does not know it.
+fn any_error_kind<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<ErrorKind>, D::Error> {
+    let kind = Option::<Value>::deserialize(de)?;
+    Ok(kind.map(|kind| ErrorKind::deserialize(kind).unwrap_or(ErrorKind::Other)))
 }
 
 /// Deserializes an `Option` field that must be present, where serde would otherwise read a missing
