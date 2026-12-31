@@ -37,7 +37,8 @@ a design; declined ones stay declined unless the reason stops holding.
 - **`Harness::record`.** Every journaled event belongs to an agent, so custom events are recorded
   through that agent's `Cx::record`.
 - **Journal migration helpers.** Old journals load as written: serialized fields keep their shape,
-  and an unknown event loads as `Event::Unknown`.
+  an unknown event loads as `Event::Unknown`, and an event that a build must understand says so
+  under `needs`.
 - **`Provider::name`.** A provider is one model and output limit, and `Provider::model` names the
   model.
 - **A fresh history per `Service` delivery.** `Service` keeps one conversation; a program that

@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::content::Content;
 use crate::content::Message;
 use crate::error::CancelCause;
+use crate::error::ErrorKind;
 use crate::id::AgentId;
 use crate::lineage::Lineage;
 use crate::provider::StopReason;
@@ -98,9 +99,20 @@ pub struct AgentFinished {
     pub message: Option<Arc<Message>>,
     /// The agent's error, or `None` if it succeeded.
     pub error: Option<String>,
+    /// The kind of `error`; `None` if there is none, or if the event was journaled before kinds
+    /// were.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "any_error_kind")]
+    pub error_kind: Option<ErrorKind>,
     /// Why the agent was cancelled, whatever its policy returned; `None` if it was not.
     #[serde(deserialize_with = "required")]
     pub cancel_cause: Option<CancelCause>,
+}
+
+/// Reads a kind of any shape, which a later build may have journaled, as [`ErrorKind::Other`] if
+/// this build does not know it.
+fn any_error_kind<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<ErrorKind>, D::Error> {
+    let kind = Option::<Value>::deserialize(de)?;
+    Ok(kind.map(|kind| ErrorKind::deserialize(kind).unwrap_or(ErrorKind::Other)))
 }
 
 /// Deserializes an `Option` field that must be present, where serde would otherwise read a missing
@@ -330,10 +342,52 @@ pub struct ModelCallCompleted {
     /// For a [`Session::call`](crate::Session::call), the turn it attempts: one more than
     /// [`Cx::turn`](crate::Cx::turn). `None` for a [`Session::sample`](crate::Session::sample).
     pub turn: Option<u32>,
+    /// The attempt that made the reply, as in [`ModelAttemptStarted`]. `None` if none of the
+    /// call's did, as when a middleware answered from a cache, and in journals written before it
+    /// was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    /// The model that attempt requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// Why the model stopped.
     pub stop: StopReason,
-    /// Tokens the call used.
+    /// Tokens the reply used. What the call's other attempts used is in their
+    /// [`ModelAttemptDiscarded`].
     pub usage: Usage,
+}
+
+/// Durable: an attempt of a model call ended, and the call did not complete with its reply. It
+/// failed, was stopped or was given up, or it replied and a middleware, or the end of the call, let
+/// the reply go. The provider may have charged for it. Each attempt that
+/// [`ModelAttemptStarted`] reported is the one a [`ModelCallCompleted`] names or has one of these,
+/// unless a failed write or the end of the process came first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelAttemptDiscarded {
+    /// The agent the event belongs to.
+    pub agent: AgentId,
+    /// The model call, numbered from 1 in each run of the agent. 0 for an attempt made outside
+    /// one, by a middleware chain kept past its call.
+    pub call: u64,
+    /// For a [`Session::call`](crate::Session::call), the turn it attempts. `None` for a
+    /// [`Session::sample`](crate::Session::sample).
+    pub turn: Option<u32>,
+    /// The attempt, as in [`ModelAttemptStarted`].
+    pub attempt: u32,
+    /// The model requested.
+    pub model: String,
+    /// Tokens the attempt used, as far as the provider had said.
+    pub usage: Usage,
+    /// The attempt ended before the provider had said all it used, so `usage` is a lower bound.
+    /// False for one that replied, and for one the provider refused before it streamed anything.
+    pub partial: bool,
+    /// What went wrong; `None` if the attempt did not fail. As in [`AgentFinished::error`], it
+    /// leaves out what the provider sent with the error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The kind of `error`.
+    #[serde(default, deserialize_with = "any_error_kind", skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<ErrorKind>,
 }
 
 /// Telemetry: a model call failed or was cancelled, and appended nothing, except an interrupted
@@ -429,13 +483,24 @@ impl Custom {
     }
 }
 
-/// An event whose tag this build does not know. It serializes back to the JSON it was read from,
+/// The features an event may name under `needs` that this build has.
+const FEATURES: &[&str] = &[];
+
+/// An event this build cannot read: its tag is one the build does not know, or it
+/// [needs](Self::needs) a feature the build lacks. It serializes back to the JSON it was read from,
 /// with its tag first and its other fields in their original order. It is durable.
+///
+/// An event may name, in an array of strings under `needs`, the features a build must have for the
+/// agent to go on correctly. A build that lacks one reads the event as this, whatever its tag, and
+/// refuses to resume or abandon the agent. An unknown event that needs nothing is skipped instead.
+/// A resume starts at the newest context checkpoint, so a checkpoint names whatever is still needed
+/// of the records before it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnknownEvent {
     pub(crate) agent: Option<AgentId>,
     tag: String,
     data: Map<String, Value>,
+    needs: Vec<String>,
 }
 
 impl UnknownEvent {
@@ -444,7 +509,8 @@ impl UnknownEvent {
         let agent = data.get("agent").cloned().unwrap_or(Value::Null);
         let agent =
             serde_json::from_value(agent).map_err(|e| format!("event `{tag}`: agent: {e}"))?;
-        Ok(Self { agent, tag, data })
+        let needs = missing_features(&data).map_err(|e| format!("event `{tag}`: {e}"))?;
+        Ok(Self { agent, tag, data, needs })
     }
 
     /// The event's original tag.
@@ -456,6 +522,20 @@ impl UnknownEvent {
     pub fn data(&self) -> &Map<String, Value> {
         &self.data
     }
+
+    /// The features the event needs that this build lacks. Its agent cannot be resumed or abandoned
+    /// by this build unless this is empty.
+    pub fn needs(&self) -> &[String] {
+        &self.needs
+    }
+}
+
+/// The features the event with fields `data` needs and this build lacks.
+pub(crate) fn missing_features(data: &Map<String, Value>) -> Result<Vec<String>, String> {
+    let Some(needs) = data.get("needs") else { return Ok(Vec::new()) };
+    let mut needs = Vec::<String>::deserialize(needs).map_err(|e| format!("needs: {e}"))?;
+    needs.retain(|feature| !FEATURES.contains(&feature.as_str()));
+    Ok(needs)
 }
 
 impl Serialize for UnknownEvent {

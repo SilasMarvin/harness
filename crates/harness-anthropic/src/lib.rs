@@ -43,6 +43,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::streaming::Reply;
+use crate::streaming::is_context_overflow;
 use crate::streaming::is_spend_limit;
 use crate::wire::ContentBlock;
 use crate::wire::ImageSource;
@@ -749,14 +750,21 @@ impl Provider for Anthropic {
 }
 
 /// Refines an error classified by status with what its `body` says: an `overloaded_error` is
-/// `Overloaded` whatever the status, and a spend limit cannot be waited out.
+/// `Overloaded` whatever the status, a spend limit cannot be waited out, and a prompt that is too
+/// long is a `ContextOverflow`.
 fn classify(error: ProviderError, body: &str) -> ProviderError {
-    match serde_json::from_str::<wire::ErrorResponse>(body) {
-        Ok(r) if r.error.kind.as_deref() == Some("overloaded_error") => {
-            error.with_kind(ProviderErrorKind::Overloaded)
-        }
-        Ok(r) if is_spend_limit(&r.error) => error.with_kind(ProviderErrorKind::Other),
-        _ => error,
+    let Ok(wire::ErrorResponse { error: sent, .. }) = serde_json::from_str(body) else {
+        return error;
+    };
+    let error = error.with_code(sent.kind.as_deref().unwrap_or_default());
+    if sent.kind.as_deref() == Some("overloaded_error") {
+        error.with_kind(ProviderErrorKind::Overloaded)
+    } else if is_spend_limit(&sent) {
+        error.with_kind(ProviderErrorKind::Other)
+    } else if is_context_overflow(&sent) {
+        error.with_kind(ProviderErrorKind::ContextOverflow)
+    } else {
+        error
     }
 }
 

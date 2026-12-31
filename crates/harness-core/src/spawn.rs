@@ -32,6 +32,7 @@ use crate::driver::Under;
 use crate::driver::start_pump;
 use crate::error::CancelCause;
 use crate::error::Error;
+use crate::error::ErrorKind;
 use crate::error::Result;
 use crate::event::AgentFinished;
 use crate::event::AgentSpawned;
@@ -42,6 +43,7 @@ use crate::id::AgentId;
 use crate::journal::Record;
 use crate::journal::Replay;
 use crate::journal::append;
+use crate::journal::check_needs;
 use crate::journal::is_open;
 use crate::journal::journal_error;
 use crate::journal::replay;
@@ -137,6 +139,7 @@ pub(crate) async fn abandon(runtime: &Arc<RuntimeShared>, id: AgentId) -> Result
     // meanwhile.
     let claim = claim(runtime, id).await?;
     let records = load_records(runtime, id).await?;
+    check_needs(&records)?;
     if !is_open(records) {
         return Err(Error::AlreadyFinished(id));
     }
@@ -144,6 +147,7 @@ pub(crate) async fn abandon(runtime: &Arc<RuntimeShared>, id: AgentId) -> Result
         agent: id,
         message: None,
         error: Some(ABANDONED.into()),
+        error_kind: Some(ErrorKind::Other),
         cancel_cause: None,
     }));
     let (rt, running) = (runtime.clone(), runtime.enter()?);

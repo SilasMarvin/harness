@@ -45,7 +45,13 @@ fn spawned(agent: AgentId) -> Arc<Event> {
 }
 
 fn finished(agent: AgentId) -> Arc<Event> {
-    Arc::new(Event::from(AgentFinished { agent, message: None, error: None, cancel_cause: None }))
+    Arc::new(Event::from(AgentFinished {
+        agent,
+        message: None,
+        error: None,
+        error_kind: None,
+        cancel_cause: None,
+    }))
 }
 
 async fn open(path: &std::path::Path) -> SqliteJournal {

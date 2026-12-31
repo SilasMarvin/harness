@@ -151,6 +151,7 @@
 mod after;
 mod agent;
 mod ask;
+mod attempt;
 mod content;
 mod cx;
 pub mod depth;
@@ -199,6 +200,7 @@ pub use content::without_bound_thinking;
 pub use cx::Cx;
 pub use error::CancelCause;
 pub use error::Error;
+pub use error::ErrorKind;
 pub use error::Limit;
 pub use error::Result;
 pub use error::ToolError;

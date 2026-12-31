@@ -29,7 +29,7 @@ pub(crate) struct Reply {
     refusal: String,
     calls: Calls,
     finish_reason: Option<String>,
-    usage: Usage,
+    usage: Option<Usage>,
 }
 
 impl harness_provider_http::Reply for Reply {
@@ -42,11 +42,11 @@ impl harness_provider_http::Reply for Reply {
             return self.finish().map(Some);
         }
         let chunk: StreamChunk = serde_json::from_str(data)
-            .map_err(|e| ProviderError::stream(format!("chunk json: {e}")))?;
+            .map_err(|e| ProviderError::stream("malformed chunk").with_detail(&e.to_string()))?;
         if let Some(error) = chunk.error {
             return Err(stream_error(&error));
         }
-        self.usage = chunk.usage.unwrap_or(self.usage);
+        self.usage = chunk.usage.or(self.usage);
         for choice in chunk.choices {
             if choice.index != 0 {
                 return Err(ProviderError::unsupported("the server sent more than one choice"));
@@ -56,6 +56,10 @@ impl harness_provider_http::Reply for Reply {
             self.finish_reason = finish_reason.or(self.finish_reason.take());
         }
         Ok(None)
+    }
+
+    fn usage(&self) -> Option<harness_core::Usage> {
+        self.usage.map(usage_of)
     }
 }
 
@@ -124,7 +128,11 @@ impl Reply {
             let tool_uses = std::mem::take(&mut self.calls).finish(&stop)?;
             content.extend(tool_uses.into_iter().map(Block::ToolUse));
         }
-        Ok(ProviderEvent::Done { content, stop, usage: usage_of(self.usage) })
+        Ok(ProviderEvent::Done {
+            content,
+            stop,
+            usage: self.usage.map(usage_of).unwrap_or_default(),
+        })
     }
 }
 
@@ -260,7 +268,8 @@ pub(crate) fn error_kind(error: &Value) -> Option<ProviderErrorKind> {
         "server_error" | "internal_error" | "api_error" | "500" | "502" | "504" => {
             Some(ProviderErrorKind::Server)
         }
-        "invalid_request_error" | "context_length_exceeded" | "400" | "404" | "413" | "422" => {
+        "context_length_exceeded" => Some(ProviderErrorKind::ContextOverflow),
+        "invalid_request_error" | "400" | "404" | "413" | "422" => {
             Some(ProviderErrorKind::InvalidRequest)
         }
         "invalid_api_key" | "authentication_error" | "permission_error" | "401" | "403" => {
@@ -271,17 +280,14 @@ pub(crate) fn error_kind(error: &Value) -> Option<ProviderErrorKind> {
 }
 
 fn stream_error(error: &Value) -> ProviderError {
-    let mut detail = error.to_string();
-    if detail.len() > ProviderError::MAX_BODY_LEN {
-        let mut end = ProviderError::MAX_BODY_LEN;
-        while !detail.is_char_boundary(end) {
-            end -= 1;
-        }
-        detail.truncate(end);
-        detail.push('…');
-    }
     let kind = error_kind(error).unwrap_or(ProviderErrorKind::Stream);
-    ProviderError::new(kind, format!("in-stream error: {detail}"))
+    with_code(ProviderError::new(kind, "in-stream error"), error).with_detail(&error.to_string())
+}
+
+/// `to` with the `code` of an error object, or else its `type`.
+pub(crate) fn with_code(to: ProviderError, error: &Value) -> ProviderError {
+    let code = ["code", "type"].into_iter().find_map(|name| error.get(name)?.as_str());
+    to.with_code(code.unwrap_or_default())
 }
 
 fn stop_reason_of(s: String) -> StopReason {
@@ -301,6 +307,6 @@ fn usage_of(usage: Usage) -> harness_core::Usage {
         input_tokens: usage.prompt_tokens.saturating_sub(cached),
         output_tokens: usage.completion_tokens,
         cache_read_input_tokens: cached,
-        cache_creation_input_tokens: 0,
+        ..harness_core::Usage::default()
     }
 }

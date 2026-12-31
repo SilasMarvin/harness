@@ -115,6 +115,7 @@ fn usage_counts_each_reply_once_with_or_without_its_model_call() {
             output_tokens: 20,
             cache_read_input_tokens: 3,
             cache_creation_input_tokens: 4,
+            cache_creation_1h_input_tokens: 0,
         }
     );
 }

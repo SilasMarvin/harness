@@ -10,6 +10,7 @@ use harness_kernel::Receive;
 use harness_kernel::Request;
 
 use crate::ask::reply;
+use crate::attempt::Attempt;
 use crate::content::Block;
 use crate::content::Message;
 use crate::content::Role;
@@ -496,7 +497,7 @@ impl Session {
         let scope = CallScope::new(self.driver().clone(), scope);
         let measured = appends && holds_history(&request, &self.driver().live().history);
         let turn = appends.then(|| self.cx.turn() + 1);
-        let (cx, call) = self.cx.for_chain(scope.id(), stop.clone()).for_call();
+        let (cx, call) = self.cx.for_chain(scope.id(), stop.clone()).for_call(turn);
         self.driver().model_call_started(waiting.op(), call.id(), turn);
         let req = ModelCallReq { request, provider: Arc::clone(&self.provider), turn, cx };
         let ended = until_stopped(&stop, self.model_chain.clone().run(req)).await;
@@ -711,8 +712,12 @@ pub struct Outcome {
     pub message: Arc<Message>,
     /// Why the model stopped.
     pub stop: StopReason,
-    /// Tokens the call used.
+    /// Tokens the reply used. A middleware that ran the call more than once leaves out what its
+    /// other attempts used, which each attempt's
+    /// [`ModelAttemptDiscarded`](crate::event::ModelAttemptDiscarded) counts.
     pub usage: Usage,
+    /// The attempt that made it, `None` if it was built.
+    pub(crate) attempt: Option<Arc<Attempt>>,
     pub(crate) offered: Option<Arc<[String]>>,
     /// Its usage counts as an agent's already.
     pub(crate) counted: bool,
@@ -740,7 +745,7 @@ pub struct LastReply {
 impl Outcome {
     /// An outcome of `message`, which stopped for `stop` and used `usage`.
     pub fn new(message: Arc<Message>, stop: StopReason, usage: Usage) -> Self {
-        Self { message, stop, usage, offered: None, counted: false }
+        Self { message, stop, usage, attempt: None, offered: None, counted: false }
     }
 
     /// The reply's tool uses, in order.

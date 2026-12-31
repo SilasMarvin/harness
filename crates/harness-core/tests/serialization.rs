@@ -5,11 +5,13 @@ use std::sync::Arc;
 
 use harness_core::Block;
 use harness_core::CancelCause;
+use harness_core::ErrorKind;
 use harness_core::Event;
 use harness_core::Lifetime;
 use harness_core::Limit;
 use harness_core::Lineage;
 use harness_core::Message;
+use harness_core::ProviderErrorKind;
 use harness_core::Record;
 use harness_core::RedactedThinking;
 use harness_core::Role;
@@ -21,6 +23,7 @@ use harness_core::event::AgentFinished;
 use harness_core::event::AgentInterrupted;
 use harness_core::event::AgentSpawned;
 use harness_core::event::MessageAppended;
+use harness_core::event::ModelAttemptDiscarded;
 use harness_core::event::ModelCallCompleted;
 use harness_core::event::ModelCallStarted;
 use harness_core::event::TextDelta;
@@ -86,7 +89,13 @@ fn events_round_trip_with_stable_tags() {
         (
             "agent_finished",
             json!({}),
-            Event::from(AgentFinished { agent, message: None, error: None, cancel_cause: None }),
+            Event::from(AgentFinished {
+                agent,
+                message: None,
+                error: None,
+                error_kind: None,
+                cancel_cause: None,
+            }),
         ),
         (
             "model_call_started",
@@ -150,8 +159,25 @@ fn events_round_trip_with_stable_tags() {
                 agent,
                 call: 1,
                 turn: Some(1),
+                attempt: None,
+                model: None,
                 stop: StopReason::EndTurn,
                 usage: harness_core::Usage::default(),
+            }),
+        ),
+        (
+            "model_attempt_discarded",
+            json!({"attempt": 2, "model": "m", "partial": true, "error_kind": "cancelled"}),
+            Event::from(ModelAttemptDiscarded {
+                agent,
+                call: 1,
+                turn: None,
+                attempt: 2,
+                model: "m".into(),
+                usage: harness_core::Usage::default(),
+                partial: true,
+                error: Some("cancelled".into()),
+                error_kind: Some(ErrorKind::Cancelled),
             }),
         ),
     ];
@@ -188,6 +214,39 @@ fn a_checkpoint_journaled_before_interrupts_loads_as_not_interrupted() {
     assert!(!loaded.interrupted);
     let saved = serde_json::to_value(Event::from(loaded)).unwrap();
     assert_eq!(saved, checkpoint, "a checkpoint that is not interrupted is written as before");
+}
+
+#[test]
+fn an_event_that_needs_a_missing_feature_loads_as_unknown_whatever_its_tag() {
+    let agent = harness_core::AgentId::new();
+    let known = json!({"event": "interrupted", "agent": agent, "note": true, "needs": ["later"]});
+    let new = json!({"event": "later", "agent": agent, "needs": ["later", "more"]});
+    for (event, needs) in [(known, vec!["later"]), (new, vec!["later", "more"])] {
+        let Event::Unknown(unknown) = serde_json::from_value(event.clone()).unwrap() else {
+            panic!("{event} was read as an event this build knows")
+        };
+        assert_eq!(unknown.needs(), needs);
+        assert_eq!(serde_json::to_value(Event::Unknown(unknown)).unwrap(), event);
+    }
+}
+
+#[test]
+fn an_event_that_needs_nothing_loads_as_before() {
+    let agent = harness_core::AgentId::new();
+    let known = json!({"event": "interrupted", "agent": agent, "note": true, "needs": []});
+    assert!(matches!(serde_json::from_value(known).unwrap(), Event::AgentInterrupted(_)));
+    let new = json!({"event": "later", "agent": agent});
+    let Event::Unknown(unknown) = serde_json::from_value(new).unwrap() else { panic!() };
+    assert!(unknown.needs().is_empty());
+}
+
+#[test]
+fn malformed_needs_are_an_error() {
+    for tag in ["interrupted", "later"] {
+        let event = json!({"event": tag, "agent": null, "needs": "later"});
+        let error = serde_json::from_value::<Event>(event).unwrap_err().to_string();
+        assert!(error.contains(tag) && error.contains("needs"), "{error}");
+    }
 }
 
 #[test]
@@ -246,6 +305,32 @@ fn roles_serialize_lowercase() {
 }
 
 #[test]
+fn a_finish_loads_whatever_kind_of_error_another_build_gave_it() {
+    let provider = ErrorKind::Provider;
+    for (kind, read) in [
+        (json!({"provider": "rate_limited"}), Some(provider(ProviderErrorKind::RateLimited))),
+        (json!("shut_down"), Some(ErrorKind::ShutDown)),
+        (json!({"provider": "later"}), Some(provider(ProviderErrorKind::Other))),
+        (json!("later"), Some(ErrorKind::Other)),
+        (json!({"later": {"a": 1}}), Some(ErrorKind::Other)),
+        (json!(null), None),
+    ] {
+        let mut event = json!({
+            "event": "agent_finished", "agent": harness_core::AgentId::new(), "message": null,
+            "error": "e", "error_kind": kind, "cancel_cause": null,
+        });
+        let Event::AgentFinished(finished) = serde_json::from_value(event.clone()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(finished.error_kind, read, "{kind}");
+        // Journaled before kinds were.
+        event.as_object_mut().unwrap().remove("error_kind");
+        let Event::AgentFinished(old) = serde_json::from_value(event).unwrap() else { panic!() };
+        assert_eq!(old.error_kind, None);
+    }
+}
+
+#[test]
 fn stop_reasons_round_trip() {
     for (stop, v) in [
         (StopReason::EndTurn, json!("end_turn")),
@@ -255,6 +340,7 @@ fn stop_reasons_round_trip() {
         (StopReason::StopSequence, json!("stop_sequence")),
         (StopReason::Refusal, json!("refusal")),
         (StopReason::Interrupted, json!("interrupted")),
+        (StopReason::ContextOverflow, json!("model_context_window_exceeded")),
         (StopReason::Other("weird".into()), json!("weird")),
     ] {
         assert_eq!(serde_json::to_value(&stop).unwrap(), v);
@@ -277,6 +363,7 @@ fn usage_total_input_counts_cached_tokens() {
         output_tokens: 100,
         cache_read_input_tokens: 10,
         cache_creation_input_tokens: 1000,
+        cache_creation_1h_input_tokens: 600,
     };
     assert_eq!(usage.total_input(), 1011);
 }
@@ -373,6 +460,7 @@ fn agent_finished_requires_its_message_and_cancel_cause() {
         agent,
         message: None,
         error: Some("the harness is shut down".into()),
+        error_kind: None,
         cancel_cause: Some(CancelCause::ShutDown),
     });
     let json = serde_json::to_value(&finished).unwrap();

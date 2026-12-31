@@ -57,15 +57,18 @@ pub(crate) use self::waiting::Asked;
 use self::waiting::Waiter;
 pub(crate) use self::waiting::Waiting;
 use crate::after::After;
+use crate::attempt::Replied;
 use crate::content::Content;
 use crate::content::Message;
 use crate::content::Role;
 use crate::depth::checked_content;
 use crate::error::Error;
+use crate::error::ErrorKind;
 use crate::error::Result;
 use crate::event::AgentSpawned;
 use crate::event::DeliveryDropped;
 use crate::event::DropReason;
+use crate::event::ModelAttemptDiscarded;
 use crate::event::ModelCallFailed;
 use crate::foreign;
 use crate::foreign::Guarded;
@@ -188,11 +191,12 @@ impl Live {
 struct Failure {
     error: Guarded<Error>,
     text: String,
+    kind: ErrorKind,
 }
 
 impl Failure {
     fn new(error: Error) -> Self {
-        Self { text: foreign::text(&error), error: Guarded::new(error) }
+        Self { text: foreign::text(&error), kind: error.kind(), error: Guarded::new(error) }
     }
 
     /// The same for an error that core made, which may be under the lock.
@@ -227,6 +231,15 @@ struct CallRun {
     lost: bool,
 }
 
+/// A model call.
+struct ModelCallRun {
+    /// Its number.
+    call: u64,
+    turn: Option<u32>,
+    /// Its attempts that replied.
+    replied: Vec<Replied>,
+}
+
 /// What a tool call returned: its content, and whether it is an error.
 type Answer = (Content, bool);
 
@@ -255,8 +268,8 @@ struct Inner {
     abandoned: Vec<(Ticket, Ticket, Failure)>,
     /// A write is in progress. While none is, none waits to be made.
     writing: bool,
-    /// The number and turn of each model call that has not completed or failed.
-    model_calls: HashMap<Ticket, (u64, Option<u32>)>,
+    /// Each model call that has not completed or failed.
+    model_calls: HashMap<Ticket, ModelCallRun>,
 
     scopes: Scopes,
     chains: HashMap<Ticket, ScopeId>,
@@ -398,6 +411,7 @@ impl Driver {
         // Nothing waits to be written.
         if !inner.writing {
             inner.forget_before(Ticket::MAX, &mut after);
+            inner.settle(&mut after);
         }
         drop(inner);
         after.run();
@@ -645,10 +659,28 @@ impl Driver {
     /// A model call starts: what [`ModelCallFailed`] will say of it if it does not complete.
     pub(crate) fn model_call_started(&self, op: Ticket, call: u64, turn: Option<u32>) {
         self.with(|inner, after| {
-            inner.model_calls.insert(op, (call, turn));
+            inner.model_calls.insert(op, ModelCallRun { call, turn, replied: Vec::new() });
             let started = crate::event::ModelCallStarted { agent: inner.id, call, turn };
             inner.emit(started, after);
         });
+    }
+
+    /// An attempt of a model call replied. Unless the call completes with that, it is discarded
+    /// once the call ends, or now if it has.
+    pub(crate) fn attempt_replied(self: &Arc<Self>, replied: Replied) {
+        let late = self.with(|inner, _| {
+            let mut runs = inner.model_calls.values_mut();
+            match runs.find(|run| run.call == replied.attempt.call) {
+                Some(run) => {
+                    run.replied.push(replied);
+                    None
+                }
+                None => Some(replied),
+            }
+        });
+        if let Some(replied) = late {
+            self.attempt_discarded(replied.discarded());
+        }
     }
 
     /// Send subscribers `event`, which is of this agent. False, sending nothing, once it is
@@ -1036,9 +1068,20 @@ impl Inner {
     fn forget(&mut self, op: Ticket, error: &Failure, after: &mut After) {
         self.given.remove(&op);
         self.cut.remove(&op);
-        if let Some((call, turn)) = self.model_calls.remove(&op) {
+        if let Some(ModelCallRun { call, turn, replied }) = self.model_calls.remove(&op) {
             self.model_call_failed(call, turn, error, after);
+            for replied in replied {
+                self.discard(replied.discarded());
+            }
         }
+    }
+
+    /// Have the kernel, once it is given what it is owed, ask for `attempt` to be written.
+    fn discard(&mut self, attempt: ModelAttemptDiscarded) {
+        self.ticket += 1;
+        let op = self.ticket;
+        self.given.insert(op, VecDeque::from([Body::Attempt(attempt)]));
+        self.owed.push_back(Input::Record { op });
     }
 
     /// `error`, the answer to what `asked` made, as core reports it.
@@ -1129,7 +1172,8 @@ impl Inner {
 
     /// The model calls that have not completed failed with `error`.
     fn fail_model_calls(&mut self, error: &Failure, after: &mut After) {
-        let mut calls: Vec<_> = self.model_calls.drain().map(|(_, call)| call).collect();
+        let runs = self.model_calls.drain();
+        let mut calls: Vec<_> = runs.map(|(_, run)| (run.call, run.turn)).collect();
         calls.sort_unstable();
         for (call, turn) in calls {
             self.model_call_failed(call, turn, error, after);

@@ -240,8 +240,9 @@ impl AgentHandle {
     }
 
     /// What the agent's model calls have used since it was spawned or resumed: every call through
-    /// its session that returned a reply, appended or sampled, once, and every reply made elsewhere
-    /// that [`append_reply`](crate::Session::append_reply) counts. Not its sub-agents' calls, which
+    /// its session that returned a reply, appended or sampled, once, every attempt that was
+    /// [discarded](crate::event::ModelAttemptDiscarded), and every reply made elsewhere that
+    /// [`append_reply`](crate::Session::append_reply) counts. Not its sub-agents' calls, which
     /// [`usage_with_descendants`](Self::usage_with_descendants) adds. Once [`join`](Self::join)
     /// has returned, the total.
     pub fn usage(&self) -> AgentUsage {

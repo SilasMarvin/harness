@@ -18,7 +18,7 @@ The types first, then the words the docs use for what they do.
 | `Tool` | Something the model can call, over Rust types from which its input and output schemas are derived. A call returns a `ToolValue` (JSON, a content block such as an image, or a list of them), or a `ToolError`. |
 | `DynTool` | A tool over JSON values, which agents hold; every `Tool` is one. Implemented directly by tools whose schemas are known only at run time. |
 | Middleware | A layer around one of four operations: spawning an agent, updating its history before a model call, calling the model, or calling a tool. |
-| `Journal` | Durable storage of each agent's durable events, from which agents are resumed. `harness-journal-jsonl` keeps one file that one process holds at a time; `harness-journal-sqlite` keeps a database several processes can share and [consumers](./journal-consumers.md) can follow. |
+| `Journal` | Durable storage of each agent's durable events, from which agents are resumed. `harness-journal-jsonl` keeps one file that one process holds at a time; `harness-journal-sqlite` keeps a database several processes can share and [consumers](./journal-consumers.md) can follow; `harness-journal-postgres` keeps its tables in a PostgreSQL database that processes on several machines can share. |
 | `Executor` | What runs the runtime's tasks and times its waits: `TokioExecutor`, unless `HarnessBuilder::executor` chose another. `harness-sim` has one that decides the order of everything and keeps a clock of its own. |
 | `Delivery`, inbox | A delivery is what `send`, `request` and `reply` put in an agent's inbox. Inboxes are in memory and not journaled; a policy turns a delivery into a history message. |
 | `Endpoint`, `InboxReservation` | An endpoint is an inbox with an id but no agent, for code such as `main`. A reservation holds an inbox and its id for an agent not yet spawned. |
@@ -67,7 +67,7 @@ flowchart LR
     end
     provider["Model APIs<br/>harness-anthropic, harness-openai"]
     tools["Tools<br/>harness-tools or your own"]
-    journal[("Journal<br/>harness-journal-jsonl,<br/>harness-journal-sqlite, or your own")]
+    journal[("Journal<br/>harness-journal-jsonl,<br/>harness-journal-sqlite,<br/>harness-journal-postgres, or your own")]
     subscribers["Subscribers<br/>logs, UI, metrics"]
     user -- "spawn(agent)" --> spawn
     user -- "send, join, cancel" --> agents
@@ -108,7 +108,7 @@ flowchart LR
         codemode["harness-codemode<br/>CodeTool; embeds guest.wasm,<br/>built from its guest/"]
         skills["harness-skills<br/>Skills: read_skill"]
         mw["harness-middleware<br/>Budget, TurnLimit, TurnWarning, Retry,<br/>Summarize, LowerBlocks, SchemaValidation"]
-        journals["harness-journal-jsonl, harness-journal-sqlite<br/>Journals"]
+        journals["harness-journal-jsonl, harness-journal-sqlite,<br/>harness-journal-postgres<br/>Journals"]
     end
     testing["harness-testing<br/>scripted provider, memory journal,<br/>test tools and helpers"]
     sim["harness-sim<br/>simulated executor, journal and<br/>faults; checks the guarantees"]
@@ -199,12 +199,13 @@ cannot await. To hand out an agent's id before it exists, spawn it into an `Inbo
 
 ## After a crash
 
-The program resumes each agent it wants back with `Harness::resume(id, agent)`, and its policy
-runs again on its journaled history. Both journals' locks die with the process. A resume is
-journaled only if the agent has no record newer than the ones it read; otherwise it fails with
-`StaleResume` and journals nothing, and resuming again reads the newer ones. So of several programs
-sharing a journal that resume one agent from the same records, one does. A resume whose write fails
-otherwise may leave the agent open, and can be made again. Then:
+The program resumes each agent it wants back with `Harness::resume(id, agent)`, and its policy runs
+again on its journaled history. The JSONL and SQLite journals' locks die with the process; the
+PostgreSQL journal has none, and lets the newest resume take the agent. A resume is journaled only
+if the agent has no record newer than the ones it read; otherwise it fails with `StaleResume` and
+journals nothing, and resuming again reads the newer ones. So of several programs sharing a journal
+that resume one agent from the same records, one does. A resume whose write fails otherwise may
+leave the agent open, and can be made again. Then:
 
 - **A tool call may have run.** A call whose result was not journaled, and that its tool cannot
   recover (`Tool::recover`), is answered on resume with `unknown outcome: the process stopped while

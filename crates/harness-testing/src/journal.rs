@@ -157,6 +157,7 @@ mod tests {
             agent,
             message: None,
             error: None,
+            error_kind: None,
             cancel_cause: None,
         }));
         let delta = Arc::new(Event::from(harness_core::event::TextDelta {

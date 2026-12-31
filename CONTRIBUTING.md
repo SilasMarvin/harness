@@ -17,6 +17,7 @@ mise run check    # cargo check for the workspace
 mise run test     # cargo test for the workspace, then the doctests
 mise run lint     # rustfmt --check, clippy and rustdoc, warnings denied
 mise run ci       # lint, test, and the code mode tests that need tsc on the PATH
+mise run postgres # test the PostgreSQL journal against a throwaway container
 mise run prove    # translate harness-kernel to Lean and check the proofs about it
 ```
 
@@ -32,6 +33,12 @@ or takes one as a parameter.
 After a change to how a journal opens, writes or syncs its files, also run `mise run power-loss`. It
 works out what a power loss could leave of the files after each system call and opens that. It needs
 `strace`, so Linux, and is not part of `ci`.
+
+After a change to `crates/harness-journal-postgres`, run `mise run postgres`. It starts a PostgreSQL
+container on a free local port, runs the tests that need a server, which `mise run ci` skips, and
+removes the container. It needs Docker, unless `HARNESS_POSTGRES_URL` names a database to use
+instead, as a role that may create schemas and databases. `HARNESS_POSTGRES_IMAGE` chooses another
+image than `postgres:18`.
 
 ## The proofs
 

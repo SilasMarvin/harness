@@ -26,6 +26,9 @@ pub enum StopReason {
     StopSequence,
     /// The model declined to answer.
     Refusal,
+    /// The reply was cut off because the context window was full.
+    #[serde(rename = "model_context_window_exceeded")]
+    ContextOverflow,
     /// The provider paused a long-running turn; calling the model again with the paused message
     /// in history resumes it.
     Pause,
@@ -79,6 +82,7 @@ impl StopReason {
             StopReason::MaxTokens => "max_tokens",
             StopReason::StopSequence => "stop_sequence",
             StopReason::Refusal => "refusal",
+            StopReason::ContextOverflow => "model_context_window_exceeded",
             StopReason::Pause => "pause",
             StopReason::Interrupted => "interrupted",
             StopReason::Other(s) => s,
@@ -119,13 +123,17 @@ pub enum Delta {
 pub enum ProviderEvent {
     /// Streaming progress.
     Delta(Delta),
+    /// What the call has used so far, in place of any earlier report. An attempt that fails or is
+    /// stopped is recorded as having used what this last said, so report it as soon as the API
+    /// does.
+    Usage(Usage),
     /// The complete reply.
     Done {
         /// The reply's blocks.
         content: crate::content::Content,
         /// Why the model stopped.
         stop: StopReason,
-        /// Tokens the call used.
+        /// Tokens the call used, in place of any [`Usage`](Self::Usage) reported before.
         usage: Usage,
     },
     /// The call failed.
@@ -133,7 +141,7 @@ pub enum ProviderEvent {
 }
 
 /// What went wrong in a [`ProviderError`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderErrorKind {
     /// Too many requests.
@@ -144,6 +152,8 @@ pub enum ProviderErrorKind {
     Auth,
     /// The provider rejected the request as malformed.
     InvalidRequest,
+    /// The request does not fit the model's context window. A shorter history may.
+    ContextOverflow,
     /// The provider failed internally.
     Server,
     /// The connection failed.
@@ -152,46 +162,109 @@ pub enum ProviderErrorKind {
     Stream,
     /// The request or response holds something the provider cannot represent.
     Unsupported,
-    /// Anything else.
+    /// Anything else. A kind that a later build journaled reads as this too.
+    #[serde(other)]
     Other,
 }
 
-/// A failed model call.
-#[derive(Clone, Debug)]
+impl ProviderErrorKind {
+    /// Whether an identical request may succeed later: it is [`RateLimited`](Self::RateLimited),
+    /// [`Overloaded`](Self::Overloaded), [`Server`](Self::Server) or
+    /// [`Transport`](Self::Transport).
+    pub fn is_retryable(self) -> bool {
+        matches!(self, Self::RateLimited | Self::Overloaded | Self::Server | Self::Transport)
+    }
+}
+
+/// A failed model call. Its text ([`Display`](std::fmt::Display), and `Debug`) leaves out
+/// [`detail`](Self::detail), which may quote the conversation: the text of the error an agent
+/// finishes with is journaled.
+#[derive(Clone)]
 pub struct ProviderError {
     /// What went wrong.
     pub kind: ProviderErrorKind,
     /// HTTP status of the failed response, when there was one.
     pub status: Option<u16>,
-    /// Human-readable detail.
+    /// What happened, in the words of the provider implementation. It becomes part of the error's
+    /// text, so what the API sent belongs in [`detail`](Self::with_detail) instead.
     pub message: String,
     /// How long the provider asked to wait before another attempt, if it said. An earlier attempt
     /// is likely to fail the same way. It does not make the error
     /// [retryable](Self::is_retryable).
     pub retry_after: Option<std::time::Duration>,
+    sent: Option<Box<Sent>>,
+}
+
+/// What the API sent with an error.
+#[derive(Clone, Default)]
+struct Sent {
+    code: Option<String>,
+    request_id: Option<String>,
+    detail: Option<String>,
 }
 
 impl ProviderError {
-    /// Response bodies embedded in messages are cut to this many bytes.
-    pub const MAX_BODY_LEN: usize = 2000;
+    /// [`detail`](Self::detail) is cut to this many bytes.
+    pub const MAX_DETAIL_LEN: usize = 2000;
 
     /// An error of `kind`.
     pub fn new(kind: ProviderErrorKind, message: impl Into<String>) -> Self {
-        Self { kind, status: None, message: message.into(), retry_after: None }
+        Self { kind, status: None, message: message.into(), retry_after: None, sent: None }
     }
 
-    /// Whether an identical request may succeed later: the kind is
-    /// [`RateLimited`](ProviderErrorKind::RateLimited),
-    /// [`Overloaded`](ProviderErrorKind::Overloaded), [`Server`](ProviderErrorKind::Server) or
-    /// [`Transport`](ProviderErrorKind::Transport).
+    /// Whether an identical request may succeed later, which its
+    /// [kind](ProviderErrorKind::is_retryable) says.
     pub fn is_retryable(&self) -> bool {
-        matches!(
-            self.kind,
-            ProviderErrorKind::RateLimited
-                | ProviderErrorKind::Overloaded
-                | ProviderErrorKind::Server
-                | ProviderErrorKind::Transport
-        )
+        self.kind.is_retryable()
+    }
+
+    /// What the API sent with the error, such as the body of the response. It may quote the
+    /// request, so the error's text and the journal leave it out; log it only where the
+    /// conversation may go.
+    pub fn detail(&self) -> Option<&str> {
+        self.sent.as_ref()?.detail.as_deref()
+    }
+
+    /// The API's own name for the error, such as `invalid_request_error`.
+    pub fn code(&self) -> Option<&str> {
+        self.sent.as_ref()?.code.as_deref()
+    }
+
+    /// The API's id for the request, which its support can look up.
+    pub fn request_id(&self) -> Option<&str> {
+        self.sent.as_ref()?.request_id.as_deref()
+    }
+
+    fn sent(&mut self) -> &mut Sent {
+        self.sent.get_or_insert_default()
+    }
+
+    /// The same error with `detail`, cut to [`MAX_DETAIL_LEN`](Self::MAX_DETAIL_LEN). Blank text
+    /// changes nothing.
+    pub fn with_detail(mut self, detail: &str) -> Self {
+        let detail = detail.trim();
+        if !detail.is_empty() {
+            self.sent().detail = Some(truncate(detail, Self::MAX_DETAIL_LEN));
+        }
+        self
+    }
+
+    /// The same error with the API's `code` for it, unless that is something other than a name: up
+    /// to 128 ASCII letters, digits, `_`, `-`, `.` and `:`.
+    pub fn with_code(mut self, code: &str) -> Self {
+        if is_name(code) {
+            self.sent().code = Some(code.into());
+        }
+        self
+    }
+
+    /// The same error with the API's `id` for the request, under the same condition as
+    /// [`with_code`](Self::with_code).
+    pub fn with_request_id(mut self, id: &str) -> Self {
+        if is_name(id) {
+            self.sent().request_id = Some(id.into());
+        }
+        self
     }
 
     /// An [`Unsupported`](ProviderErrorKind::Unsupported) error.
@@ -209,8 +282,8 @@ impl ProviderError {
         Self::new(ProviderErrorKind::Transport, message)
     }
 
-    /// A non-success HTTP response, classified by status. `body` is truncated to
-    /// [`MAX_BODY_LEN`](Self::MAX_BODY_LEN).
+    /// A non-success HTTP response, classified by status, with `body` as its
+    /// [`detail`](Self::detail).
     pub fn http(status: u16, body: &str) -> Self {
         let kind = match status {
             429 => ProviderErrorKind::RateLimited,
@@ -220,8 +293,7 @@ impl ProviderError {
             500..=599 => ProviderErrorKind::Server,
             _ => ProviderErrorKind::Other,
         };
-        let message = format!("http {status}: {}", truncate(body.trim(), Self::MAX_BODY_LEN));
-        Self { status: Some(status), ..Self::new(kind, message) }
+        Self { status: Some(status), ..Self::new(kind, format!("http {status}")) }.with_detail(body)
     }
 
     /// The same error reclassified as `kind`.
@@ -236,11 +308,37 @@ impl std::fmt::Display for ProviderError {
         if self.is_retryable() {
             f.write_str(" (retryable)")?;
         }
-        write!(f, ": {}", self.message)
+        write!(f, ": {}", self.message)?;
+        match (self.code(), self.request_id()) {
+            (Some(code), Some(id)) => write!(f, " ({code}, request {id})"),
+            (Some(code), None) => write!(f, " ({code})"),
+            (None, Some(id)) => write!(f, " (request {id})"),
+            (None, None) => Ok(()),
+        }
+    }
+}
+
+impl std::fmt::Debug for ProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let detail = self.detail().map(|detail| format!("<{} bytes>", detail.len()));
+        f.debug_struct("ProviderError")
+            .field("kind", &self.kind)
+            .field("status", &self.status)
+            .field("message", &self.message)
+            .field("code", &self.code())
+            .field("request_id", &self.request_id())
+            .field("retry_after", &self.retry_after)
+            .field("detail", &detail)
+            .finish()
     }
 }
 
 impl std::error::Error for ProviderError {}
+
+fn is_name(text: &str) -> bool {
+    let named = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':');
+    (1..=128).contains(&text.len()) && text.bytes().all(named)
+}
 
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
@@ -265,6 +363,15 @@ pub struct Usage {
     pub cache_read_input_tokens: u64,
     /// Input tokens written to the prompt cache.
     pub cache_creation_input_tokens: u64,
+    /// How many of `cache_creation_input_tokens` were written to be kept for an hour, which a
+    /// provider may charge more for than its default. 0 if the provider does not say.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_creation_1h_input_tokens: u64,
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes a reference")]
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 impl Usage {
@@ -287,20 +394,40 @@ impl Usage {
 pub struct AgentUsage {
     /// Model calls that returned a reply.
     pub model_calls: u64,
-    /// Their token counts, summed field by field, each saturating at `u64::MAX`.
+    /// The token counts of those calls and of the attempts recorded as
+    /// [discarded](crate::event::ModelAttemptDiscarded), summed field by field, each saturating at
+    /// `u64::MAX`.
     pub tokens: Usage,
+    /// Attempts that ended before the provider had said all they used. `tokens` is what was used
+    /// if this is 0, and otherwise the least that was.
+    #[serde(default)]
+    pub partial_attempts: u64,
 }
 
 impl AgentUsage {
-    pub(crate) fn add(&mut self, usage: Usage) {
-        let tokens = &mut self.tokens;
+    /// Count a model call that returned a reply.
+    pub(crate) fn add_call(&mut self, usage: Usage) {
         self.model_calls = self.model_calls.saturating_add(1);
+        self.add_tokens(usage);
+    }
+
+    /// Count an attempt that was discarded.
+    pub(crate) fn add_attempt(&mut self, usage: Usage, partial: bool) {
+        self.partial_attempts = self.partial_attempts.saturating_add(u64::from(partial));
+        self.add_tokens(usage);
+    }
+
+    fn add_tokens(&mut self, usage: Usage) {
+        let tokens = &mut self.tokens;
         tokens.input_tokens = tokens.input_tokens.saturating_add(usage.input_tokens);
         tokens.output_tokens = tokens.output_tokens.saturating_add(usage.output_tokens);
         tokens.cache_read_input_tokens =
             tokens.cache_read_input_tokens.saturating_add(usage.cache_read_input_tokens);
         tokens.cache_creation_input_tokens =
             tokens.cache_creation_input_tokens.saturating_add(usage.cache_creation_input_tokens);
+        tokens.cache_creation_1h_input_tokens = tokens
+            .cache_creation_1h_input_tokens
+            .saturating_add(usage.cache_creation_1h_input_tokens);
     }
 }
 
@@ -327,12 +454,12 @@ impl UsageMeter {
         Self { own: zero(), with_descendants: zero(), ancestors }
     }
 
-    /// Count one model call that used `usage`.
-    pub(crate) fn add(&self, usage: Usage) {
-        self.own.lock().add(usage);
-        self.with_descendants.lock().add(usage);
+    /// Count what `add` adds.
+    pub(crate) fn count(&self, add: impl Fn(&mut AgentUsage)) {
+        add(&mut self.own.lock());
+        add(&mut self.with_descendants.lock());
         for ancestor in self.ancestors.iter().filter_map(Weak::upgrade) {
-            ancestor.with_descendants.lock().add(usage);
+            add(&mut ancestor.with_descendants.lock());
         }
     }
 
@@ -499,6 +626,31 @@ mod tests {
 
     fn round_trip(stop: &StopReason) -> StopReason {
         serde_json::from_str(&serde_json::to_string(stop).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn an_errors_text_leaves_out_its_detail() {
+        let error = ProviderError::http(400, " the prompt \n")
+            .with_code("invalid_request_error")
+            .with_request_id("req_1");
+        assert_eq!(error.detail(), Some("the prompt"));
+        let shown = "InvalidRequest: http 400 (invalid_request_error, request req_1)";
+        assert_eq!(error.to_string(), shown);
+        assert!(!format!("{error:?}").contains("prompt"), "{error:?}");
+        assert_eq!(ProviderError::http(400, " \n").detail(), None);
+        let long = "é".repeat(ProviderError::MAX_DETAIL_LEN);
+        let error = ProviderError::http(400, &long);
+        let kept = error.detail().unwrap().strip_suffix('…').unwrap();
+        assert!(kept.len() <= ProviderError::MAX_DETAIL_LEN && long.starts_with(kept));
+    }
+
+    #[test]
+    fn a_code_that_is_not_a_name_is_left_out() {
+        for not_a_name in ["", "the prompt", "a\nb", "é", &"x".repeat(129)] {
+            let error =
+                ProviderError::stream("s").with_code(not_a_name).with_request_id(not_a_name);
+            assert_eq!((error.code(), error.request_id()), (None, None), "{not_a_name:?}");
+        }
     }
 
     #[test]

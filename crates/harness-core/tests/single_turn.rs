@@ -107,7 +107,7 @@ async fn the_handle_sums_the_agents_model_calls() {
         input_tokens,
         output_tokens,
         cache_read_input_tokens,
-        cache_creation_input_tokens: 0,
+        ..Default::default()
     };
     let provider = Arc::new(ScriptedProvider::new(vec![
         Step::tool_use("c1", "echo", serde_json::json!({"text": "hi"})).usage(usage(10, 2, 0)),
@@ -118,7 +118,8 @@ async fn the_handle_sums_the_agents_model_calls() {
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
 
-    let expected = harness_core::AgentUsage { model_calls: 2, tokens: usage(15, 3, 7) };
+    let expected =
+        harness_core::AgentUsage { model_calls: 2, tokens: usage(15, 3, 7), partial_attempts: 0 };
     assert_eq!(handle.usage(), expected);
     harness.shutdown().await;
 }

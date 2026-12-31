@@ -24,6 +24,7 @@ use harness_core::event::ContextCheckpoint;
 use harness_core::event::Custom;
 use harness_core::event::Lagged;
 use harness_core::event::MessageAppended;
+use harness_core::event::ModelAttemptDiscarded;
 use harness_core::event::ModelCallCompleted;
 use harness_core::event::TextDelta;
 use serde_json::Value;
@@ -42,6 +43,13 @@ pub trait JournalStore: Send + Sync {
 
     /// Whether several journals may be open on this storage at once. `false` by default.
     fn shared(&self) -> bool {
+        false
+    }
+
+    /// Whether, of the journals open on this storage at once, a resume through one takes an agent
+    /// from the one that runs it, which can then no longer finish it. `false` by default: a journal
+    /// refuses to resume an agent that another one runs.
+    fn resume_takes_over(&self) -> bool {
         false
     }
 }
@@ -140,7 +148,7 @@ fn spawned_after(agent: AgentId, resumed: bool, after: Option<u64>) -> Arc<Event
 }
 
 fn finished(agent: AgentId) -> Arc<Event> {
-    event(AgentFinished { agent, message: None, error: None, cancel_cause: None })
+    event(AgentFinished { agent, message: None, error: None, error_kind: None, cancel_cause: None })
 }
 
 fn note(agent: AgentId, data: Value) -> Arc<Event> {
@@ -218,6 +226,7 @@ async fn empty<S: JournalStore>(store: &S) {
 fn every_event(agent: AgentId) -> Vec<Arc<Event>> {
     let usage = Usage { input_tokens: u64::MAX, output_tokens: 1, ..Usage::default() };
     let unknown = json!({"event": "conformance_gone", "agent": agent, "x": {"y": [1, null]}});
+    let needy = json!({"event": "conformance_gone", "agent": agent, "needs": ["conformance_gone"]});
     let unknown_block = json!({
         "event": "message_appended", "agent": agent,
         "message": {"role": "user", "content": [{"type": "conformance_gone", "x": [1]}]},
@@ -237,19 +246,40 @@ fn every_event(agent: AgentId) -> Vec<Arc<Event>> {
             stop: Some(StopReason::EndTurn),
             counted: false,
         }),
-        event(ModelCallCompleted { agent, call: 1, turn: None, stop: StopReason::EndTurn, usage }),
+        event(ModelCallCompleted {
+            agent,
+            call: 1,
+            turn: None,
+            attempt: Some(2),
+            model: Some("model".into()),
+            stop: StopReason::EndTurn,
+            usage,
+        }),
+        event(ModelAttemptDiscarded {
+            agent,
+            call: 1,
+            turn: None,
+            attempt: 1,
+            model: "model".into(),
+            usage,
+            partial: true,
+            error: Some("boom".into()),
+            error_kind: None,
+        }),
         event(AgentInterrupted { agent, note: true }),
         note(agent, json!({"\0": [i64::MIN, u64::MAX, 0.1 + 0.2, 5e-324, 1.7976931348623157e308]})),
         // As deep as an event may nest.
         note(agent, nested(255)),
         note(agent, json!("x".repeat(2 << 20))),
         Arc::new(serde_json::from_value(unknown).unwrap()),
+        Arc::new(serde_json::from_value(needy).unwrap()),
         Arc::new(serde_json::from_value(unknown_block).unwrap()),
         checkpoint(agent, 1),
         event(AgentFinished {
             agent,
             message: Some(Arc::new(Message::assistant("done"))),
             error: Some("boom".into()),
+            error_kind: None,
             cancel_cause: None,
         }),
     ]
@@ -465,6 +495,11 @@ async fn resume_and_finish<S: JournalStore>(store: &S) {
             (Ok(()), Ok(())) => vec![resumed(agent, read), finished(agent)],
             // A journal may refuse a resume of an agent that is still running.
             (Ok(()), Err(Error::StaleResume(_) | Error::Journal(_))) => vec![finished(agent)],
+            // One where the resume takes the agent from the journal that ran it refuses that
+            // journal's finish.
+            (Err(Error::Journal(_)), Ok(())) if store.resume_takes_over() => {
+                vec![resumed(agent, read)]
+            }
             other => panic!("an agent that finishes while it is resumed: {other:?}"),
         };
         let expected: Vec<_> = started.into_iter().chain(end).collect();

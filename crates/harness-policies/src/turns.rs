@@ -205,9 +205,10 @@ pub enum Action {
 fn action(stop: &StopReason, used_tools: bool) -> Result<Action> {
     match stop {
         StopReason::Interrupted => Err(Error::Interrupted),
-        StopReason::MaxTokens | StopReason::Refusal | StopReason::Other(_) => {
-            Err(Error::UnexpectedStop(stop.clone()))
-        }
+        StopReason::MaxTokens
+        | StopReason::Refusal
+        | StopReason::ContextOverflow
+        | StopReason::Other(_) => Err(Error::UnexpectedStop(stop.clone())),
         _ if used_tools => Ok(Action::Continue),
         StopReason::Pause => Ok(Action::Continue),
         StopReason::ToolUse => Err(Error::UnexpectedStop(stop.clone())),

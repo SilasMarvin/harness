@@ -558,7 +558,10 @@ async fn a_summarys_tokens_are_in_the_journals_usage() {
     handle.join().await.unwrap();
     h.shutdown().await;
     assert_eq!(provider.calls(), 1);
-    assert_eq!(harness_core::usage(journal.records()), AgentUsage { model_calls: 1, tokens: used });
+    assert_eq!(
+        harness_core::usage(journal.records()),
+        AgentUsage { model_calls: 1, tokens: used, partial_attempts: 0 }
+    );
 }
 
 struct TriggerCheck {

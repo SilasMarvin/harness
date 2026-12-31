@@ -682,7 +682,7 @@ async fn assembler_streams_reasoning_and_puts_thinking_first() {
         match ev {
             ProviderEvent::Delta(Delta::Thinking(t)) => thinking_deltas.push(t),
             ProviderEvent::Delta(Delta::Text(t)) => text_deltas.push(t),
-            ProviderEvent::Delta(Delta::ToolInput { .. }) => {}
+            ProviderEvent::Delta(Delta::ToolInput { .. }) | ProviderEvent::Usage(_) => {}
             ProviderEvent::Done { content, stop, .. } => done = Some((content, stop)),
             ProviderEvent::Error(e) => panic!("unexpected error: {e}"),
         }
@@ -954,8 +954,8 @@ async fn http_error_includes_status_and_response_body() {
     assert_eq!(err.kind, ProviderErrorKind::RateLimited);
     assert_eq!(err.status, Some(429));
     assert!(err.is_retryable());
-    assert!(err.message.contains("slow down"), "{err}");
-    assert!(!err.message.contains("\"messages\""), "request body leaked into: {err}");
+    assert!(err.detail().unwrap().contains("slow down"), "{err}");
+    assert!(!err.detail().unwrap().contains("\"messages\""), "the request is in {err}");
 }
 
 async fn assemble_result(
@@ -1019,7 +1019,8 @@ async fn assembler_classifies_in_stream_errors() {
         let chunk = format!(r#"{{"error":{error}}}"#);
         let err = assemble_result(vec![sse(&chunk)]).await.unwrap_err();
         assert_eq!(err.kind, expected, "{error}");
-        assert!(err.message.contains(error), "{err} must carry {error}");
+        assert_eq!(err.detail(), Some(error));
+        assert_eq!(err.message, "in-stream error");
     }
 }
 
@@ -1082,7 +1083,7 @@ async fn assembler_keeps_refusal_text_and_stops_with_refusal() {
     while let Some(ev) = s.next().await {
         match ev {
             ProviderEvent::Delta(Delta::Text(t)) => deltas.push_str(&t),
-            ProviderEvent::Delta(Delta::ToolInput { .. }) => {}
+            ProviderEvent::Delta(Delta::ToolInput { .. }) | ProviderEvent::Usage(_) => {}
             ProviderEvent::Delta(Delta::Thinking(t)) => panic!("unexpected thinking: {t}"),
             ProviderEvent::Done { content, stop, .. } => done = Some((content, stop)),
             ProviderEvent::Error(e) => panic!("unexpected error: {e}"),
@@ -1103,7 +1104,7 @@ async fn assemble_result_from(
         match ev {
             ProviderEvent::Done { stop, .. } => return Ok(stop),
             ProviderEvent::Error(e) => return Err(e),
-            ProviderEvent::Delta(_) => {}
+            ProviderEvent::Delta(_) | ProviderEvent::Usage(_) => {}
         }
     }
     panic!("stream ended without Done or Error");
@@ -1132,7 +1133,7 @@ async fn assembled_tool_input(
                 return Ok(tu.input.clone());
             }
             ProviderEvent::Error(e) => return Err(e),
-            ProviderEvent::Delta(_) => {}
+            ProviderEvent::Delta(_) | ProviderEvent::Usage(_) => {}
         }
     }
     panic!("stream ended without Done or Error");
@@ -1347,11 +1348,13 @@ fn an_exhausted_balance_and_an_overloaded_model_are_told_from_their_status() {
         (429, json!({"code": null, "type": "insufficient_quota"}), "Other"),
         (503, json!({"code": "server_is_overloaded"}), "Overloaded"),
         (503, json!({}), "Server"),
-        (400, json!({"code": "context_length_exceeded"}), "InvalidRequest"),
+        (400, json!({"code": "context_length_exceeded"}), "ContextOverflow"),
     ] {
         let body = json!({"error": error}).to_string();
         let err = crate::classify(harness_core::ProviderError::http(status, &body), &body);
         assert_eq!(format!("{:?}", err.kind), kind, "{status} {body}");
+        let code = error["code"].as_str().or(error["type"].as_str());
+        assert_eq!(err.code(), code, "{body}");
     }
     let err = crate::classify(harness_core::ProviderError::http(502, "<html>"), "<html>");
     assert_eq!(err.kind, ProviderErrorKind::Server);

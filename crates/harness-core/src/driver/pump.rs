@@ -44,6 +44,7 @@ use crate::depth::tool_value_fits;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
+use crate::event::ModelAttemptDiscarded;
 use crate::event::ToolCallOrigin;
 use crate::event::ToolCallStarted;
 use crate::foreign;
@@ -219,6 +220,19 @@ impl Driver {
         let recorded = self.ask(Asked::Record, vec![body], |op, _| Input::Record { op });
         start_pump(self);
         Ok(recorded)
+    }
+
+    /// Journal what an attempt that was discarded used, unless the agent has finished. Nothing
+    /// waits for it.
+    pub(crate) fn attempt_discarded(self: &Arc<Self>, attempt: ModelAttemptDiscarded) {
+        let test = self.inner.lock().test;
+        let Ok(_running) = test.then(|| self.rt.enter()).transpose() else { return };
+        self.with(|inner, after| {
+            inner.hear(after);
+            inner.discard(attempt);
+            inner.settle(after);
+        });
+        start_pump(self);
     }
 
     /// Run `task` as one the runtime waits for when it shuts down.

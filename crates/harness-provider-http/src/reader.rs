@@ -1,6 +1,7 @@
 use harness_core::Delta;
 use harness_core::ProviderError;
 use harness_core::ProviderEvent;
+use harness_core::Usage;
 
 /// The most bytes one server-sent event may hold.
 const MAX_EVENT: usize = 16 << 20;
@@ -19,6 +20,12 @@ pub trait Reply: Send + 'static {
         data: &str,
         deltas: &mut Vec<Delta>,
     ) -> Result<Option<ProviderEvent>, ProviderError>;
+
+    /// What the events read so far say the call used; `None` if they say nothing. Core records it
+    /// for a call that fails or is stopped before its reply is complete.
+    fn usage(&self) -> Option<Usage> {
+        None
+    }
 }
 
 /// Reads a [`Reply`] from the bytes of a response body, with no IO of its own. How the bytes are
@@ -32,7 +39,9 @@ pub struct Reader<R> {
     room: usize,
     /// `None` once the last event was returned.
     reply: Option<R>,
-    /// The body's first [`ProviderError::MAX_BODY_LEN`] bytes, until an event was read.
+    /// The usage last returned.
+    usage: Option<Usage>,
+    /// The body's first [`ProviderError::MAX_DETAIL_LEN`] bytes, until an event was read.
     start: Option<Vec<u8>>,
 }
 
@@ -40,7 +49,7 @@ impl<R: Reply> Reader<R> {
     /// A reader of the body from its first byte.
     pub fn new(reply: R) -> Self {
         let events = EventSplitter::new(MAX_EVENT);
-        Self { events, room: MAX_REPLY, reply: Some(reply), start: Some(Vec::new()) }
+        Self { events, room: MAX_REPLY, reply: Some(reply), usage: None, start: Some(Vec::new()) }
     }
 
     pub(crate) fn is_finished(&self) -> bool {
@@ -54,7 +63,7 @@ impl<R: Reply> Reader<R> {
         let mut out = Vec::new();
         let mut deltas = Vec::new();
         if let Some(start) = &mut self.start {
-            let more = bytes.len().min(ProviderError::MAX_BODY_LEN - start.len());
+            let more = bytes.len().min(ProviderError::MAX_DETAIL_LEN - start.len());
             start.extend_from_slice(&bytes[..more]);
         }
         while let Some(reply) = &mut self.reply {
@@ -73,6 +82,13 @@ impl<R: Reply> Reader<R> {
                 Err(e) => Err(e),
             };
             out.extend(deltas.drain(..).map(ProviderEvent::Delta));
+            // A `Done` says itself what the call used.
+            if !matches!(last, Ok(Some(ProviderEvent::Done { .. })))
+                && let Some(usage) = reply.usage()
+                && self.usage.replace(usage) != Some(usage)
+            {
+                out.push(ProviderEvent::Usage(usage));
+            }
             if let Some(last) = last.unwrap_or_else(|e| Some(ProviderEvent::Error(e))) {
                 out.push(last);
                 self.reply = None;
@@ -83,16 +99,16 @@ impl<R: Reply> Reader<R> {
 
     /// The body ended. Returns a retryable
     /// [`Transport`](harness_core::ProviderErrorKind::Transport) error, unless the last event
-    /// was already returned. If the body held no event, as an error page or a JSON error does, the
-    /// message has up to [`MAX_BODY_LEN`](ProviderError::MAX_BODY_LEN) bytes of its start.
+    /// was already returned. If the body held no event, as an error page or a JSON error does, its
+    /// start is the error's [`detail`](ProviderError::detail).
     pub fn end(&mut self) -> Option<ProviderEvent> {
         let mut message = String::from("the response ended before the reply was complete");
         let start = self.start.take().unwrap_or_default();
         let start = String::from_utf8_lossy(&start);
         if !start.trim().is_empty() {
-            message.push_str(&format!(", with no event in it: {}", start.trim()));
+            message.push_str(", with no event in it");
         }
-        self.fail(ProviderError::transport(message))
+        self.fail(ProviderError::transport(message).with_detail(&start))
     }
 
     /// Reading the body failed with `error`, which is returned unless the last event was already.
@@ -229,13 +245,13 @@ mod tests {
         const ENDED: &str = "the response ended before the reply was complete";
         let json = r#"{"error": {"message": "Bad key"}}"#;
         let page = format!("<!doctype html>\n\n<p>data: none</p>\n{}", "x".repeat(5000));
-        let start = &page[..ProviderError::MAX_BODY_LEN];
+        let start = &page[..ProviderError::MAX_DETAIL_LEN];
         for (body, shown) in [
-            ("", String::new()),
-            (" \n\n", String::new()),
-            ("data: a\n\n{", String::new()),
-            (json, format!(", with no event in it: {json}")),
-            (&page, format!(", with no event in it: {start}")),
+            ("", None),
+            (" \n\n", None),
+            ("data: a\n\n{", None),
+            (json, Some(json)),
+            (&page, Some(start)),
         ] {
             for chunk in [1, 7, 5000] {
                 let mut reader = Reader::new(Endless);
@@ -243,7 +259,9 @@ mod tests {
                     reader.feed(bytes);
                 }
                 let Some(ProviderEvent::Error(error)) = reader.end() else { panic!("{body}") };
-                assert_eq!(error.message, format!("{ENDED}{shown}"));
+                let blank = if shown.is_some() { ", with no event in it" } else { "" };
+                assert_eq!(error.message, format!("{ENDED}{blank}"));
+                assert_eq!(error.detail().map(|d| d.trim_end_matches('…')), shown);
                 assert_eq!(error.kind, ProviderErrorKind::Transport);
             }
         }

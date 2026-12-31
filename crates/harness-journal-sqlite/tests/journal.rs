@@ -29,7 +29,13 @@ fn event(agent: AgentId) -> Arc<Event> {
     }))
 }
 fn finished(agent: AgentId) -> Arc<Event> {
-    Arc::new(Event::from(AgentFinished { agent, message: None, error: None, cancel_cause: None }))
+    Arc::new(Event::from(AgentFinished {
+        agent,
+        message: None,
+        error: None,
+        error_kind: None,
+        cancel_cause: None,
+    }))
 }
 fn spawned(agent: AgentId) -> Arc<Event> {
     spawn_event(agent, false)
@@ -1264,6 +1270,8 @@ fn step(agent: AgentId, kind: usize, tokens: u64) -> Vec<Arc<Event>> {
             agent,
             call: 1,
             turn,
+            attempt: None,
+            model: None,
             stop: stop.clone(),
             usage,
         }))
@@ -1274,12 +1282,23 @@ fn step(agent: AgentId, kind: usize, tokens: u64) -> Vec<Arc<Event>> {
         2 => vec![reply(true)],
         3 => vec![reply(false)],
         4 => vec![event(agent)],
+        5 => vec![Arc::new(Event::from(harness_core::event::ModelAttemptDiscarded {
+            agent,
+            call: 1,
+            turn: Some(1),
+            attempt: 1,
+            model: "model".into(),
+            usage,
+            partial: true,
+            error: None,
+            error_kind: None,
+        }))],
         _ => vec![checkpoint(agent, "earlier")],
     }
 }
 
-/// Whatever of a call, a sample, a sample appended, a reply made elsewhere, a message and a
-/// checkpoint come before the newest checkpoint, in any order.
+/// Whatever of a call, a sample, a sample appended, a reply made elsewhere, a message, an attempt
+/// discarded and a checkpoint come before the newest checkpoint, in any order.
 #[tokio::test]
 async fn remove_superseded_changes_no_usage() {
     let dir = tempfile::tempdir().unwrap();
@@ -1288,8 +1307,8 @@ async fn remove_superseded_changes_no_usage() {
         let records: Vec<Record> = db.load(agent).try_collect().await.unwrap();
         harness_core::usage(records)
     };
-    for steps in 0..6_usize.pow(3) {
-        let steps = [steps % 6, steps / 6 % 6, steps / 36];
+    for steps in 0..7_usize.pow(3) {
+        let steps = [steps % 7, steps / 7 % 7, steps / 49];
         let agent = AgentId::new();
         let mut events = vec![spawned(agent)];
         for (i, kind) in steps.into_iter().enumerate() {
@@ -1303,7 +1322,7 @@ async fn remove_superseded_changes_no_usage() {
         assert_eq!(used(agent).await, before, "{steps:?}");
         assert_eq!(db.remove_superseded(agent).await.unwrap(), 0, "{steps:?}");
         if !steps.contains(&3) {
-            let removable = steps.iter().filter(|kind| **kind != 1).count();
+            let removable = steps.iter().filter(|kind| ![1, 5].contains(*kind)).count();
             assert_eq!(removed, removable as u64, "{steps:?}");
         }
     }

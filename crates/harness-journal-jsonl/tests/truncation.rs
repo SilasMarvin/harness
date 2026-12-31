@@ -53,6 +53,7 @@ fn finished(agent: AgentId, error: Option<&str>) -> Arc<Event> {
         agent,
         message: None,
         error: error.map(Into::into),
+        error_kind: None,
         cancel_cause: None,
     }))
 }

@@ -585,6 +585,7 @@ async fn assembler_emits_text_deltas_and_done() {
     while let Some(ev) = s.next().await {
         match ev {
             ProviderEvent::Delta(Delta::Text(t)) => chunks.push(t),
+            ProviderEvent::Usage(_) => {}
             ProviderEvent::Done { content, stop, usage } => done = Some((content, stop, usage)),
             other => panic!("unexpected: {other:?}"),
         }
@@ -678,7 +679,7 @@ async fn assembler_streams_thinking_deltas_and_captures_signature() {
         match ev {
             ProviderEvent::Delta(Delta::Thinking(t)) => thinking_deltas.push(t),
             ProviderEvent::Delta(Delta::Text(t)) => text_deltas.push(t),
-            ProviderEvent::Delta(Delta::ToolInput { .. }) => {}
+            ProviderEvent::Delta(Delta::ToolInput { .. }) | ProviderEvent::Usage(_) => {}
             ProviderEvent::Done { content, .. } => done = Some(content),
             ProviderEvent::Error(e) => panic!("unexpected error: {e}"),
         }
@@ -702,7 +703,7 @@ async fn assembler_maps_in_stream_overloaded_error_to_retryable_overloaded() {
     assert_eq!(err.kind, ProviderErrorKind::Overloaded);
     assert!(err.is_retryable());
     assert_eq!(err.status, None);
-    assert!(err.message.contains("overloaded"), "{err}");
+    assert_eq!((err.code(), err.detail()), (Some("overloaded_error"), Some("overloaded")));
 }
 
 #[tokio::test]
@@ -721,7 +722,7 @@ async fn in_stream_errors_have_the_kind_they_would_have_as_a_response() {
         let event = json!({"type": "error", "error": {"type": kind, "message": "why"}});
         let err = stream_error(assemble(vec![sse(&event.to_string())])).await;
         assert_eq!(err.kind, expected, "{kind}");
-        assert_eq!(err.message, format!("{kind}: why"));
+        assert_eq!((err.code(), err.detail()), (Some(kind), Some("why")));
     }
 }
 
@@ -884,10 +885,11 @@ fn http_errors_are_classified_by_status() {
         (500, ProviderErrorKind::Server, true),
         (503, ProviderErrorKind::Server, true),
     ] {
-        let err = http_error(status, r#"{"type":"error","error":{"type":"x","message":"m"}}"#);
+        let body = r#"{"type":"error","error":{"type":"x","message":"m"}}"#;
+        let err = http_error(status, body);
         assert_eq!((err.kind, err.is_retryable(), err.status), (kind, retryable, Some(status)));
-        assert!(err.message.contains(&status.to_string()), "{err}");
-        assert!(err.message.contains(r#""message":"m""#), "body missing from: {err}");
+        assert_eq!((&*err.message, err.detail()), (&*format!("http {status}"), Some(body)));
+        assert_eq!(err.code(), Some("x"));
     }
 }
 
@@ -899,12 +901,20 @@ fn overloaded_error_body_is_overloaded_whatever_the_status() {
     assert!(err.is_retryable());
 }
 
-#[test]
-fn http_error_body_is_truncated() {
-    let body = "é".repeat(harness_core::ProviderError::MAX_BODY_LEN);
-    let err = http_error(400, &body);
-    assert!(err.message.len() < body.len(), "body must be truncated");
-    assert!(err.message.ends_with('…'));
+#[tokio::test]
+async fn a_prompt_too_long_for_the_context_window_is_a_context_overflow() {
+    let error = |kind: &str, message: &str| {
+        json!({"type": "error", "error": {"type": kind, "message": message}}).to_string()
+    };
+    let (invalid, too_long) =
+        ("invalid_request_error", "prompt is too long: 214513 tokens > 200000 maximum");
+    for (body, kind) in [
+        (error(invalid, too_long), ProviderErrorKind::ContextOverflow),
+        (error(invalid, "messages: required"), ProviderErrorKind::InvalidRequest),
+    ] {
+        assert_eq!(http_error(400, &body).kind, kind, "{body}");
+        assert_eq!(stream_error(assemble(vec![sse(&body)])).await.kind, kind, "{body}");
+    }
 }
 
 const MESSAGE_START: &str = r#"{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"model":"claude-test","usage":{"input_tokens":10,"output_tokens":1,"cache_read_input_tokens":7,"cache_creation_input_tokens":3}}}"#;
@@ -917,7 +927,7 @@ async fn stream_error(
         match ev {
             ProviderEvent::Error(e) => return e,
             ProviderEvent::Done { .. } => panic!("expected an error, got Done"),
-            ProviderEvent::Delta(_) => {}
+            ProviderEvent::Delta(_) | ProviderEvent::Usage(_) => {}
         }
     }
     panic!("stream ended without an error");
@@ -931,7 +941,7 @@ async fn done(
         match ev {
             ProviderEvent::Done { content, stop, usage } => return (content, stop, usage),
             ProviderEvent::Error(e) => panic!("unexpected error: {e}"),
-            ProviderEvent::Delta(_) => {}
+            ProviderEvent::Delta(_) | ProviderEvent::Usage(_) => {}
         }
     }
     panic!("stream ended without Done");
@@ -955,12 +965,9 @@ async fn assembler_maps_every_stop_reason() {
         ("max_tokens", StopReason::MaxTokens),
         ("stop_sequence", StopReason::StopSequence),
         ("refusal", StopReason::Refusal),
+        ("model_context_window_exceeded", StopReason::ContextOverflow),
         ("pause_turn", StopReason::Pause),
         ("interrupted", StopReason::Other("interrupted".into())),
-        (
-            "model_context_window_exceeded",
-            StopReason::Other("model_context_window_exceeded".into()),
-        ),
     ] {
         let (_, stop, _) = done(assemble(stop_events(wire))).await;
         assert_eq!(stop, expected, "{wire}");
@@ -992,8 +999,37 @@ async fn assembler_merges_usage_across_start_and_delta() {
             output_tokens: 42,
             cache_read_input_tokens: 9,
             cache_creation_input_tokens: 3,
+            cache_creation_1h_input_tokens: 0,
         }
     );
+}
+
+#[tokio::test]
+async fn a_reply_that_breaks_off_says_what_it_had_used() {
+    let start = MESSAGE_START.replace(
+        r#""cache_creation_input_tokens":3"#,
+        r#""cache_creation_input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":1,"ephemeral_1h_input_tokens":2}"#,
+    );
+    let events = vec![
+        sse(&start),
+        sse(r#"{"type":"ping"}"#),
+        sse(r#"{"type":"message_delta","delta":{},"usage":{"output_tokens":42}}"#),
+        sse(r#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#),
+    ];
+    let events: Vec<_> = assemble(events).collect().await;
+    let used = |output_tokens| harness_core::Usage {
+        input_tokens: 10,
+        output_tokens,
+        cache_read_input_tokens: 7,
+        cache_creation_input_tokens: 3,
+        cache_creation_1h_input_tokens: 2,
+    };
+    let [ProviderEvent::Usage(first), ProviderEvent::Usage(last), ProviderEvent::Error(_)] =
+        events[..]
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!([first, last], [used(1), used(42)]);
 }
 
 #[tokio::test]
@@ -1111,8 +1147,10 @@ async fn assembler_errors_on_delta_that_does_not_match_its_block() {
         ),
     ];
     let received: Vec<_> = assemble(events).collect().await;
-    assert_eq!(received.len(), 1);
-    assert!(matches!(&received[0], ProviderEvent::Error(e) if e.kind == ProviderErrorKind::Stream));
+    let [ProviderEvent::Usage(_), ProviderEvent::Error(error)] = &received[..] else {
+        panic!("{received:?}");
+    };
+    assert_eq!(error.kind, ProviderErrorKind::Stream);
 }
 
 #[tokio::test]
@@ -1138,8 +1176,9 @@ async fn http_error_includes_status_and_response_body_but_not_request() {
     assert_eq!(err.kind, ProviderErrorKind::Overloaded);
     assert_eq!(err.status, Some(529));
     assert!(err.is_retryable());
-    assert!(err.message.contains("busy"), "{err}");
-    assert!(!err.message.contains(secret), "request body leaked into: {err}");
+    assert!(err.detail().unwrap().contains("busy"), "{err}");
+    assert!(!format!("{err}{err:?}").contains("busy"), "the body is in the text of {err}");
+    assert!(!err.detail().unwrap().contains(secret), "the request is in the detail of {err}");
 }
 
 async fn request_head(p: Anthropic, server: tokio::task::JoinHandle<String>) -> String {
@@ -1289,10 +1328,7 @@ async fn a_reply_cut_short_keeps_no_tool_uses_and_no_open_block_but_text() {
         ("max_tokens", harness_core::StopReason::MaxTokens),
         ("stop_sequence", harness_core::StopReason::StopSequence),
         ("refusal", harness_core::StopReason::Refusal),
-        (
-            "model_context_window_exceeded",
-            harness_core::StopReason::Other("model_context_window_exceeded".into()),
-        ),
+        ("model_context_window_exceeded", harness_core::StopReason::ContextOverflow),
         (
             "schema_enforcement_failed",
             harness_core::StopReason::Other("schema_enforcement_failed".into()),

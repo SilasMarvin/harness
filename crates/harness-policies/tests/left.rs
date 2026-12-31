@@ -88,8 +88,19 @@ fn events(agent: AgentId, left: &[Left]) -> Vec<Event> {
             Left::Reply(stop) => {
                 events.push(appended(agent, Message::assistant("par"), Some(stop.clone())));
                 let usage = Usage::default();
-                events
-                    .push(ModelCallCompleted { agent, call: 1, turn: Some(1), stop, usage }.into());
+                let (attempt, model) = (None, None);
+                events.push(
+                    ModelCallCompleted {
+                        agent,
+                        call: 1,
+                        turn: Some(1),
+                        attempt,
+                        model,
+                        stop,
+                        usage,
+                    }
+                    .into(),
+                );
             }
             Left::Interrupted => events.push(AgentInterrupted { agent, note: false }.into()),
             Left::Began(number, requests_only) => {

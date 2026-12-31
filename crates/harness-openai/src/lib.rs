@@ -38,6 +38,7 @@ use serde_json::Value;
 
 use crate::streaming::Reply;
 use crate::streaming::error_kind;
+use crate::streaming::with_code;
 use crate::wire::AssistantContent;
 use crate::wire::ContentPart;
 use crate::wire::ImageUrlRef;
@@ -495,13 +496,17 @@ impl Provider for OpenAI {
 }
 
 /// Refines an error classified by status with what its `body` says: an exhausted balance or spend
-/// limit is a 429 that cannot be waited out, and an overloaded model a 503.
+/// limit is a 429 that cannot be waited out, an overloaded model a 503, and a prompt that is too
+/// long a 400.
 fn classify(error: ProviderError, body: &str) -> ProviderError {
     let body: Value = serde_json::from_str(body).unwrap_or_default();
+    let error = with_code(error, &body["error"]);
     match error_kind(&body["error"]) {
-        Some(kind @ (ProviderErrorKind::Other | ProviderErrorKind::Overloaded)) => {
-            error.with_kind(kind)
-        }
+        Some(
+            kind @ (ProviderErrorKind::Other
+            | ProviderErrorKind::Overloaded
+            | ProviderErrorKind::ContextOverflow),
+        ) => error.with_kind(kind),
         _ => error,
     }
 }

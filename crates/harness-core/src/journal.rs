@@ -210,7 +210,8 @@ pub trait ConsumerCursors: Send + Sync {
 /// which this does not add.
 ///
 /// Fails with [`Error::Journal`] for records of more than one agent, or a history a resume would
-/// refuse.
+/// refuse, such as one with a record that needs a [feature](crate::event::UnknownEvent) this build
+/// lacks.
 pub fn history(records: impl IntoIterator<Item = Record>) -> Result<Vec<Arc<Message>>, Error> {
     let records: Vec<Record> = records.into_iter().collect();
     Ok(replay(&records, None)?.history)
@@ -229,10 +230,11 @@ pub fn is_open(records: impl IntoIterator<Item = Record>) -> bool {
 
 /// What the model calls recorded in `records` used, as
 /// [`AgentHandle::usage`](crate::AgentHandle::usage) counts them: each journaled
-/// [`ModelCallCompleted`](crate::event::ModelCallCompleted), and for a reply journaled without one
-/// (by [`Session::append_reply`](crate::Session::append_reply), or before model calls were
-/// journaled) the usage on its [`MessageAppended`](crate::event::MessageAppended), unless that was
-/// [counted](crate::event::MessageAppended::counted) before. Pass records
+/// [`ModelCallCompleted`](crate::event::ModelCallCompleted) and
+/// [`ModelAttemptDiscarded`](crate::event::ModelAttemptDiscarded), and for a reply journaled
+/// without one (by [`Session::append_reply`](crate::Session::append_reply), or before model calls
+/// were journaled) the usage on its [`MessageAppended`](crate::event::MessageAppended), unless that
+/// was [counted](crate::event::MessageAppended::counted) before. Pass records
 /// from [`Journal::load`] or [`JournalRead::scan`], of one agent or many, each agent's in sequence
 /// order; not [`Journal::load_resume`], which leaves out what came before a context checkpoint.
 pub fn usage(records: impl IntoIterator<Item = Record>) -> AgentUsage {
@@ -249,10 +251,13 @@ pub fn usage(records: impl IntoIterator<Item = Record>) -> AgentUsage {
         };
         let counted = completed.is_some_and(|completed| completed.turn.is_some());
         if let Some(usage) = reply.filter(|_| !counted) {
-            used.add(usage);
+            used.add_call(usage);
         }
         if let Some(completed) = completed {
-            used.add(completed.usage);
+            used.add_call(completed.usage);
+        }
+        if let Event::ModelAttemptDiscarded(attempt) = &*record.event {
+            used.add_attempt(attempt.usage, attempt.partial);
         }
         if let Event::MessageAppended(appended) = &*record.event
             && let Some(usage) = appended.usage.filter(|_| !appended.counted)
@@ -261,9 +266,25 @@ pub fn usage(records: impl IntoIterator<Item = Record>) -> AgentUsage {
         }
     }
     for usage in replies.into_values() {
-        used.add(usage);
+        used.add_call(usage);
     }
     used
+}
+
+/// Fails if one of `records` needs a feature this build lacks.
+pub(crate) fn check_needs(records: &[Record]) -> Result<(), Error> {
+    for record in records {
+        if let Event::Unknown(unknown) = &*record.event
+            && !unknown.needs().is_empty()
+        {
+            return Err(Error::Journal(format!(
+                "record {} needs {:?}, which this build lacks",
+                record.seq,
+                unknown.needs()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// What an agent's records say of it: the entries the kernel resumes it from, and the messages and
@@ -279,6 +300,7 @@ pub(crate) struct Replay {
 /// its records. Fails if they break a rule of the history. A restored reply does not measure the
 /// history, since nothing records what request produced it.
 pub(crate) fn replay(records: &[Record], agent: Option<AgentId>) -> Result<Replay, Error> {
+    check_needs(records)?;
     let mut owner = agent;
     let mut ids = Ids::default();
     let mut entries = Vec::with_capacity(records.len());
@@ -491,8 +513,15 @@ mod tests {
     }
 
     fn completed(agent: AgentId, turn: Option<u32>, usage: Usage) -> Record {
-        let stop = StopReason::EndTurn;
-        record(crate::event::ModelCallCompleted { agent, call: 1, turn, stop, usage })
+        record(crate::event::ModelCallCompleted {
+            agent,
+            call: 1,
+            turn,
+            attempt: None,
+            model: None,
+            stop: StopReason::EndTurn,
+            usage,
+        })
     }
 
     fn prompt(agent: AgentId) -> Record {
@@ -571,6 +600,7 @@ mod tests {
                 agent,
                 message: None,
                 error: Some("boom".into()),
+                error_kind: None,
                 cancel_cause: None,
             })),
         };

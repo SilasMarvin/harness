@@ -35,6 +35,7 @@ use crate::event::Custom;
 use crate::event::DeliveryDropped;
 use crate::event::Lagged;
 use crate::event::MessageAppended;
+use crate::event::ModelAttemptDiscarded;
 use crate::event::ModelAttemptFailed;
 use crate::event::ModelAttemptStarted;
 use crate::event::ModelCallCompleted;
@@ -48,6 +49,7 @@ use crate::event::ToolCallStarted;
 use crate::event::ToolCallUnparked;
 use crate::event::ToolInputDelta;
 use crate::event::UnknownEvent;
+use crate::event::missing_features;
 use crate::foreign::contained;
 use crate::foreign::discard;
 use crate::id::AgentId;
@@ -68,7 +70,7 @@ macro_rules! events {
                 #[serde(rename = $tag)]
                 $variant($variant),
             )*
-            /// An event with a tag this build does not know.
+            /// An event this build cannot read, as [`UnknownEvent`] says.
             #[serde(untagged)]
             Unknown(UnknownEvent),
         }
@@ -82,8 +84,12 @@ macro_rules! events {
                 }
             }
 
-            /// The event tagged `tag` with fields `data`, [`Event::Unknown`] for an unknown tag.
+            /// The event tagged `tag` with fields `data`, [`Event::Unknown`] for an unknown tag or
+            /// a feature this build lacks.
             fn from_tagged(tag: String, data: Map<String, Value>) -> Result<Self, String> {
+                if !missing_features(&data).map_err(|e| format!("event `{tag}`: {e}"))?.is_empty() {
+                    return UnknownEvent::new(tag, data).map(Event::Unknown);
+                }
                 let known = match tag.as_str() {
                     $($tag => $variant::deserialize(Value::Object(data)).map(Event::$variant),)*
                     _ => return UnknownEvent::new(tag, data).map(Event::Unknown),
@@ -119,6 +125,7 @@ events! {
     ToolCallStarted = "tool_call_started",
     ToolCallCompleted = "tool_call_completed",
     ModelCallCompleted = "model_call_completed",
+    ModelAttemptDiscarded = "model_attempt_discarded",
     ModelCallFailed = "model_call_failed",
     DeliveryDropped = "delivery_dropped",
     Lagged = "lagged",
@@ -146,6 +153,7 @@ impl Event {
             | Event::ToolCallStarted(ToolCallStarted { agent, .. })
             | Event::ToolCallCompleted(ToolCallCompleted { agent, .. })
             | Event::ModelCallCompleted(ModelCallCompleted { agent, .. })
+            | Event::ModelAttemptDiscarded(ModelAttemptDiscarded { agent, .. })
             | Event::ModelCallFailed(ModelCallFailed { agent, .. })
             | Event::DeliveryDropped(DeliveryDropped { agent, .. })
             | Event::Custom(Custom { agent, .. }) => Some(*agent),
@@ -156,9 +164,10 @@ impl Event {
 
     /// Whether the runtime journals this event. The durable events are [`AgentSpawned`],
     /// [`ContextCheckpoint`], [`MessageAppended`], [`AgentInterrupted`], [`ToolCallParked`],
-    /// [`ToolCallUnparked`], [`ModelCallCompleted`], [`AgentFinished`], a [`Custom`] event recorded
-    /// with [`Cx::record`](crate::Cx::record), and an [`Unknown`](Event::Unknown) event, which was
-    /// journaled by another build. Every other event is telemetry.
+    /// [`ToolCallUnparked`], [`ModelCallCompleted`], [`ModelAttemptDiscarded`], [`AgentFinished`],
+    /// a [`Custom`] event recorded with [`Cx::record`](crate::Cx::record), and an
+    /// [`Unknown`](Event::Unknown) event, which was journaled by another build. Every other
+    /// event is telemetry.
     pub fn is_durable(&self) -> bool {
         match self {
             Event::AgentSpawned(_)
@@ -169,6 +178,7 @@ impl Event {
             | Event::ToolCallParked(_)
             | Event::ToolCallUnparked(_)
             | Event::ModelCallCompleted(_)
+            | Event::ModelAttemptDiscarded(_)
             | Event::Unknown(_) => true,
             Event::Custom(custom) => custom.durable,
             Event::ModelCallStarted(_)
@@ -186,7 +196,8 @@ impl Event {
     }
 }
 
-/// An unknown tag reads as [`Event::Unknown`]; any other malformed event is an error.
+/// An unknown tag, or a feature this build lacks, reads as [`Event::Unknown`]; any other malformed
+/// event is an error.
 impl<'de> Deserialize<'de> for Event {
     fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
         let mut data = match Value::deserialize(de)? {
@@ -476,6 +487,7 @@ mod tests {
             agent: AgentId::new(),
             message: None,
             error: None,
+            error_kind: None,
             cancel_cause: None,
         }))
     }

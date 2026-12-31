@@ -1837,7 +1837,8 @@ impl Checker<'_> {
         }
     }
 
-    /// The usage a handle reports is that of the model calls its agent journaled.
+    /// The usage a handle reports is that of the model calls its agent journaled, and of the
+    /// attempts it discarded.
     fn usage(&mut self) {
         let mut found = Vec::new();
         for (i, seen) in self.w.seen.iter().enumerate() {
@@ -1847,9 +1848,11 @@ impl Checker<'_> {
             if !self.is_sound(life) {
                 continue;
             }
-            let journaled = self.completed(life, i).fold((0, 0), |(calls, tokens), completed| {
-                (calls + 1, tokens + completed.input_tokens)
-            });
+            let used = self.completed(life, i).chain(self.discarded(life, i));
+            let journaled = (
+                self.completed(life, i).count() as u64,
+                used.map(|usage| usage.input_tokens).sum::<u64>(),
+            );
             if journaled != (model_calls, input_tokens) {
                 let detail = format!(
                     "{} reports {model_calls} model calls and {input_tokens} tokens, and \

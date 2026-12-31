@@ -42,6 +42,7 @@ impl Checker<'_> {
             self.failed_streams(life, &mut found);
             self.deltas(life, &mut found);
             self.attempts(life, &mut found);
+            self.attempts_accounted(life, &mut found);
             self.drop_reasons(life, &mut found);
         }
         self.handles(&mut found);
@@ -467,6 +468,36 @@ impl Checker<'_> {
         }
     }
 
+    /// Each attempt reported to start is journaled once, as the one that completed its call or as
+    /// one discarded, and nothing else is.
+    fn attempts_accounted(&self, life: &Life, found: &mut Found) {
+        if !self.done(life.phase) || life.finish.is_none() || life.failure.is_some() {
+            return;
+        }
+        let started = self.yielded(life).filter_map(|(_, event)| match event {
+            Event::ModelAttemptStarted(attempt) => Some((attempt.call, attempt.attempt)),
+            _ => None,
+        });
+        let mut started: Vec<_> = started.collect();
+        let events = self.appends_of(life).flat_map(|(_, append)| &append.events);
+        let mut journaled: Vec<_> = events
+            .filter_map(|event| match &**event {
+                Event::ModelCallCompleted(done) => Some((done.call, done.attempt?)),
+                Event::ModelAttemptDiscarded(lost) => Some((lost.call, lost.attempt)),
+                _ => None,
+            })
+            .collect();
+        started.sort_unstable();
+        journaled.sort_unstable();
+        if started != journaled {
+            let detail = format!(
+                "{} started the attempts {started:?}, and journaled what {journaled:?} used",
+                self.name(life.agent)
+            );
+            found.push(("attempts", "accounted".into(), detail));
+        }
+    }
+
     /// Each call of the provider is reported as an attempt, and one the provider fails as failed.
     fn attempts(&self, life: &Life, found: &mut Found) {
         if !self.done(life.phase) || life.finish.is_none() {
@@ -849,16 +880,32 @@ impl Checker<'_> {
         life: &Life,
         at: usize,
     ) -> impl Iterator<Item = harness_core::Usage> {
-        let told = move |(_, append): &(usize, &Append)| matches!(append.done, Some((done, true)) if done < at);
-        self.appends_of(life).filter(told).flat_map(|(_, append)| {
-            append.events.iter().filter_map(|event| match &**event {
-                Event::ModelCallCompleted(completed) => Some(completed.usage),
-                Event::MessageAppended(m) if is_elsewhere(&m.message) && !is_drawn(&m.message) => {
-                    m.usage
-                }
-                _ => None,
-            })
+        self.told_to(life, at).filter_map(|event| match event {
+            Event::ModelCallCompleted(completed) => Some(completed.usage),
+            Event::MessageAppended(m) if is_elsewhere(&m.message) && !is_drawn(&m.message) => {
+                m.usage
+            }
+            _ => None,
         })
+    }
+
+    /// The same for the attempts discarded.
+    pub(super) fn discarded(
+        &self,
+        life: &Life,
+        at: usize,
+    ) -> impl Iterator<Item = harness_core::Usage> {
+        self.told_to(life, at).filter_map(|event| match event {
+            Event::ModelAttemptDiscarded(lost) => Some(lost.usage),
+            _ => None,
+        })
+    }
+
+    /// The events that `life` was told by `at` that it had journaled.
+    fn told_to(&self, life: &Life, at: usize) -> impl Iterator<Item = &Event> {
+        let told = move |(_, append): &(usize, &Append)| matches!(append.done, Some((done, true)) if done < at);
+        let appends = self.appends_of(life).filter(told);
+        appends.flat_map(|(_, append)| append.events.iter().map(|event| &**event))
     }
 
     /// The agents a cancel leaves running although they belong to the one it cancels.

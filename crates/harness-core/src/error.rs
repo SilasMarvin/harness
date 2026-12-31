@@ -7,6 +7,7 @@ use thiserror::Error;
 
 use crate::id::AgentId;
 use crate::provider::ProviderError;
+use crate::provider::ProviderErrorKind;
 use crate::provider::StopReason;
 use crate::tool::ToolValue;
 
@@ -192,6 +193,20 @@ pub enum Error {
 }
 
 impl Error {
+    /// What kind of error it is, as an agent that finishes with it journals.
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Error::Provider(error) => ErrorKind::Provider(error.kind),
+            Error::Cancelled => ErrorKind::Cancelled,
+            Error::Interrupted => ErrorKind::Interrupted,
+            Error::ShutDown => ErrorKind::ShutDown,
+            Error::BudgetExceeded { .. } => ErrorKind::BudgetExceeded,
+            Error::UnexpectedStop(_) => ErrorKind::UnexpectedStop,
+            Error::Journal(_) => ErrorKind::Journal,
+            _ => ErrorKind::Other,
+        }
+    }
+
     /// Whether it says that an agent was stopped or interrupted, or that its journal failed. Core
     /// learns that of an agent from the agent itself, so where a middleware chain fails with one
     /// that is not so, it is another agent's or harness's.
@@ -207,6 +222,32 @@ impl Error {
         }
         Error::Failed(format!("the call failed with the error of another agent or harness: {self}"))
     }
+}
+
+/// The kind of an [`Error`](enum@Error) an agent finished with
+/// ([`AgentFinished::error_kind`](crate::event::AgentFinished::error_kind)), by which a program
+/// that did not see the error can decide whether to resume the agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    /// An [`Error::Provider`] of this kind. The same request may succeed later if the kind
+    /// [is retryable](ProviderErrorKind::is_retryable).
+    Provider(ProviderErrorKind),
+    /// An [`Error::Cancelled`].
+    Cancelled,
+    /// An [`Error::Interrupted`] that the agent's policy returned.
+    Interrupted,
+    /// An [`Error::ShutDown`].
+    ShutDown,
+    /// An [`Error::BudgetExceeded`].
+    BudgetExceeded,
+    /// An [`Error::UnexpectedStop`].
+    UnexpectedStop,
+    /// An [`Error::Journal`].
+    Journal,
+    /// Any other error, or a kind that a later build journaled.
+    #[serde(other)]
+    Other,
 }
 
 /// Which resource limit an [`Error::BudgetExceeded`] reports.
