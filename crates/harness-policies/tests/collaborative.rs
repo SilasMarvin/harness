@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,24 +9,30 @@ use harness_core::Agent;
 use harness_core::Block;
 use harness_core::Cx;
 use harness_core::DynTool;
+use harness_core::Endpoint;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Message;
 use harness_core::ModelParams;
 use harness_core::NoopJournal;
+use harness_core::Policy;
 use harness_core::Role;
+use harness_core::Session;
+use harness_core::StopReason;
 use harness_core::ToolChoice;
 use harness_core::ToolError;
 use harness_core::ToolSpec;
 use harness_core::ToolUse;
 use harness_core::ToolValue;
 use harness_core::text_content;
+use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Collaborative;
 use harness_policies::OnMaxTokens;
 use harness_policies::ServeEnd;
 use harness_policies::Served;
 use harness_policies::Turns;
+use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -464,4 +472,71 @@ async fn a_delivery_that_cannot_be_appended_fails_alone() {
     assert!(matches!(refused.end, ServeEnd::Failed { .. }), "{refused:?}");
     assert_eq!(answered.deliveries, [sent]);
     assert!(matches!(answered.end, ServeEnd::Answered { .. }), "{answered:?}");
+}
+
+/// `Collaborative` with a delivery already queued when it starts.
+struct Queued(Collaborative, Endpoint);
+
+#[async_trait]
+impl Policy for Queued {
+    fn name(&self) -> Cow<'static, str> {
+        self.0.name()
+    }
+
+    async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
+        self.1.send(session.cx().agent_id(), text_content("again"))?;
+        self.0.run(session).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_queued_as_a_resumed_policy_starts_is_answered_however_the_last_reply_ended() {
+    let short = |stop| vec![Step::text("short").stop(stop)];
+    let capped = Turns { max_turns: NonZeroU32::new(1), ..turns() };
+    let once = OnMaxTokens::Continue {
+        in_a_row: NonZeroU32::new(1).unwrap(),
+        prompt: CONTINUE_PROMPT.into(),
+    };
+    let continues = |turns| Turns { on_max_tokens: once.clone(), ..turns };
+    let finish = Step::tool_use("f1", "echo", json!({"text": "done"}));
+    let cut_off = StopReason::MaxTokens;
+    let cases = [
+        ("finished", turns(), short(StopReason::EndTurn)),
+        ("finish tool", turns(), vec![finish]),
+        ("refused", turns(), short(StopReason::Refusal)),
+        ("cut off", turns(), short(cut_off.clone())),
+        ("cut off again", continues(turns()), [short(cut_off.clone()), short(cut_off)].concat()),
+        ("cut off at the cap", continues(capped.clone()), short(StopReason::MaxTokens)),
+        ("paused at the cap", capped, short(StopReason::Pause)),
+        ("context overflow", turns(), short(StopReason::ContextOverflow)),
+        ("no tool use", turns(), short(StopReason::ToolUse)),
+        ("unknown", turns(), short(StopReason::Other("odd".into()))),
+    ];
+    for (name, turns, replies) in cases {
+        let journal = Arc::new(MemoryJournal::new());
+        let harness = Harness::builder(journal.clone()).build();
+        let policy = || Collaborative::new(turns.clone()).finish_on_tool("echo");
+        let provider = Arc::new(ScriptedProvider::new(replies));
+        let agent = Agent::new(provider, Arc::new(policy())).tool(Arc::new(EchoTool));
+        let first = harness.spawn(agent).prompt("go").execute().await.unwrap();
+        let left = first.join().await.is_ok();
+        assert_eq!(left, name.starts_with("finish"), "{name}");
+
+        let provider = Arc::new(ScriptedProvider::new([Step::text("answer")]));
+        let queued = Queued(policy(), harness.endpoint());
+        let agent = Agent::new(provider.clone(), Arc::new(queued)).tool(Arc::new(EchoTool));
+        let before = journal.records().len();
+        let resumed = harness.resume(first.id(), agent).execute().await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(10), resumed.join()).await;
+        assert_eq!(answer.expect(name).expect(name).text(), "answer", "{name}");
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "{name}");
+        assert_eq!(requests[0].messages.last().unwrap().text(), "again", "{name}");
+        harness.shutdown().await;
+        let records = journal.records();
+        let served = records[before..].iter().filter_map(|r| r.custom::<Served>());
+        let served: Vec<Served> = served.map(|served| served.unwrap()).collect();
+        let [served] = &served[..] else { panic!("{name}: {served:?}") };
+        assert_eq!(served.deliveries.len(), 1, "{name}");
+    }
 }
