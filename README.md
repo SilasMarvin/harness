@@ -92,7 +92,7 @@ async fn main() -> anyhow::Result<()> {
     });
     let agent = Agent::new(Arc::new(provider), Arc::new(chat)).tool(Arc::new(Adder));
 
-    // NoopJournal keeps nothing; a JSONL or SQLite journal makes agents resumable.
+    // NoopJournal keeps nothing; a JSONL, SQLite or PostgreSQL journal makes agents resumable.
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let handle = harness.spawn(agent).prompt("What is 1234 + 5678?").execute().await?;
     println!("{}", handle.join().await?.text());
@@ -146,6 +146,7 @@ as they stream.
 | [`harness-provider-http`](crates/harness-provider-http) | The HTTP half of a harness-core provider: sends a request and reads the reply the server streams back. |
 | [`harness-journal-jsonl`](crates/harness-journal-jsonl) | A durable harness-core journal in one JSONL file, held by one process at a time. |
 | [`harness-journal-sqlite`](crates/harness-journal-sqlite) | A durable harness-core journal in SQLite that several processes can share and consumers can follow. |
+| [`harness-journal-postgres`](crates/harness-journal-postgres) | A durable harness-core journal in PostgreSQL that processes on several machines can share. |
 | [`harness-testing`](crates/harness-testing) | Test support for code built on harness-core: a scripted provider, an in-memory journal, test tools and subscription helpers. |
 | [`harness-sim`](crates/harness-sim) | A deterministic simulator that runs harness-core agents under injected faults and checks what they leave behind. |
 

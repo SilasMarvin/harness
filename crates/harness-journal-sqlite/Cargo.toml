@@ -12,7 +12,7 @@ categories = ["asynchronous", "database"]
 
 [dependencies]
 harness-core.workspace = true
-rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 async-trait.workspace = true
 async-stream.workspace = true

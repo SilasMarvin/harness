@@ -465,6 +465,9 @@ async fn resume_and_finish<S: JournalStore>(store: &S) {
             (Ok(()), Ok(())) => vec![resumed(agent, read), finished(agent)],
             // A journal may refuse a resume of an agent that is still running.
             (Ok(()), Err(Error::StaleResume(_) | Error::Journal(_))) => vec![finished(agent)],
+            // One where the resume takes the agent from the journal that ran it refuses that
+            // journal's finish.
+            (Err(Error::Journal(_)), Ok(())) if store.shared() => vec![resumed(agent, read)],
             other => panic!("an agent that finishes while it is resumed: {other:?}"),
         };
         let expected: Vec<_> = started.into_iter().chain(end).collect();
