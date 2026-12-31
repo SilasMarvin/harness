@@ -511,7 +511,7 @@ mod tests {
         async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
             *self.0.lock().unwrap() = Some(session.cx().agent_id());
             let content: Content = vec![
-                Block::Thinking(Thinking { text: "private".into(), signature: None }),
+                Block::Thinking(Thinking { text: "private".into(), ..Default::default() }),
                 Block::text("done"),
                 Block::Json(Json { value: json!({"passed": 3}) }),
             ];

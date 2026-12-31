@@ -262,9 +262,9 @@ fn draw_marked(tc: &TestCase, mark: &str) -> Block {
     match below(tc, 10) {
         0 => Json { value: json!({"v": mark}) }.into(),
         1 => Image::new(Source::Inline { media_type: "image/png".into(), data: mark }).into(),
-        2 => Thinking { text: mark, signature: None }.into(),
-        3 => Thinking { text: mark, signature: Some("sig".into()) }.into(),
-        4 => RedactedThinking { data: mark }.into(),
+        2 => Thinking { text: mark, ..Default::default() }.into(),
+        3 => Thinking { text: mark, signature: Some("sig".into()), ..Default::default() }.into(),
+        4 => RedactedThinking { data: mark, api: None }.into(),
         5 => ToolUse { id: mark, name: "f".into(), input: json!({}) }.into(),
         6 => Custom::new("odd", json!({"v": mark})).unwrap().into(),
         7 => {

@@ -8,6 +8,7 @@ use harness_core::Content;
 use harness_core::ModelRequest;
 use harness_core::Outcome;
 use harness_core::Result;
+use harness_core::Thinking;
 use harness_core::ToolResult;
 use harness_core::middleware::Middleware;
 use harness_core::middleware::ModelCall;
@@ -93,7 +94,7 @@ fn is_thinking(block: &Block) -> bool {
 
 /// Whether `block` is reasoning a provider bound to what came before it.
 fn is_bound(block: &Block) -> bool {
-    is_thinking(block) && block.as_thinking().is_none_or(|thinking| thinking.signature.is_some())
+    is_thinking(block) && block.as_thinking().is_none_or(Thinking::is_bound)
 }
 
 #[async_trait]
@@ -101,5 +102,28 @@ impl Middleware<ModelCall> for LowerBlocks {
     async fn handle(&self, mut req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
         self.apply(&mut req.request);
         next.run(req).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use harness_core::Message;
+    use harness_core::ModelParams;
+    use harness_core::Role;
+
+    use super::*;
+
+    #[test]
+    fn only_bound_reasoning_goes_with_the_text_it_was_written_after() {
+        let thought = |unbound| {
+            let (text, signature) = (String::new(), Some("sig".into()));
+            Block::Thinking(Thinking { text, signature, unbound, ..Default::default() })
+        };
+        let content = vec![Block::text("a"), thought(false), thought(true)];
+        let messages = vec![Arc::new(Message::new(Role::Assistant, content))];
+        let mut request = ModelRequest { messages, tools: vec![], params: ModelParams::new() };
+        let lower = |block: &Block| block.as_text().map(|_| vec![Block::text("b")]);
+        LowerBlocks::new(lower).apply(&mut request);
+        assert_eq!(request.messages[0].content, [Block::text("b"), thought(true)]);
     }
 }

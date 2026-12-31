@@ -17,6 +17,7 @@ use harness_core::ToolUse;
 use harness_provider_http::parse_tool_input;
 use serde_json::Value;
 
+use crate::OpenAI;
 use crate::wire::StreamChunk;
 use crate::wire::StreamDelta;
 use crate::wire::ToolCallDelta;
@@ -117,7 +118,11 @@ impl Reply {
         let mut content = Content::new();
         if !self.thinking.is_empty() {
             let text = std::mem::take(&mut self.thinking);
-            content.push(Block::Thinking(Thinking { text, signature: None }));
+            content.push(Block::Thinking(Thinking {
+                text,
+                api: Some(OpenAI::API.into()),
+                ..Default::default()
+            }));
         }
         for text in [&mut self.text, &mut self.refusal] {
             if !text.is_empty() {
@@ -269,6 +274,15 @@ pub(crate) fn error_kind(error: &Value) -> Option<ProviderErrorKind> {
             Some(ProviderErrorKind::Server)
         }
         "context_length_exceeded" => Some(ProviderErrorKind::ContextOverflow),
+        "invalid_image"
+        | "invalid_image_format"
+        | "invalid_base64_image"
+        | "image_too_large"
+        | "image_too_small"
+        | "image_parse_error"
+        | "image_file_too_large"
+        | "unsupported_image_media_type"
+        | "empty_image_file" => Some(ProviderErrorKind::UnreadableMedia),
         "invalid_request_error" | "400" | "404" | "413" | "422" => {
             Some(ProviderErrorKind::InvalidRequest)
         }

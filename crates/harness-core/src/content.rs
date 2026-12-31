@@ -52,19 +52,19 @@ pub fn render_text(content: &[Block]) -> String {
 }
 
 /// `messages` without the reasoning a provider bound to what came before it: every
-/// [`RedactedThinking`] block, and every [`Thinking`] block with a signature. Messages that hold
-/// none are shared, and one that held nothing else is left empty.
+/// [`RedactedThinking`] block, and every [`Thinking`] block that [is bound](Thinking::is_bound).
+/// Messages that hold none are shared, and one that held nothing else is left empty.
 ///
 /// Whatever changes a message in a history, or takes one out, has to take this reasoning out of
 /// every message after it. A signature covers the instructions, the tools and all messages that the
 /// model saw before it reasoned, and a provider that checks it refuses a request in which any of
 /// that differs. It also covers the reasoning before it, so of a history's reasoning only the
 /// oldest, the newest or all of it may be left out, and what is left out once stays out. The model
-/// goes on without having read it again. Reasoning without a signature is bound to nothing, and
-/// some providers refuse a history that has lost it.
+/// goes on without having read it again. Any other reasoning is bound to nothing, and some
+/// providers refuse a history that has lost it.
 pub fn without_bound_thinking(messages: &[Arc<Message>]) -> Vec<Arc<Message>> {
     let bound = |block: &Block| match block {
-        Block::Thinking(thinking) => thinking.signature.is_some(),
+        Block::Thinking(thinking) => thinking.is_bound(),
         Block::RedactedThinking(_) => true,
         _ => false,
     };
@@ -85,7 +85,8 @@ macro_rules! blocks {
         ///
         /// The set is closed, so code that matches every variant stops compiling when one is
         /// added. An application's own blocks travel as [`Custom`](Block::Custom). A provider that
-        /// cannot represent a block fails the request rather than dropping it.
+        /// cannot represent a block fails the request rather than dropping it, except that it
+        /// leaves out reasoning [another API wrote](Thinking::api).
         #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
         #[serde(tag = "type")]
         pub enum Block {
@@ -243,7 +244,10 @@ pub struct Document {
 ///
 /// A provider that [binds reasoning](without_bound_thinking) to what came before it, or caches it,
 /// compares the bytes, so they must stay the same for as long as the history holds the block.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The query of a URL may hold a credential, so `Debug` leaves it out. A URL that must not reach
+/// the journal belongs in place of a [`Reference`](Self::Reference), in each request.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged, try_from = "SourceFields")]
 pub enum Source {
     /// In the block itself.
@@ -257,6 +261,10 @@ pub enum Source {
     Url {
         /// The URL.
         url: String,
+        /// MIME type, for an API that is told what the URL holds. Without one, the API goes by
+        /// what the server says.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        media_type: Option<String>,
     },
     /// In a file uploaded to a model API. Only a provider for that API takes it.
     File {
@@ -294,7 +302,7 @@ impl TryFrom<SourceFields> for Source {
                 media_type: media_type.ok_or("missing field `media_type`")?,
                 data,
             }),
-            (None, Some(url), None, None) => Ok(Self::Url { url }),
+            (None, Some(url), None, None) => Ok(Self::Url { url, media_type }),
             (None, None, Some(file_id), None) => {
                 Ok(Self::File { api: api.ok_or("missing field `api`")?, file_id })
             }
@@ -307,6 +315,31 @@ impl TryFrom<SourceFields> for Source {
     }
 }
 
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Inline { media_type, data } => f
+                .debug_struct("Inline")
+                .field("media_type", media_type)
+                .field("data", data)
+                .finish(),
+            Self::Url { url, media_type } => {
+                let shown = match url.split_once('?') {
+                    Some((address, _)) => format!("{address}?<redacted>"),
+                    None => url.clone(),
+                };
+                f.debug_struct("Url").field("url", &shown).field("media_type", media_type).finish()
+            }
+            Self::File { api, file_id } => {
+                f.debug_struct("File").field("api", api).field("file_id", file_id).finish()
+            }
+            Self::Reference { reference } => {
+                f.debug_struct("Reference").field("reference", reference).finish()
+            }
+        }
+    }
+}
+
 impl Source {
     /// `bytes` of type `media_type`, in the block itself.
     pub fn inline(media_type: impl Into<String>, bytes: &[u8]) -> Self {
@@ -315,7 +348,12 @@ impl Source {
 
     /// What is at `url`.
     pub fn url(url: impl Into<String>) -> Self {
-        Self::Url { url: url.into() }
+        Self::Url { url: url.into(), media_type: None }
+    }
+
+    /// What is at `url`, of type `media_type`, for a server that does not say so itself.
+    pub fn typed_url(media_type: impl Into<String>, url: impl Into<String>) -> Self {
+        Self::Url { url: url.into(), media_type: Some(media_type.into()) }
     }
 
     /// The file `file_id` uploaded to `api`.
@@ -427,22 +465,43 @@ pub struct ToolResult {
 }
 
 /// Model reasoning. `signature` is the provider's opaque integrity token, which must be sent back
-/// unchanged for the block to be accepted on a later turn, as must all that came before the block;
-/// see [`without_bound_thinking`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// unchanged for the block to be accepted on a later turn, as must all that came before the block
+/// if it [is bound](Self::is_bound); see [`without_bound_thinking`].
+///
+/// Reasoning means nothing to another API than the one that wrote it, so a provider leaves out of
+/// its requests the blocks whose `api` names another. The history keeps them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thinking {
     /// The reasoning text.
     pub text: String,
     /// The provider's integrity token, if it sent one.
     pub signature: Option<String>,
+    /// The API that wrote it, as its provider names it, such as `anthropic`. `None` if the
+    /// provider did not say, as in journals written before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
+    /// Whether the signature leaves out what came before the block, which may then change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unbound: bool,
+}
+
+impl Thinking {
+    /// Whether the block is signed together with what came before it.
+    pub fn is_bound(&self) -> bool {
+        self.signature.is_some() && !self.unbound
+    }
 }
 
 /// Model reasoning the provider returned encrypted. `data` is opaque and must be sent back
-/// unchanged, as must all that came before the block; see [`without_bound_thinking`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// unchanged, as must all that came before the block; see [`without_bound_thinking`]. As with
+/// [`Thinking`], another API's provider leaves it out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedactedThinking {
     /// The encrypted reasoning.
     pub data: String,
+    /// The API that wrote it, as in [`Thinking::api`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
 }
 
 /// A block type an application defines. It travels in content as a [`Custom`] block holding its
@@ -641,14 +700,18 @@ mod tests {
     fn only_bound_thinking_is_taken_out() {
         let thinking = |signature: Option<&str>| {
             let (text, signature) = ("hm".into(), signature.map(str::to_string));
-            Block::Thinking(Thinking { text, signature })
+            Block::Thinking(Thinking { text, signature, ..Default::default() })
         };
-        let redacted = || Block::RedactedThinking(RedactedThinking { data: "x".into() });
+        let unbound = || {
+            let (text, signature) = ("hm".into(), Some("sig".into()));
+            Block::Thinking(Thinking { text, signature, api: None, unbound: true })
+        };
+        let redacted = || Block::RedactedThinking(RedactedThinking { data: "x".into(), api: None });
         let reply = |content| Arc::new(Message::new(Role::Assistant, content));
         let messages = [
             Arc::new(Message::user("q")),
             reply(vec![thinking(Some("sig")), Block::text("a"), redacted(), Block::text("b")]),
-            reply(vec![thinking(None), Block::text("c")]),
+            reply(vec![thinking(None), unbound(), Block::text("c")]),
             reply(vec![thinking(Some("sig"))]),
         ];
         let left = without_bound_thinking(&messages);
@@ -657,6 +720,13 @@ mod tests {
         for i in [0, 2] {
             assert!(Arc::ptr_eq(&left[i], &messages[i]));
         }
+    }
+
+    #[test]
+    fn a_urls_query_is_not_shown() {
+        let block: Block = Image::new(Source::url("https://e.com/a.png?sig=secret")).into();
+        let shown = format!("{block:?}");
+        assert!(shown.contains("https://e.com/a.png") && !shown.contains("secret"), "{shown}");
     }
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -676,8 +746,8 @@ mod tests {
             Image::new(Source::inline("image/png", b"")).into(),
             Document::new(Source::url("https://example.com/a.pdf")).with_title("a").into(),
             ToolUse { id: "t".into(), name: "add".into(), input: json!({}) }.into(),
-            Thinking { text: "hmm".into(), signature: None }.into(),
-            RedactedThinking { data: "x".into() }.into(),
+            Thinking { text: "hmm".into(), ..Default::default() }.into(),
+            RedactedThinking { data: "x".into(), api: None }.into(),
             Block::custom(&Score { points: 3 }).unwrap(),
         ];
         assert_eq!(render_text(&content), "hi\n{\"a\":[1,\"b\"]}");

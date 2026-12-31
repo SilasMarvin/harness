@@ -77,7 +77,8 @@ async fn an_id_is_in_the_history_and_the_journal_and_is_there_after_a_resume() {
 
 #[test]
 fn a_message_changed_with_other_content_keeps_its_id_and_role() {
-    let thought = Thinking { text: "hmm".into(), signature: Some("s".into()) };
+    let thought =
+        Thinking { text: "hmm".into(), signature: Some("s".into()), ..Default::default() };
     let content = vec![thought.into(), Block::text("so")];
     let message = Arc::new(Message::new(Role::Assistant, content).with_id("m"));
     let unbound = without_bound_thinking(&[message]);

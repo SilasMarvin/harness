@@ -162,6 +162,7 @@ impl Running {
                         | ProviderErrorKind::Auth
                         | ProviderErrorKind::InvalidRequest
                         | ProviderErrorKind::ContextOverflow
+                        | ProviderErrorKind::UnreadableMedia
                 )
             );
         self.driver.attempt_discarded(ModelAttemptDiscarded {

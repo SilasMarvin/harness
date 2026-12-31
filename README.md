@@ -125,6 +125,8 @@ number of model calls, and at most 16 tool calls run at once. The
 For an OpenAI-compatible API, depend on `harness-openai` and build the provider with
 `harness_openai::OpenAIBuilder::from_env`, which reads `OPENAI_API_KEY` and `OPENAI_BASE_URL`.
 `cargo run -p harness-openai --example smoke` checks a key and endpoint with one streamed reply.
+For Gemini, `harness-gemini` has the same, with `harness_gemini::GeminiBuilder::from_env` reading
+`GEMINI_API_KEY`. A conversation begun on one of the three can go on with another.
 
 `Harness::subscribe` returns every event emitted after it, from every agent: streamed text, tool
 calls and results, spawns and finishes. The [`agent-cli`](examples/agent-cli) example prints them
@@ -143,6 +145,7 @@ as they stream.
 | [`harness-skills`](crates/harness-skills) | Named skills for harness-core agents: descriptions in the system message, bodies loaded on demand. |
 | [`harness-anthropic`](crates/harness-anthropic) | A harness-core provider for the Anthropic Messages API and Anthropic-compatible APIs. |
 | [`harness-openai`](crates/harness-openai) | A harness-core provider for the OpenAI Chat Completions API and compatible APIs. |
+| [`harness-gemini`](crates/harness-gemini) | A harness-core provider for the Gemini Interactions API. |
 | [`harness-provider-http`](crates/harness-provider-http) | The HTTP half of a harness-core provider: sends a request and reads the reply the server streams back. |
 | [`harness-journal-jsonl`](crates/harness-journal-jsonl) | A durable harness-core journal in one JSONL file, held by one process at a time. |
 | [`harness-journal-sqlite`](crates/harness-journal-sqlite) | A durable harness-core journal in SQLite that several processes can share and consumers can follow. |

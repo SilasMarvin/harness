@@ -239,7 +239,8 @@ async fn unchanged_instructions_journal_nothing_on_resume() {
 async fn other_instructions_on_resume_take_out_the_reasoning_bound_to_the_earlier_ones() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
-    let thinking = Thinking { text: "hm".into(), signature: Some("sig".into()) };
+    let thinking =
+        Thinking { text: "hm".into(), signature: Some("sig".into()), ..Default::default() };
     let reply = Message::new(Role::Assistant, vec![thinking.into(), Block::text("one")]);
     let seed = vec![Arc::new(Message::user("go")), Arc::new(reply)];
     let first = harness.spawn(instructed("two", Some("be brief"))).seed(seed).prompt("again");

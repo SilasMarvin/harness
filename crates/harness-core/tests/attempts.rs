@@ -113,9 +113,11 @@ impl Middleware<ModelCall> for UntilReply {
 #[tokio::test]
 async fn a_failed_attempt_is_recorded_with_what_it_used() {
     let refused = ProviderError::new(ProviderErrorKind::RateLimited, "slow down");
+    let unreadable = ProviderError::new(ProviderErrorKind::UnreadableMedia, "damaged");
     let overloaded = ProviderError::new(ProviderErrorKind::Overloaded, "busy");
     let steps = [
         Step::provider_error(refused),
+        Step::provider_error(unreadable),
         Step::provider_error(overloaded).usage(used(10)),
         Step::provider_error(ProviderError::transport("reset")),
         Step::text("ok").usage(used(100)),
@@ -125,9 +127,10 @@ async fn a_failed_attempt_is_recorded_with_what_it_used() {
         told,
         [
             "call 1 lost 1: 0, Provider(RateLimited)",
-            "call 1 lost 2: 10+, Provider(Overloaded)",
-            "call 1 lost 3: 0+, Provider(Transport)",
-            "call 1 by Some(4) of Some(\"scripted\"): 100",
+            "call 1 lost 2: 0, Provider(UnreadableMedia)",
+            "call 1 lost 3: 10+, Provider(Overloaded)",
+            "call 1 lost 4: 0+, Provider(Transport)",
+            "call 1 by Some(5) of Some(\"scripted\"): 100",
         ]
     );
     let usage = handle.usage();
