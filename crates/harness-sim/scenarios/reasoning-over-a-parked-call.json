@@ -1,0 +1,57 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          "Step",
+          "Step"
+        ]
+      },
+      "instructions": 0,
+      "reasons": true,
+      "keeps_parked": true,
+      "replies": [
+        {
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Park": {
+                    "acts": [
+                      {
+                        "Wait": 50
+                      }
+                    ],
+                    "give_up": null
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Wait": 20
+      },
+      "Shutdown",
+      {
+        "Resume": {
+          "agent": 0,
+          "give_up": null,
+          "instructions": 1,
+          "elsewhere": true
+        }
+      }
+    ]
+  ]
+}

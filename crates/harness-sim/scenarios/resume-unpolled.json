@@ -1,0 +1,11 @@
+{
+  "agents": [{"policy": {"Service": {"batch": false}}, "seed": "Empty"}],
+  "clients": [
+    [
+      {"Spawn": {"agent": 0, "lifetime": "detached"}},
+      {"CloseInbox": {"Agent": 0}},
+      {"Wait": 10},
+      {"Neglect": {"act": {"Resume": {"agent": 0}}, "after": 0, "then": ["Shutdown"]}}
+    ]
+  ]
+}

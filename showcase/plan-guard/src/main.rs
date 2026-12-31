@@ -1,5 +1,5 @@
 //! plan-guard: a coding agent whose every write is checked against a plan. Each `write_file`,
-//! `edit`, and `bash` call goes to a judge (the coder's model, thinking off) first; a change the
+//! `edit`, and `bash` call goes to a judge (on the coder's model) first; a change the
 //! plan does not cover is refused, and the agent has to ask you to amend the plan.
 //!
 //! ```sh

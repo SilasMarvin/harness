@@ -8,7 +8,6 @@ use harness_core::Agent;
 use harness_core::Cx;
 use harness_core::Empty;
 use harness_core::Lifetime;
-use harness_core::ModelParams;
 use harness_core::Provider;
 use harness_core::Tool;
 use harness_core::ToolError;
@@ -197,7 +196,6 @@ fn player(arena: &Arc<Arena>, provider: Arc<dyn Provider>, name: &str, turns: u3
     });
     Agent::new(provider, Arc::new(service))
         .name(name)
-        .params(ModelParams::new().disable_thinking())
         .tool(Arc::new(Spawn(arena.clone())))
         .tool(Arc::new(Ps(arena.clone())))
         .tool(Arc::new(Cancel(arena.clone())))

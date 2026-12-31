@@ -4,11 +4,12 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use harness_core::Block;
 use harness_core::Content;
 use harness_core::Delivery;
+use harness_core::DeliveryId;
 use harness_core::Error;
 use harness_core::Message;
-use harness_core::Outcome;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Role;
@@ -19,14 +20,18 @@ use crate::DeliveryContent;
 use crate::Start;
 use crate::TurnLoop;
 use crate::Turns;
+use crate::serve::latest_call_has_ended;
+use crate::serve::record_end;
 use crate::start;
 
 /// Inbox-driven policy for multi-agent conversations. Each iteration drains the inbox without
 /// waiting (each delivery becomes a user message, [`delivery_content`](Self::delivery_content)),
 /// calls the model with the request as built, and dispatches the resulting tool calls. With no
 /// input ([`Start::NoInput`]), or resumed after an interrupt ([`Start::Interrupted`]), it first
-/// waits for a delivery. A history that already ends with a finished answer is returned without
-/// calling the model, and one ending in a failed reply fails as that reply did.
+/// waits for a delivery. It goes on from where its history was left, as [`TurnLoop::resume`] does:
+/// a history that already ends with a finished answer, or a successful call to the finish tool, is
+/// returned without calling the model, and one ending in a reply that stopped short does what its
+/// [`Turns`] say of that reply.
 ///
 /// The policy ends when the model answers without a tool use, or, if
 /// [`finish_on_tool`](Self::finish_on_tool) is set, once a call to that tool has succeeded. It
@@ -41,7 +46,14 @@ use crate::start;
 /// queued: close the inbox, then interrupt, to finish it now. Its result is the latest assistant
 /// message.
 ///
-/// It answers no requests: a delivery sent with [`Cx::request`](harness_core::Cx::request) is
+/// Each time it stops to wait or to finish, it records a [`Served`](crate::Served) naming the
+/// deliveries it took in this run since the one before, and how that work ended.
+///
+/// A delivery whose message the history cannot hold ([`Session::push`]), such as one with a tool
+/// use, fails by itself: a [`Served`](crate::Served) naming only it says why, and a request is
+/// answered with that error. The policy goes on without it.
+///
+/// It answers no other requests: a delivery sent with [`Cx::request`](harness_core::Cx::request) is
 /// folded in as any other, and its requester waits until its timeout or until the agent finishes.
 #[derive(Debug)]
 pub struct Collaborative {
@@ -87,17 +99,51 @@ impl Policy for Collaborative {
     }
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
-        let mut waiting = match start(session) {
-            Start::NoInput | Start::Interrupted => true,
-            Start::Answered(answer) => return Ok(answer),
-            Start::Failed(stop) => return Err(Error::UnexpectedStop(stop)),
-            Start::Pending { .. } => false,
-        };
-        // Whether the history holds input the model has not had a turn on.
-        let mut unseen = !waiting;
+        let mut work = Work::default();
+        let result = self.work(session, &mut work).await;
+        if work.under_way {
+            record_end(session, work.deliveries, &result).await?;
+        }
+        result
+    }
+}
+
+/// What the policy does between two waits.
+#[derive(Default)]
+struct Work {
+    under_way: bool,
+    /// The deliveries taken for it.
+    deliveries: Vec<DeliveryId>,
+}
+
+impl Collaborative {
+    async fn work(&self, session: &mut Session, work: &mut Work) -> Result<Arc<Message>> {
         let mut turns = TurnLoop::new(&self.turns);
+        // Whether the history holds input the model has not had a turn on.
+        let mut unseen = !matches!(start(session), Start::NoInput | Start::Interrupted);
+        if unseen {
+            let ended = session.restored_len() > 0 && latest_call_has_ended(session).await?;
+            // Unless a pass goes on from it, a history that ends in a reply brings no work.
+            let replied = matches!(start(session), Start::Answered(_) | Start::Failed(_));
+            work.under_way = !(ended && (replied || self.has_finished(session)));
+            match TurnLoop::resume(&self.turns, session).await {
+                Ok((_, Some((answer, Action::Finish)))) => return Ok(answer),
+                Ok(_) if self.has_finished(session) => return Ok(last_assistant(session)),
+                Ok((resumed, _)) => {
+                    turns = resumed;
+                    work.under_way = true;
+                }
+                Err(Error::Interrupted) => {
+                    self.interrupted(session, work).await?;
+                    if session.is_inbox_closed() {
+                        return Ok(last_assistant(session));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
         loop {
-            if waiting {
+            if !work.under_way {
                 match session.cx().wait_for_delivery().await {
                     Ok(()) => {}
                     Err(Error::Closed | Error::Interrupted) => break,
@@ -107,9 +153,11 @@ impl Policy for Collaborative {
             let closed = loop {
                 match session.try_recv() {
                     Ok(Some(d)) => {
-                        session.push(self.delivery_content.message(&d)).await?;
-                        waiting = false;
-                        unseen = true;
+                        if self.delivery_content.append(session, &d).await? {
+                            work.under_way = true;
+                            work.deliveries.push(d.id());
+                            unseen = true;
+                        }
                     }
                     Ok(None) => break false,
                     Err(Error::Closed) => break true,
@@ -119,7 +167,7 @@ impl Policy for Collaborative {
             if closed && !unseen {
                 break;
             }
-            if waiting {
+            if !work.under_way {
                 continue;
             }
 
@@ -128,36 +176,45 @@ impl Policy for Collaborative {
                 Err(e) => Err(e),
             };
             let outcome = match stepped {
-                Err(Error::Interrupted) if session.is_inbox_closed() => break,
                 Err(Error::Interrupted) => {
-                    waiting = true;
+                    self.interrupted(session, work).await?;
+                    if session.is_inbox_closed() {
+                        break;
+                    }
                     continue;
                 }
                 outcome => outcome?,
             };
             unseen = false;
-            let finish = self
-                .finish_on_tool
-                .as_deref()
-                .is_some_and(|name| succeeded(session, &outcome, name));
-            if finish || turns.next_action(session, &outcome).await? == Action::Finish {
+            if self.has_finished(session)
+                || turns.next_action(session, &outcome).await? == Action::Finish
+            {
                 break;
             }
         }
         Ok(last_assistant(session))
     }
-}
 
-/// Whether the current turn called tool `name` and a result answers one of those calls without
-/// an error.
-fn succeeded(session: &Session, outcome: &Outcome, name: &str) -> bool {
-    let ids: Vec<&str> = outcome
-        .tool_uses()
-        .into_iter()
-        .filter(|tu| tu.name == name)
-        .map(|tu| tu.id.as_str())
-        .collect();
-    session.tool_results(outcome).into_iter().any(|r| !r.is_error && ids.contains(&r.id.as_str()))
+    /// End `work`, which an interrupt stopped.
+    async fn interrupted(&self, session: &Session, work: &mut Work) -> Result<()> {
+        let Work { deliveries, .. } = std::mem::take(work);
+        record_end(session, deliveries, &Err(Error::Interrupted)).await
+    }
+
+    /// Whether the history ends with the results of the latest assistant message's tool uses, one
+    /// of them a success of the finish tool.
+    fn has_finished(&self, session: &Session) -> bool {
+        let Some(name) = &self.finish_on_tool else { return false };
+        let history = session.history();
+        let Some(at) = history.iter().rposition(|m| m.role == Role::Assistant) else {
+            return false;
+        };
+        let (calls, results) = (history[at].tool_uses(), &history[at + 1..]);
+        results.iter().all(|m| m.role == Role::Tool)
+            && results.iter().flat_map(|m| &m.content).filter_map(Block::as_tool_result).any(|r| {
+                !r.is_error && calls.iter().any(|call| call.name == *name && call.id == r.id)
+            })
+    }
 }
 
 /// The history's latest assistant message, whether a reply or seeded, or an empty one.

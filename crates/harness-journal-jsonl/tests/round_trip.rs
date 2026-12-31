@@ -25,6 +25,7 @@ fn message(agent: AgentId, text: &str) -> Arc<Event> {
         message: Arc::new(Message::user(text)),
         usage: None,
         stop: None,
+        counted: false,
     }))
 }
 
@@ -102,7 +103,7 @@ async fn reopening_continues_sequence_numbers() {
 }
 
 #[tokio::test]
-async fn a_torn_final_line_is_truncated_on_open() {
+async fn a_torn_final_line_is_ignored_and_removed_by_the_next_append() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.jsonl");
     let agent = AgentId::new();
@@ -112,10 +113,13 @@ async fn a_torn_final_line_is_truncated_on_open() {
     }
     let intact = std::fs::read(&path).unwrap();
     append_raw(&path, &format!("{{\"seq\":1,\"ts_millis\":1,\"agent\":\"{agent}\",\"eve"));
+    let torn = std::fs::read(&path).unwrap();
 
     let journal = JsonlJournal::open(&path).await.unwrap();
-    assert_eq!(std::fs::read(&path).unwrap(), intact, "the torn line is removed");
+    assert_eq!(std::fs::read(&path).unwrap(), torn, "opening changes nothing");
     journal.append(&[finished(agent)]).await.unwrap();
+    let file = std::fs::read_to_string(&path).unwrap();
+    assert!(file.as_bytes().starts_with(&intact) && file.lines().count() == 2, "{file}");
 
     let loaded = load(&journal, agent).await.unwrap();
     assert_eq!(loaded.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![0, 1]);
@@ -165,6 +169,7 @@ async fn load_returns_only_that_agents_records_in_order() {
             policy: "p".into(),
             name: None,
             resumed: false,
+            after: None,
             tool_use: None,
             lifetime: None,
         }))])
@@ -289,6 +294,7 @@ async fn a_new_agent_at_an_id_in_the_file_is_refused_including_after_reopen() {
             policy: "p".into(),
             name: None,
             resumed,
+            after: None,
             tool_use: None,
             lifetime: None,
         }))

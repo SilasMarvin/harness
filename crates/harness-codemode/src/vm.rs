@@ -40,6 +40,9 @@ use crate::output::Output;
 /// The QuickJS guest `mise run build-guest` builds from `guest/`.
 const GUEST: &[u8] = include_bytes!("../guest.wasm");
 
+/// The stack host functions have when the guest has used all of its own, in bytes.
+const HOST_STACK: usize = 1024 * 1024;
+
 struct HostState {
     cx: Cx,
     tools: Arc<ToolSet>,
@@ -259,6 +262,7 @@ fn compile(bytes: &[u8], limits: &VmLimits) -> anyhow::Result<InstancePre<HostSt
     let mut config = Config::new();
     // A trap's cause is what the model needs; its backtrace would run to hundreds of frames.
     config.consume_fuel(true).max_wasm_stack(limits.max_wasm_stack).wasm_backtrace(false);
+    config.async_stack_size(limits.max_wasm_stack + HOST_STACK);
     let engine = Engine::new(&config)?;
     let module = Module::new(&engine, bytes)?;
     let mut linker = Linker::new(&engine);

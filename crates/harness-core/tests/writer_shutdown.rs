@@ -140,7 +140,10 @@ async fn canceled_spawn_with_gated_append(fail: bool) {
     assert!(before_release.is_err(), "shutdown returned while an admitted append was held");
     tokio::time::timeout(Duration::from_secs(2), shutdown).await.unwrap();
     assert_observed_matches_journal(&journal, events).await;
-    assert_eq!(journal.inner.records().is_empty(), fail);
+    let records = journal.inner.records();
+    // The write may have been made nevertheless, so the agent is finished either way.
+    assert!(matches!(&*records.last().unwrap().event, Event::AgentFinished(_)));
+    assert_eq!(records.len(), if fail { 1 } else { 3 });
 }
 
 #[tokio::test]
@@ -149,7 +152,7 @@ async fn shutdown_waits_for_a_canceled_spawn_append_and_delivers_committed_event
 }
 
 #[tokio::test]
-async fn shutdown_waits_for_a_failed_canceled_spawn_append_without_emitting_events() {
+async fn shutdown_waits_for_a_failed_canceled_spawn_append_without_emitting_its_events() {
     canceled_spawn_with_gated_append(true).await;
 }
 

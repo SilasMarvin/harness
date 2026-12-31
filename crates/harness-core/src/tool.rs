@@ -15,13 +15,17 @@ use crate::content::Block;
 use crate::content::Content;
 use crate::content::Image;
 use crate::content::Json;
-use crate::content::Text;
 use crate::content::ToolUse;
 use crate::content::render_text;
 use crate::cx::Cx;
+use crate::depth::MAX_DEPTH;
+use crate::depth::drop_deep;
+use crate::depth::keep_fitting;
+use crate::depth::to_value;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
+use crate::foreign::Shared;
 use crate::id::AgentId;
 use crate::journal::Journal;
 use crate::provider::ToolSpec;
@@ -136,21 +140,36 @@ impl UnansweredCall {
         &self.journal
     }
 
-    /// The sub-agents the call spawned: every agent whose first `AgentSpawned` names the resumed
-    /// agent as its parent and this tool use as its `tool_use`, in the order of their first
-    /// record. Reads every agent's records.
+    /// The sub-agents the call spawned, in every run of the agent, in the order of their first
+    /// record: every agent whose first record is an `AgentSpawned` that names the resumed agent as
+    /// its parent and this tool use as its `tool_use`, and follows the message with the tool use.
+    /// One spawned before that message belongs to an earlier call with the same id. Reads every
+    /// agent's records.
     pub fn sub_agents(&self) -> BoxStream<'static, Result<AgentId>> {
         let (journal, parent, tool_use) =
             (self.journal.clone(), self.agent, self.tool_use.id.clone());
         Box::pin(async_stream::try_stream! {
+            // No checkpoint follows the message of an unanswered call.
+            let mut records = journal.load_resume(parent);
+            let mut asked = None;
+            while let Some(record) = records.next().await {
+                let record = record?;
+                if let Event::MessageAppended(appended) = &*record.event
+                    && appended.message.tool_uses().iter().any(|asks| asks.id == tool_use)
+                {
+                    asked = Some(record.seq);
+                }
+            }
             let mut agents = journal.agents();
             while let Some(agent) = agents.next().await {
                 let agent = agent?;
                 let mut records = journal.load(agent);
                 while let Some(record) = records.next().await {
-                    if let Event::AgentSpawned(spawned) = &*record?.event {
+                    let record = record?;
+                    if let Event::AgentSpawned(spawned) = &*record.event {
                         if spawned.lineage.parent() == Some(parent)
                             && spawned.tool_use.as_deref() == Some(tool_use.as_str())
+                            && asked.is_some_and(|asked| record.seq > asked)
                         {
                             yield agent;
                         }
@@ -171,7 +190,7 @@ pub struct Empty {}
 /// What a tool returns, and what a failed call shows. The model sees it as content blocks, and a
 /// program calling the tool receives it as [`to_json`](Self::to_json) gives it, which the tool's
 /// [`output_schema`](DynTool::output_schema) describes.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolValue {
     /// A JSON value. A string becomes a text block holding the string itself; any other value
     /// becomes a JSON block, which providers send to the model as compact JSON text. A program
@@ -179,18 +198,18 @@ pub enum ToolValue {
     Json(Value),
     /// A content block, such as an [`Image`], shown to the model as it is. A program receives
     /// its serialized form, such as `{"type": "image", "media_type", "data"}`.
-    Block(Box<dyn Block>),
+    Block(Block),
     /// Several parts, shown to the model in order. A program receives them as an array.
     Parts(Vec<Part>),
 }
 
 /// One part of a [`ToolValue::Parts`], read as the variant of the same name.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Part {
     /// A JSON value, as [`ToolValue::Json`].
     Json(Value),
     /// A content block, as [`ToolValue::Block`].
-    Block(Box<dyn Block>),
+    Block(Block),
 }
 
 impl ToolValue {
@@ -208,12 +227,11 @@ impl ToolValue {
         }
     }
 
-    /// The value as a program calling the tool receives it. Fails if a block cannot be
-    /// serialized.
-    pub fn to_json(&self) -> serde_json::Result<Value> {
+    /// The value as a program calling the tool receives it.
+    pub fn to_json(&self) -> Value {
         match self {
-            ToolValue::Json(value) => Ok(value.clone()),
-            ToolValue::Block(block) => serde_json::to_value(block),
+            ToolValue::Json(value) => value.clone(),
+            ToolValue::Block(block) => block.to_json(),
             ToolValue::Parts(parts) => parts.iter().map(Part::to_json).collect(),
         }
     }
@@ -226,51 +244,32 @@ impl Part {
     }
 
     /// A content block part, shown to the model as it is.
-    pub fn block(block: impl Block) -> Self {
-        Part::Block(Box::new(block))
+    pub fn block(block: impl Into<Block>) -> Self {
+        Part::Block(block.into())
     }
 
     /// The part as the content block the model sees.
-    pub fn into_block(self) -> Box<dyn Block> {
+    pub fn into_block(self) -> Block {
         match self {
             Part::Json(value) => json_block(value),
             Part::Block(block) => block,
         }
     }
 
-    /// The part as a program receives it. Fails if a block cannot be serialized.
-    pub fn to_json(&self) -> serde_json::Result<Value> {
+    /// The part as a program receives it.
+    pub fn to_json(&self) -> Value {
         match self {
-            Part::Json(value) => Ok(value.clone()),
-            Part::Block(block) => serde_json::to_value(block),
+            Part::Json(value) => value.clone(),
+            Part::Block(block) => block.to_json(),
         }
     }
 }
 
 /// `value` as a block: a string as text, anything else as JSON.
-fn json_block(value: Value) -> Box<dyn Block> {
+fn json_block(value: Value) -> Block {
     match value {
-        Value::String(text) => Box::new(Text { text }),
-        value => Box::new(Json { value }),
-    }
-}
-
-impl Clone for ToolValue {
-    fn clone(&self) -> Self {
-        match self {
-            ToolValue::Json(value) => ToolValue::Json(value.clone()),
-            ToolValue::Block(block) => ToolValue::Block(block.clone_box()),
-            ToolValue::Parts(parts) => ToolValue::Parts(parts.clone()),
-        }
-    }
-}
-
-impl Clone for Part {
-    fn clone(&self) -> Self {
-        match self {
-            Part::Json(value) => Part::Json(value.clone()),
-            Part::Block(block) => Part::Block(block.clone_box()),
-        }
+        Value::String(text) => Block::text(text),
+        value => Block::Json(Json { value }),
     }
 }
 
@@ -283,13 +282,13 @@ impl std::fmt::Display for ToolValue {
 
 impl From<Image> for ToolValue {
     fn from(image: Image) -> Self {
-        ToolValue::Block(Box::new(image))
+        ToolValue::Block(image.into())
     }
 }
 
 impl From<Image> for Part {
     fn from(image: Image) -> Self {
-        Part::Block(Box::new(image))
+        Part::Block(image.into())
     }
 }
 
@@ -312,9 +311,13 @@ impl<T: Serialize + JsonSchema + Send + 'static> ToolOutput for T {
         output_schema_for::<T>()
     }
     fn into_value(self) -> Result<ToolValue, ToolError> {
-        serde_json::to_value(self)
-            .map(ToolValue::Json)
-            .map_err(|e| ToolError::message(format!("the result is not JSON: {e}")))
+        match to_value(&self) {
+            Ok(value) => Ok(ToolValue::Json(value)),
+            Err(e) => {
+                drop_deep(self);
+                Err(ToolError::message(format!("the result is not JSON: {e}")))
+            }
+        }
     }
 }
 
@@ -546,7 +549,7 @@ impl<T: Tool> DynTool for T {
 /// Tools looked up by name: an agent's, or any set passed to
 /// [`Cx::invoke_tool`](crate::Cx::invoke_tool).
 pub struct ToolSet {
-    inner: Vec<Arc<dyn DynTool>>,
+    inner: Vec<Shared<dyn DynTool>>,
     specs: Vec<ToolSpec>,
     /// Each tool's position in `inner` and `specs`, by name.
     index: HashMap<String, usize>,
@@ -555,13 +558,21 @@ pub struct ToolSet {
 impl ToolSet {
     /// A set holding `tools`. A spec's schema is given `"type": "object"` when its root has no
     /// `type`, as an internally tagged enum's has none. Fails with [`Error::InvalidTools`] if two
-    /// tools share a name, or a tool's input schema is not a JSON object, such as `true`, or has a
-    /// `type` other than `"object"`; an agent given such tools fails to spawn with it.
+    /// tools share a name, or a tool's input schema is not a JSON object, such as `true`, has a
+    /// `type` other than `"object"`, or nests more than 127 levels deep; an agent given such tools
+    /// fails to spawn with it.
     pub fn new(tools: Vec<Arc<dyn DynTool>>) -> Result<Self> {
+        Self::of(tools.into_iter().map(Shared::new).collect())
+    }
+
+    pub(crate) fn of(tools: Vec<Shared<dyn DynTool>>) -> Result<Self> {
         let mut specs: Vec<ToolSpec> = Vec::with_capacity(tools.len());
         let mut index = HashMap::with_capacity(tools.len());
         for tool in &tools {
             let ToolSpec { name, description, input_schema: mut schema } = tool.spec();
+            let what = format!("the input schema of tool `{name}`");
+            keep_fitting([&mut schema], MAX_DEPTH, &what)
+                .map_err(|e| Error::InvalidTools(e.to_string()))?;
             if index.insert(name.clone(), specs.len()).is_some() {
                 return Err(Error::InvalidTools(format!("two tools are named `{name}`")));
             }
@@ -590,7 +601,7 @@ impl ToolSet {
 
     /// The tool named `name`.
     pub fn get(&self, name: &str) -> Option<Arc<dyn DynTool>> {
-        self.index.get(name).map(|&i| self.inner[i].clone())
+        self.index.get(name).map(|&i| Arc::clone(&self.inner[i]))
     }
 
     /// The [`ToolSpec`] of the tool named `name`, as [`specs`](Self::specs) holds it.

@@ -1,0 +1,97 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          "IgnoreInterrupts",
+          "PushUser",
+          "PushUser",
+          "PushUser",
+          {
+            "Do": {
+              "Wait": 20
+            }
+          },
+          {
+            "Do": {
+              "Background": [
+                {
+                  "AwaitDelivery": 50
+                },
+                {
+                  "Interrupt": {
+                    "to": "Me",
+                    "note": "Text"
+                  }
+                },
+                {
+                  "AwaitDelivery": 50
+                }
+              ]
+            }
+          },
+          {
+            "Do": {
+              "Wait": 1
+            }
+          },
+          "Compact",
+          "Step"
+        ]
+      }
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "CloseInbox": {
+          "Agent": 0
+        }
+      },
+      {
+        "Wait": 10
+      },
+      {
+        "Interrupt": {
+          "to": {
+            "Agent": 0
+          },
+          "note": "None"
+        }
+      },
+      {
+        "Wait": 20
+      },
+      {
+        "Interrupt": {
+          "to": {
+            "Agent": 0
+          },
+          "note": "Text"
+        }
+      }
+    ]
+  ],
+  "faults": {
+    "Listed": {
+      "append a0 4": {
+        "Slow": [
+          10,
+          10
+        ]
+      },
+      "append a0 5": {
+        "Slow": [
+          10,
+          10
+        ]
+      }
+    }
+  }
+}

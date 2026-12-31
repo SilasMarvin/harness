@@ -25,6 +25,7 @@ use harness_core::middleware::Next;
 use harness_core::middleware::ToolCall;
 use harness_core::middleware::ToolCallReq;
 use harness_middleware::TurnLimit;
+use harness_middleware::TurnWarning;
 use harness_policies::Chat;
 use harness_policies::StructuredOutput;
 use harness_tools::BashOptions;
@@ -109,7 +110,8 @@ pub fn subagent(
             .tool(Arc::new(EditTool::new(&dir, FileOptions::default()).map_err(tool)?))
             .tool(Arc::new(BashTool::new(&dir, without_secrets()).map_err(tool)?))
             .layer_tool(Arc::new(Confine(dir)))
-            .layer_model(Arc::new(TurnLimit::new(MAX_TURNS).warn_within(5, |left| {
+            .layer_model(Arc::new(TurnLimit::new(MAX_TURNS)))
+            .layer_context(Arc::new(TurnWarning::new(MAX_TURNS, 5, |left| {
                 format!("{left} turns left: wrap up and reply with your summary.")
             }))))
     }
@@ -182,13 +184,13 @@ impl Policy for Tested {
 impl Tested {
     async fn report(&self, name: &str, summary: &str) -> anyhow::Result<String> {
         let dir = &self.dir;
-        if !git(dir, &["status", "--porcelain"])?.is_empty() {
-            git(dir, &["add", "-A"])?;
+        git(dir, &["add", "-A"])?;
+        if !git(dir, &["diff-index", "--cached", "--name-only", "HEAD"])?.is_empty() {
             let title = summary.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
             let title: String = title.trim().chars().take(72).collect();
             git(dir, &["commit", "-q", "-m", &format!("{name}: {title}")])?;
         }
-        let stat = git(dir, &["diff", "--shortstat", &self.base, "HEAD"])?.trim().to_string();
+        let stat = shortstat(dir, &self.base)?;
         if stat.is_empty() {
             term::note_as(name, "", format!("{}  no change", self.label));
             return Ok(format!("No change.\n\nSummary:\n{}", summary.trim()));
@@ -196,7 +198,7 @@ impl Tested {
         let (passed, tests) = run_tests(dir, &self.test).await;
         let result = if passed { "pass" } else { "FAIL" };
         term::note_as(name, "", format!("{}  tests {result}  {stat}", self.label));
-        let diff = git(dir, &["diff", &self.base, "HEAD"])?;
+        let diff = git(dir, &["diff-tree", "-p", "-M", &self.base, "HEAD"])?;
         Ok(format!(
             "Summary:\n{}\n\nTests {result}:\n```\n{tests}\n```\n\nDiff ({stat}):\n```diff\n{}\n```",
             summary.trim(),
@@ -229,17 +231,22 @@ async fn run_tests(dir: &Path, test: &str) -> (bool, String) {
         Ok(Ok(out)) => {
             let output = String::from_utf8_lossy(&out.stdout).to_string()
                 + &String::from_utf8_lossy(&out.stderr);
-            (out.status.success(), cut_front(output.trim(), TEST_TAIL).to_string())
+            (out.status.success(), cut_front(output.trim(), TEST_TAIL))
         }
         Ok(Err(error)) => (false, format!("could not run the tests: {error}")),
         Err(_) => (false, "the tests timed out".into()),
     }
 }
 
-/// The last `max` characters of `text`.
-fn cut_front(text: &str, max: usize) -> &str {
-    let start = text.char_indices().rev().nth(max).map_or(0, |(i, _)| i);
-    &text[start..]
+/// `text`, or its last `max` characters after a line that says how many came before.
+fn cut_front(text: &str, max: usize) -> String {
+    match text.chars().count().checked_sub(max) {
+        None | Some(0) => text.into(),
+        Some(cut) => {
+            let kept: String = text.chars().skip(cut).collect();
+            format!("[characters left out here: {cut}]\n{kept}")
+        }
+    }
 }
 
 /// The worktrees of the current message's engineers, each on its own branch of `repo`; removed
@@ -285,18 +292,29 @@ impl Worktrees {
         trees.iter().filter(changed).map(|t| t.index + 1).collect()
     }
 
-    /// `git diff --shortstat` of variant `n` (from 1).
+    /// How much variant `n` (from 1) changed.
     pub fn stat(&self, n: usize) -> anyhow::Result<String> {
         let trees = self.trees.lock().unwrap();
         let tree = trees.iter().find(|t| t.index + 1 == n).context("no such variant")?;
-        Ok(git(&tree.dir, &["diff", "--shortstat", &tree.base, "HEAD"])?.trim().to_string())
+        shortstat(&tree.dir, &tree.base)
     }
 
-    /// Fast-forward the repository to variant `n` (from 1).
+    /// Fast-forward the repository to variant `n` (from 1), committed anew as the repository's
+    /// user commits: under their identity as committer, with their hooks and signature. A failure
+    /// names the engineer's commit, which outlives its worktree until git collects it.
     pub fn land(&self, n: usize) -> anyhow::Result<()> {
         let trees = self.trees.lock().unwrap();
         let tree = trees.iter().find(|t| t.index + 1 == n).context("no such variant")?;
-        git(&self.repo, &["merge", "--ff-only", "-q", &tree.branch]).map(drop)
+        let commit = git(&tree.dir, &["rev-parse", "HEAD"])?.trim().to_string();
+        let land = || {
+            git(&tree.dir, &["reset", "-q", "--soft", &tree.base])?;
+            run_git(&tree.dir, &["commit", "-q", "-C", &commit])?;
+            run_git(&self.repo, &["merge", "--ff-only", "-q", &tree.branch])
+        };
+        land().map(drop).or_else(|error| {
+            git(&tree.dir, &["reset", "-q", "--soft", &commit])?;
+            Err(error.context(format!("commit {commit} did not land")))
+        })
     }
 
     /// The worktrees' directories.
@@ -323,11 +341,30 @@ impl Drop for Worktrees {
     }
 }
 
-/// Run git in `dir` as the `fan-out` identity; its stdout.
+/// What changed in `dir` from the commit `base` to `HEAD`, as `git diff --shortstat` says it.
+fn shortstat(dir: &Path, base: &str) -> anyhow::Result<String> {
+    Ok(git(dir, &["diff-tree", "--shortstat", "-M", base, "HEAD"])?.trim().to_string())
+}
+
+/// Run git in `dir` as the `fan-out` identity, without the hooks and signatures the repository's
+/// user has for their own commits; its stdout.
 fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let identity = ["-c", "user.name=fan-out", "-c", "user.email=fan-out@localhost"];
-    let mut git = std::process::Command::new("git");
-    let out = git.arg("-C").arg(dir).args(identity).args(args).output()?;
+    let own = [
+        "-c",
+        "user.name=fan-out",
+        "-c",
+        "user.email=fan-out@localhost",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "commit.gpgSign=false",
+    ];
+    run_git(dir, &[&own, args].concat())
+}
+
+/// Run git in `dir` with the user's settings; its stdout.
+fn run_git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output()?;
     anyhow::ensure!(
         out.status.success(),
         "git {}: {}",
@@ -367,4 +404,15 @@ fn inside(root: &Path, path: &str) -> bool {
         }
     }
     resolved.starts_with(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_text_keeps_as_many_characters_as_it_may_and_says_it_is_cut() {
+        assert_eq!(cut_front("añb", 3), "añb");
+        assert_eq!(cut_front("añbc", 2), "[characters left out here: 2]\nbc");
+    }
 }

@@ -10,6 +10,7 @@ use serde::Serialize;
 
 use crate::BuildError;
 use crate::FileOptions;
+use crate::diff;
 use crate::error::invalid_arguments;
 use crate::filesystem;
 use crate::resolve_path;
@@ -20,7 +21,7 @@ use crate::unified_diff;
 // Descriptions and batch matching are adapted from Pi; see THIRD_PARTY_NOTICES.
 fn description(options: &FileOptions) -> String {
     format!(
-        "Apply targeted replacements to one UTF-8 file. Match every old_text against a unique, non-overlapping region of the original file; all edits are validated before one atomic replacement. Combine changes to the same block; keep distant changes separate. Original and resulting files must be at most {}. Returns the path and a unified diff of the change.",
+        "Apply targeted replacements to one UTF-8 file. Match every old_text against a unique, non-overlapping region of the original file; all edits are validated before one atomic replacement. Combine changes to the same block; keep distant changes separate. Original and resulting files must be at most {}. Returns the path and a unified diff of the change, cut when it is long.",
         crate::byte_size(options.max_file_bytes),
     )
 }
@@ -45,12 +46,12 @@ pub struct EditOutput {
     /// The absolute path edited.
     pub path: String,
     /// A unified diff from the original file to the edited one, labelled with the `file_path` the
-    /// call gave.
+    /// call gave, cut after 64 KiB with a notice.
     pub diff: String,
 }
 
 /// An unconfined batch editor. All edits are validated before atomic replacement.
-/// Matching normalizes line endings and falls back to Unicode/whitespace normalization.
+/// [`apply_edits`] says what each edit matches and changes.
 /// File replacement follows the same contract as [`crate::WriteFileTool`]: replacing a file keeps
 /// its Unix owner, group and mode, but not its ACLs, extended attributes or security labels.
 pub struct EditTool {
@@ -96,7 +97,7 @@ impl Tool for EditTool {
             filesystem::check_cancel(&cancel)?;
             filesystem::atomic_write(&path, updated.as_bytes(), &cancel)?;
             let path = path.display().to_string();
-            let diff = unified_diff(&label, &contents, &updated);
+            let diff = diff::shown(unified_diff(&label, &contents, &updated));
             Ok(EditOutput { path, diff })
         })
         .await

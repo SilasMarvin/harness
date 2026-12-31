@@ -1,0 +1,52 @@
+{
+  "append_takes": 50,
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Beside": {
+              "op": "Call",
+              "give_up": 30,
+              "each": [
+                [
+                  {
+                    "Wait": 5
+                  },
+                  "Record"
+                ],
+                [
+                  {
+                    "Wait": 20
+                  },
+                  {
+                    "Interrupt": {
+                      "to": "Me",
+                      "note": "None"
+                    }
+                  }
+                ]
+              ]
+            }
+          }
+        ]
+      },
+      "replies": [
+        {
+          "wait": 10,
+          "deltas": 3
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ]
+}

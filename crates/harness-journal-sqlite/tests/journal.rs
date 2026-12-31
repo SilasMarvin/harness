@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
@@ -24,6 +25,7 @@ fn event(agent: AgentId) -> Arc<Event> {
         message,
         usage: None,
         stop: None,
+        counted: false,
     }))
 }
 fn finished(agent: AgentId) -> Arc<Event> {
@@ -36,12 +38,16 @@ fn resumed(agent: AgentId) -> Arc<Event> {
     spawn_event(agent, true)
 }
 fn spawn_event(agent: AgentId, resumed: bool) -> Arc<Event> {
+    spawn_event_after(agent, resumed, None)
+}
+fn spawn_event_after(agent: AgentId, resumed: bool, after: Option<u64>) -> Arc<Event> {
     Arc::new(Event::from(harness_core::event::AgentSpawned {
         agent,
         lineage: harness_core::Lineage::root(),
         policy: "test".into(),
         name: None,
         resumed,
+        after,
         tool_use: None,
         lifetime: None,
     }))
@@ -155,6 +161,31 @@ async fn cancelled_or_dropped_follow_releases_wait_and_receiver() {
     tokio::time::timeout(Duration::from_secs(2), async { while head.changed().await.is_ok() {} })
         .await
         .unwrap();
+}
+
+/// Nothing lands after an agent's `AgentFinished`, and a read finds every append polled before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn appends_land_in_the_order_they_are_first_polled_also_when_dropped() {
+    // Appends that race for the connection can happen to land in order once.
+    for _ in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.db");
+        let db = open(&path).await;
+        // Keeps every append waiting until all have been polled.
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let agents: Vec<_> = (0..100).map(|_| AgentId::new()).collect();
+        // A task that has used up its budget is put off by whatever it waits for.
+        while tokio::task::consume_budget().now_or_never().is_some() {}
+        for agent in &agents {
+            assert!(db.append(&[event(*agent)]).now_or_never().is_none());
+        }
+        assert!(db.append(&[finished(agents[0])]).now_or_never().is_none());
+        other.execute_batch("COMMIT").unwrap();
+        let records: Vec<_> = db.scan(0).try_collect().await.unwrap();
+        let landed: Vec<_> = records.iter().filter_map(|record| record.event.agent()).collect();
+        assert_eq!(landed, [&agents[..], &agents[..1]].concat());
+    }
 }
 
 #[tokio::test]
@@ -300,6 +331,78 @@ async fn child_process_crashes_holding_an_agent() {
     db.append(&[spawned(agent)]).await.unwrap();
     // Exit without destructors, as a crash would, while holding the agent.
     std::process::exit(0);
+}
+
+/// Reads the newest record of each agent of the database `HARNESS_SQLITE_RACE_DB`, waits for the
+/// go-ahead, then resumes them all, and writes how many it got to `HARNESS_SQLITE_RACE_OUT`.
+#[tokio::test]
+async fn child_process_resumes_every_agent() {
+    let Some(path) = std::env::var_os("HARNESS_SQLITE_RACE_DB") else { return };
+    let path = std::path::PathBuf::from(path);
+    let out = std::path::PathBuf::from(std::env::var_os("HARNESS_SQLITE_RACE_OUT").unwrap());
+    let db = open(&path).await;
+    let mut read = Vec::new();
+    for agent in db.agents().try_collect::<Vec<_>>().await.unwrap() {
+        let records: Vec<Record> = db.load_resume(agent).try_collect().await.unwrap();
+        read.push((agent, records.last().unwrap().seq));
+    }
+    std::fs::write(out.with_extension("ready"), "").unwrap();
+    while !path.with_extension("go").exists() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let mut won = 0;
+    for (agent, after) in read {
+        match db.append(&[spawn_event_after(agent, true, Some(after)), event(agent)]).await {
+            Ok(()) => won += 1,
+            Err(Error::StaleResume(refused)) => assert_eq!(refused, agent),
+            Err(e) => panic!("got: {e:?}"),
+        }
+    }
+    std::fs::write(out, format!("{won}")).unwrap();
+}
+
+#[tokio::test]
+async fn of_two_processes_resuming_one_agent_exactly_one_does() {
+    const AGENTS: usize = 25;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let db = open(&path).await;
+    let agents: Vec<AgentId> = (0..AGENTS).map(|_| AgentId::new()).collect();
+    let runs: Vec<_> = agents.iter().flat_map(|a| [spawned(*a), finished(*a)]).collect();
+    db.append(&runs).await.unwrap();
+
+    let outs = [dir.path().join("first.out"), dir.path().join("second.out")];
+    let children: Vec<_> = outs
+        .iter()
+        .map(|out| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "child_process_resumes_every_agent", "--nocapture"])
+                .env("HARNESS_SQLITE_RACE_DB", &path)
+                .env("HARNESS_SQLITE_RACE_OUT", out)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let ready = async {
+        while !outs.iter().all(|out| out.with_extension("ready").exists()) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let ready = tokio::time::timeout(Duration::from_secs(60), ready).await;
+    std::fs::write(path.with_extension("go"), "").unwrap();
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+    ready.expect("both processes read the agents before either resumes one");
+
+    let won = outs.map(|out| std::fs::read_to_string(out).unwrap().parse::<usize>().unwrap());
+    assert_eq!(won[0] + won[1], AGENTS, "each agent is resumed once: {won:?}");
+    for agent in agents {
+        let records: Vec<Record> = db.load(agent).try_collect().await.unwrap();
+        let expected = ["agent_spawned", "agent_finished", "agent_spawned", "message_appended"];
+        assert_eq!(tags(&records), expected);
+    }
 }
 
 /// The owners `harness_running` names, sorted.
@@ -685,6 +788,47 @@ async fn an_agent_runs_in_one_runtime_at_a_time() {
 }
 
 #[tokio::test]
+async fn an_agent_whose_finish_could_not_be_appended_is_held_no_longer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let (poll, busy) = (Duration::from_millis(10), Duration::from_millis(50));
+    let journal = SqliteJournal::open(&path, poll, busy).await.unwrap();
+    let other = open(&path).await;
+    let [mine, others, stale, unwritable] = [(); 4].map(|()| AgentId::new());
+    for agent in [mine, others, stale, unwritable] {
+        journal.append(&[spawned(agent)]).await.unwrap();
+    }
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+    for agent in [mine, others, stale] {
+        journal.append(&[finished(agent)]).await.unwrap_err();
+    }
+    raw.execute_batch("ROLLBACK").unwrap();
+    let not_durable = Arc::new(Event::from(harness_core::event::Custom {
+        agent: unwritable,
+        kind: "note".into(),
+        data: serde_json::json!({}),
+        durable: false,
+    }));
+    journal.append(&[not_durable, finished(unwritable)]).await.unwrap_err();
+
+    // The database names this journal as the agents' owner until it next commits.
+    other.append(&[resumed(others)]).await.unwrap_err();
+    journal.append(&[spawn_event_after(mine, true, Some(1))]).await.unwrap();
+    other.append(&[resumed(others)]).await.unwrap();
+    other.append(&[resumed(unwritable)]).await.unwrap();
+
+    // Each agent is held again by the journal that resumed it.
+    for (journal, agent) in [(&journal, mine), (&other, mine), (&journal, others)] {
+        journal.append(&[resumed(agent)]).await.unwrap_err();
+    }
+    let result = journal.append(&[spawn_event_after(stale, true, Some(2))]).await;
+    assert!(matches!(result, Err(Error::StaleResume(agent)) if agent == stale), "{result:?}");
+    journal.append(&[finished(mine)]).await.unwrap();
+    other.append(&[finished(others)]).await.unwrap();
+}
+
+#[tokio::test]
 async fn abandoning_an_agent_another_runtime_runs_fails() {
     use harness_core::Agent;
     use harness_core::Harness;
@@ -793,7 +937,8 @@ async fn a_resume_that_read_before_another_runtime_finished_the_agent_fails() {
     let path = dir.path().join("journal.db");
     let agent = || Agent::new(Arc::new(ScriptedProvider::new(vec![])), Arc::new(WaitForClose));
     let first = Harness::builder(Arc::new(open(&path).await)).build();
-    let second = Harness::builder(Arc::new(open(&path).await)).build();
+    let reader = open(&path).await;
+    let second = Harness::builder(Arc::new(reader.clone())).build();
     let running = first.spawn(agent()).prompt("hello").execute().await.unwrap();
     let id = running.id();
 
@@ -808,8 +953,9 @@ async fn a_resume_that_read_before_another_runtime_finished_the_agent_fails() {
     running.join().await.unwrap();
     gate.release.notify_one();
     let (second, result) = resume.await.unwrap();
-    let message = format!("agent {id} was written to by another runtime");
-    assert!(matches!(&result, Err(Error::Journal(m)) if m.contains(&message)), "got: {result:?}");
+    assert!(matches!(&result, Err(Error::StaleResume(a)) if *a == id), "got: {result:?}");
+    let records: Vec<Record> = reader.load(id).try_collect().await.unwrap();
+    assert!(!harness_core::is_open(records), "the agent stays finished");
 
     let resumed = second.resume(id, agent()).execute().await.unwrap();
     second.endpoint().close_inbox(id).unwrap();
@@ -850,6 +996,21 @@ async fn dropping_a_journal_releases_its_agents() {
         assert!(linked.append(&[resumed(other)]).await.is_err(), "a link finds the same lock");
         linked.append(&[resumed(id)]).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn an_unfinished_stream_does_not_keep_a_dropped_journals_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let (a, b) = (open(&path).await, open(&path).await);
+    let id = AgentId::new();
+    a.append(&[spawned(id), event(id)]).await.unwrap();
+    let mut streams = [a.load(id), a.load_resume(id), a.scan(0)];
+    for stream in &mut streams {
+        stream.next().await.unwrap().unwrap();
+    }
+    drop(a);
+    b.append(&[resumed(id)]).await.unwrap();
 }
 
 #[tokio::test]
@@ -990,7 +1151,8 @@ async fn remove_superseded_keeps_what_resume_and_policies_read() {
     }));
     let interrupted =
         Arc::new(Event::from(harness_core::event::AgentInterrupted { agent, note: false }));
-    db.append(&[spawned(agent), event(agent), event(agent), interrupted, note]).await.unwrap();
+    db.append(&[spawned(agent), event(agent)]).await.unwrap();
+    db.append(&[note, event(agent), interrupted]).await.unwrap();
     db.append(&[checkpoint(agent, "first"), event(agent)]).await.unwrap();
     db.append(&[checkpoint(agent, "second"), event(agent), event(agent)]).await.unwrap();
     let plain = AgentId::new();
@@ -1038,6 +1200,113 @@ async fn remove_superseded_keeps_what_resume_and_policies_read() {
     assert_eq!(db.remove_superseded(agent).await.unwrap(), 0);
     assert_eq!(db.remove_superseded(plain).await.unwrap(), 0, "no checkpoint");
     assert_eq!(db.load(plain).try_collect::<Vec<_>>().await.unwrap().len(), 2);
+}
+
+/// Appends a reply that another program's model made, and then a summary of the history.
+struct AppendsAReply;
+
+#[async_trait]
+impl harness_core::Policy for AppendsAReply {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "AppendsAReply".into()
+    }
+
+    async fn run(
+        &self,
+        session: &mut harness_core::Session,
+    ) -> Result<Arc<harness_core::Message>, Error> {
+        let reply = Arc::new(harness_core::Message::assistant("made elsewhere"));
+        let usage = harness_core::Usage { input_tokens: 1_000, ..Default::default() };
+        let stop = harness_core::StopReason::EndTurn;
+        session.append_reply(harness_core::Outcome::new(reply.clone(), stop, usage)).await?;
+        session.push(harness_core::Message::user("next")).await?;
+        let summary = vec![Arc::new(harness_core::Message::user("summary"))];
+        session.checkpoint_context(summary).await?;
+        Ok(reply)
+    }
+}
+
+#[tokio::test]
+async fn remove_superseded_keeps_the_usage_of_a_reply_made_elsewhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("journal.db")).await;
+    let harness = harness_core::Harness::builder(Arc::new(db.clone())).build();
+    let provider = Arc::new(harness_testing::ScriptedProvider::new([]));
+    let agent = harness_core::Agent::new(provider, Arc::new(AppendsAReply));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+    harness.shutdown().await;
+    let used = || async {
+        let records: Vec<Record> = db.load(handle.id()).try_collect().await.unwrap();
+        harness_core::usage(records)
+    };
+    assert_eq!(used().await, handle.usage());
+    assert!(db.remove_superseded(handle.id()).await.unwrap() > 0);
+    assert_eq!(used().await, handle.usage());
+}
+
+/// What an agent journals together for a step of its work that used `tokens`.
+fn step(agent: AgentId, kind: usize, tokens: u64) -> Vec<Arc<Event>> {
+    use harness_core::event::ModelCallCompleted;
+    let usage = harness_core::Usage { input_tokens: tokens, ..Default::default() };
+    let stop = harness_core::StopReason::EndTurn;
+    let reply = |counted| {
+        Arc::new(Event::from(harness_core::event::MessageAppended {
+            agent,
+            message: Arc::new(harness_core::Message::assistant("reply")),
+            usage: Some(usage),
+            stop: Some(harness_core::StopReason::EndTurn),
+            counted,
+        }))
+    };
+    let completed = |turn| {
+        Arc::new(Event::from(ModelCallCompleted {
+            agent,
+            call: 1,
+            turn,
+            stop: stop.clone(),
+            usage,
+        }))
+    };
+    match kind {
+        0 => vec![reply(false), completed(Some(1))],
+        1 => vec![completed(None)],
+        2 => vec![reply(true)],
+        3 => vec![reply(false)],
+        4 => vec![event(agent)],
+        _ => vec![checkpoint(agent, "earlier")],
+    }
+}
+
+/// Whatever of a call, a sample, a sample appended, a reply made elsewhere, a message and a
+/// checkpoint come before the newest checkpoint, in any order.
+#[tokio::test]
+async fn remove_superseded_changes_no_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("journal.db")).await;
+    let used = async |agent| {
+        let records: Vec<Record> = db.load(agent).try_collect().await.unwrap();
+        harness_core::usage(records)
+    };
+    for steps in 0..6_usize.pow(3) {
+        let steps = [steps % 6, steps / 6 % 6, steps / 36];
+        let agent = AgentId::new();
+        let mut events = vec![spawned(agent)];
+        for (i, kind) in steps.into_iter().enumerate() {
+            events.extend(step(agent, kind, 10_u64.pow(i as u32)));
+        }
+        events.push(checkpoint(agent, "newest"));
+        events.extend(step(agent, 0, 1_000));
+        db.append(&events).await.unwrap();
+        let before = used(agent).await;
+        let removed = db.remove_superseded(agent).await.unwrap();
+        assert_eq!(used(agent).await, before, "{steps:?}");
+        assert_eq!(db.remove_superseded(agent).await.unwrap(), 0, "{steps:?}");
+        if !steps.contains(&3) {
+            let removable = steps.iter().filter(|kind| **kind != 1).count();
+            assert_eq!(removed, removable as u64, "{steps:?}");
+        }
+    }
 }
 
 fn copy(r: &Record) -> Record {
@@ -1089,12 +1358,31 @@ async fn a_resume_that_read_before_removal_fails() {
     };
     let (result, removed) = tokio::join!(resume, remove);
     assert!(removed > 0);
-    let message = format!("agent {id}'s records were removed while it was being resumed");
     let result = result.map(|_| ());
-    assert!(matches!(&result, Err(Error::Journal(m)) if m.contains(&message)), "got: {result:?}");
-    let left: Vec<Record> = db.load(id).try_collect().await.unwrap();
-    assert_eq!(tags(&left), ["agent_spawned", "agent_finished"]);
+    assert!(matches!(&result, Err(Error::StaleResume(a)) if *a == id), "got: {result:?}");
+    assert!(db.load(id).try_collect::<Vec<_>>().await.unwrap().is_empty());
+    let result = harness.resume(id, idle_agent()).execute().await.map(|_| ());
+    assert!(matches!(&result, Err(Error::NotJournaled(a)) if *a == id), "got: {result:?}");
     harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_resume_that_read_before_superseded_records_were_removed_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("journal.db")).await;
+    let id = AgentId::new();
+    let run = [spawned(id), event(id), event(id), finished(id)];
+    db.append(&run).await.unwrap();
+    // The checkpoint alone, then with records after it.
+    for later in [vec![], vec![event(id)]] {
+        db.append(&[event(id), checkpoint(id, "summary")]).await.unwrap();
+        db.append(&later).await.unwrap();
+        let read: Vec<Record> = db.load_resume(id).try_collect().await.unwrap();
+        assert!(db.remove_superseded(id).await.unwrap() > 0);
+        let after = read.last().map(|r| r.seq);
+        db.append(&[spawn_event_after(id, true, after)]).await.unwrap();
+        db.append(&[finished(id)]).await.unwrap();
+    }
 }
 
 #[tokio::test]

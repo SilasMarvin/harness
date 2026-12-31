@@ -1,0 +1,36 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Receive": 50
+          },
+          "PushUser",
+          "Step"
+        ]
+      }
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ],
+    [
+      {
+        "Wait": 10
+      },
+      {
+        "Resume": {
+          "agent": 0,
+          "elsewhere": true
+        }
+      }
+    ]
+  ]
+}

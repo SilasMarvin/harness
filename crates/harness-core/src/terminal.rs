@@ -1,14 +1,18 @@
-use std::panic::AssertUnwindSafe;
+use std::mem::discriminant;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::FutureExt;
 use futures::StreamExt;
 
 use crate::agent::AgentHandle;
 use crate::content::Content;
 use crate::content::Message;
 use crate::content::Role;
+use crate::cx::CallState;
+use crate::depth::MAX_DEPTH;
+use crate::depth::dismantle;
+use crate::depth::fits;
+use crate::driver::checked_value;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
@@ -17,7 +21,8 @@ use crate::event::ModelAttemptStarted;
 use crate::event::TextDelta;
 use crate::event::ThinkingDelta;
 use crate::event::ToolInputDelta;
-use crate::harness::panic_message;
+use crate::foreign;
+use crate::foreign::Guarded;
 use crate::middleware::ContextUpdate;
 use crate::middleware::ContextUpdateReq;
 use crate::middleware::ModelCall;
@@ -38,13 +43,17 @@ use crate::session::Outcome;
 use crate::subscription::Event;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
+use crate::watched::Stop;
 
 pub(crate) struct SpawnTerminal;
 
 #[async_trait]
 impl Terminal<Spawn> for SpawnTerminal {
     async fn run(&self, req: SpawnReq) -> Result<AgentHandle> {
-        AgentHandle::start(req).await
+        let failed = req.failed.clone();
+        crate::spawn::start(req).await.inspect_err(|error| {
+            let _ = failed.set(discriminant(error));
+        })
     }
 }
 
@@ -53,13 +62,20 @@ pub(crate) struct ModelCallTerminal;
 #[async_trait]
 impl Terminal<ModelCall> for ModelCallTerminal {
     async fn run(&self, req: ModelCallReq) -> Result<Outcome> {
-        let ModelCallReq { request, provider, cx } = req;
+        let ModelCallReq { request, provider, turn: _, cx } = req;
         let agent = cx.agent_id();
-        let (call, attempt) = cx.next_attempt();
         let model = provider.model().to_string();
-        cx.telemetry(ModelAttemptStarted { agent, call, attempt, model });
-        let events = cx.inner.events.clone();
+        let driver = cx.driver().clone();
+        // Not for a middleware that kept `next` until its call had ended.
+        let started = driver.start_in(cx.scope(), || {
+            let (call, attempt) = cx.next_attempt();
+            let started = ModelAttemptStarted { agent, call, attempt, model };
+            ((call, attempt), started.into())
+        });
+        let (call, attempt) = started.map_err(|_| Error::Cancelled)?;
         let state = cx.call_state().cloned();
+        let stop = cx.stop().clone();
+        let failed = FailedAttempt { state: state.clone(), attempt, stop: Some(stop.clone()) };
         let on_delta = move |delta: Delta| {
             let event = match delta {
                 Delta::Text(text) => {
@@ -73,70 +89,88 @@ impl Terminal<ModelCall> for ModelCallTerminal {
                     Event::from(ToolInputDelta { agent, call, tool_use, name, json })
                 }
             };
-            events.emit(Arc::new(event));
+            driver.publish(event);
         };
 
-        let streamed = run_provider_stream(provider, request, cx.cancel_token(), on_delta).await;
+        let streamed = run_provider_stream(provider, request, &stop, on_delta).await;
         let (content, stop, usage) = match streamed {
             Err(e) if !matches!(e, Error::Cancelled) => {
                 let error = e.to_string();
+                if let Some(state) = cx.call_state() {
+                    state.forget(attempt);
+                }
                 cx.telemetry(ModelAttemptFailed { agent, call, attempt, error });
                 return Err(e);
             }
             other => other?,
         };
+        failed.replied();
         let message = Arc::new(Message { role: Role::Assistant, content });
         Ok(Outcome::new(message, stop, usage))
     }
 }
 
+/// Forgets what an attempt streamed when it is dropped, because the attempt failed or a middleware
+/// gave it up, unless the call was stopped: then it is what an interrupt keeps.
+struct FailedAttempt {
+    state: Option<Arc<CallState>>,
+    attempt: u32,
+    /// Stops the call. `None` once the attempt has its reply.
+    stop: Option<Arc<Stop>>,
+}
+
+impl FailedAttempt {
+    fn replied(mut self) {
+        self.stop = None;
+    }
+}
+
+impl Drop for FailedAttempt {
+    fn drop(&mut self) {
+        if let (Some(state), Some(stop)) = (&self.state, &self.stop)
+            && !stop.signal().is_fired()
+        {
+            state.forget(self.attempt);
+        }
+    }
+}
+
+/// Read a call's reply. The first [`ProviderEvent::Done`] or [`ProviderEvent::Error`] ends it.
 async fn run_provider_stream(
     provider: Arc<dyn Provider>,
     request: ModelRequest,
-    cancel: tokio_util::sync::CancellationToken,
+    stop: &Stop,
     mut on_delta: impl FnMut(Delta) + Send,
 ) -> Result<(Content, StopReason, crate::provider::Usage)> {
-    let mut stream = provider.complete(request);
-    let mut final_content: Option<Content> = None;
-    let mut final_stop: Option<StopReason> = None;
-    let mut final_usage = crate::provider::Usage::default();
-    let mut errored: Option<ProviderError> = None;
-
+    let provider = Guarded::new(provider);
+    let mut stream = Guarded::new(provider.complete(request));
     loop {
-        tokio::select! {
+        let event = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(Error::Cancelled),
-            next = stream.next() => {
-                let Some(ev) = next else { break };
-                match ev {
-                    ProviderEvent::Delta(delta) => on_delta(delta),
-                    ProviderEvent::Done { content, stop, usage } => {
-                        final_content = Some(content);
-                        final_stop = Some(stop);
-                        final_usage = usage;
-                    }
-                    ProviderEvent::Error(e) => errored = Some(e),
-                }
+            () = stop.signal().wait() => return Err(Error::Cancelled),
+            event = stream.next() => event,
+        };
+        match event {
+            Some(ProviderEvent::Delta(delta)) => on_delta(delta),
+            Some(ProviderEvent::Done { content, stop, usage }) => {
+                return Ok((content, stop, usage));
             }
+            Some(ProviderEvent::Error(error)) => return Err(Error::Provider(error)),
+            None => return Err(ProviderError::stream("stream ended without Done").into()),
         }
     }
-
-    if let Some(err) = errored {
-        return Err(Error::Provider(err));
-    }
-    let content = final_content.unwrap_or_default();
-    let stop = final_stop.ok_or_else(|| ProviderError::stream("stream ended without Done"))?;
-    Ok((content, stop, final_usage))
 }
 
-/// Run a tool call through `chain`, turning a panic into a failed call.
+/// Run a tool call through `chain` until `stop`, turning a panic into a failed call.
 pub(crate) async fn run_tool_chain(
+    stop: &Stop,
     chain: Next<ToolCall>,
     req: ToolCallReq,
 ) -> Result<ToolValue, ToolError> {
-    match AssertUnwindSafe(chain.run(req)).catch_unwind().await {
-        Ok(result) => result,
-        Err(panic) => Err(ToolError::message(format!("tool panicked: {}", panic_message(&panic)))),
+    match foreign::run_until(stop.signal(), || chain.run(req)).await {
+        None => Err(Error::Cancelled.into()),
+        Some(Ok(result)) => result,
+        Some(Err(panic)) => Err(ToolError::message(format!("tool panicked: {panic}"))),
     }
 }
 
@@ -145,9 +179,19 @@ pub(crate) struct ToolCallTerminal;
 #[async_trait]
 impl Terminal<ToolCall> for ToolCallTerminal {
     async fn run(&self, req: ToolCallReq) -> Result<ToolValue, ToolError> {
+        // As when a middleware kept `next` until its call had ended.
+        if req.cx.stop().signal().is_fired() {
+            return Err(Error::Cancelled.into());
+        }
+        if !fits(&req.input, MAX_DEPTH) {
+            dismantle(req.input);
+            return Err(ToolError::message(format!(
+                "invalid arguments: they nest more than {MAX_DEPTH} levels deep"
+            )));
+        }
         if !req.input.is_object() {
             return Err(ToolError::message(format!(
-                "invalid tool arguments: expected a JSON object, got: {}",
+                "invalid arguments: expected a JSON object, got: {}",
                 truncated_raw(&req.input)
             )));
         }
@@ -155,7 +199,7 @@ impl Terminal<ToolCall> for ToolCallTerminal {
             .tools
             .get(&req.name)
             .ok_or_else(|| ToolError::message(unknown_tool(&req.name, &req.tools)))?;
-        tool.invoke(req.input, req.cx).await
+        checked_value(tool.invoke(req.input, req.cx).await)
     }
 }
 

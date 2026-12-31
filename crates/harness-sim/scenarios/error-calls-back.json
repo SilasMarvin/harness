@@ -1,0 +1,4 @@
+{
+  "agents": [{"policy": "Chat", "in_model": [{"Cancel": "Me"}, {"FailHolding": [{"Look": 0}]}]}],
+  "clients": [[{"Spawn": {"agent": 0, "lifetime": "detached"}}]]
+}

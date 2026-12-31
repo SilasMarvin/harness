@@ -1,9 +1,10 @@
 //! The agent tree: lineage and depth for sub-agents and resumed agents, and telling shutdown
 //! from cancel.
 
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -61,7 +62,32 @@ impl Policy for Nest {
     }
 }
 
-type Causes = Arc<Mutex<Vec<(AgentId, Option<CancelCause>)>>>;
+/// An agent that was cancelled, and its cause.
+type Found = (AgentId, Option<CancelCause>);
+
+/// What the agents of a test that run `AwaitCancel` do.
+#[derive(Clone, Default)]
+struct Causes {
+    waiting: Arc<AtomicUsize>,
+    found: Arc<Mutex<Vec<Found>>>,
+}
+
+impl Causes {
+    /// The agents that were cancelled so far.
+    fn found(&self) -> Vec<Found> {
+        self.found.lock().unwrap().clone()
+    }
+
+    /// Returns once `agents` of them wait for their tokens, and so report a cause when cancelled.
+    async fn wait_for(&self, agents: usize) {
+        let all = async {
+            while self.waiting.load(Ordering::SeqCst) < agents {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), all).await.expect("the agents wait");
+    }
+}
 
 /// Waits for its token, then reports its cancel cause and fails with `Cancelled`. With `child`
 /// set, first spawns a local child with the same policy and joins it after the cancel.
@@ -86,11 +112,12 @@ impl Policy for AwaitCancel {
             }
             false => None,
         };
+        self.causes.waiting.fetch_add(1, Ordering::SeqCst);
         cx.cancel_token().cancelled().await;
         if let Some(child) = child {
             let _ = child.join().await;
         }
-        self.causes.lock().unwrap().push((cx.agent_id(), cx.cancel_cause()));
+        self.causes.found.lock().unwrap().push((cx.agent_id(), cx.cancel_cause()));
         Err(Error::Cancelled)
     }
 }
@@ -217,21 +244,13 @@ async fn shutdown_is_journaled_as_shut_down_and_a_cancel_as_cancelled() {
     let cancelled_id = cancelled.id();
     let stopped = harness.spawn(agent(policy)).prompt("").execute().await.unwrap();
     let stopped_id = stopped.id();
-    let spawned =
-        || journal.records().iter().filter(|r| matches!(*r.event, Event::AgentSpawned(_))).count();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while spawned() < 4 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("both agents spawn their children");
+    causes.wait_for(4).await;
 
     // Cancel, then shut down at once: the cancel was first, so it is the cause.
     cancelled.cancel();
     harness.shutdown().await;
 
-    let causes = causes.lock().unwrap().clone();
+    let causes = causes.found();
     let cause_of = |id| causes.iter().find(|(a, _)| *a == id).unwrap().1;
     assert_eq!(cause_of(cancelled_id), Some(CancelCause::Cancelled));
     assert_eq!(cause_of(stopped_id), Some(CancelCause::ShutDown));
@@ -269,7 +288,7 @@ async fn cancelling_a_test_cx_cancels_only_it_and_its_sub_agents() {
     cx.cancel(cx.agent_id()).unwrap();
     assert_eq!(cx.cancel_cause(), Some(CancelCause::Cancelled));
     assert!(matches!(child.join().await, Err(Error::Cancelled)));
-    assert_eq!(causes.lock().unwrap().len(), 1, "the bystander is still running");
+    assert_eq!(causes.found().len(), 1, "the bystander is still running");
     harness.shutdown().await;
     assert!(matches!(bystander.join().await, Err(Error::ShutDown)));
 }
@@ -335,21 +354,9 @@ async fn a_resumed_sub_agent_is_not_cancelled_with_its_resumed_parent() {
     let policy = AwaitCancel { child: true, causes: causes.clone() };
     let parent = first.spawn(agent(policy)).prompt("").execute().await.unwrap();
     let parent_id = parent.id();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while journal
-            .records()
-            .iter()
-            .filter(|r| matches!(*r.event, Event::AgentSpawned(_)))
-            .count()
-            < 2
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the parent spawns its child");
+    causes.wait_for(2).await;
     first.shutdown().await;
-    let child_id = causes.lock().unwrap().iter().map(|(id, _)| *id).find(|id| *id != parent_id);
+    let child_id = causes.found().iter().map(|(id, _)| *id).find(|id| *id != parent_id);
     let child_id = child_id.expect("the child stopped");
 
     let restarted = Harness::builder(journal.clone()).build();
@@ -361,7 +368,7 @@ async fn a_resumed_sub_agent_is_not_cancelled_with_its_resumed_parent() {
 
     parent.cancel();
     assert!(matches!(parent.join().await, Err(Error::Cancelled)));
-    assert_eq!(causes.lock().unwrap().len(), 1, "the resumed child is still running");
+    assert_eq!(causes.found().len(), 1, "the resumed child is still running");
     restarted.shutdown().await;
     assert!(matches!(child.join().await, Err(Error::ShutDown)));
 }
@@ -395,23 +402,17 @@ async fn agents_are_cancelled_by_id_from_an_endpoint_or_another_agent() {
     let main = harness.endpoint();
     let waiting = |child| agent(AwaitCancel { child, causes: causes.clone() });
 
-    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     let parent = harness.spawn(waiting(true)).prompt("").execute().await.unwrap();
-    let mut spawned = 0;
-    while spawned < 2 {
-        if let Event::AgentSpawned(_) = &*events.recv().await.unwrap() {
-            spawned += 1;
-        }
-    }
+    causes.wait_for(2).await;
     main.cancel(parent.id()).unwrap();
     assert!(matches!(parent.join().await, Err(Error::Cancelled)));
-    assert_eq!(causes.lock().unwrap().len(), 2, "the parent's sub-agent is cancelled with it");
+    assert_eq!(causes.found().len(), 2, "the parent's sub-agent is cancelled with it");
 
     let target = harness.spawn(waiting(false)).prompt("").execute().await.unwrap();
     let cx = Cx::for_test(&harness);
     cx.cancel(target.id()).unwrap();
     assert!(matches!(target.join().await, Err(Error::Cancelled)));
-    assert_eq!(causes.lock().unwrap().last(), Some(&(target.id(), Some(CancelCause::Cancelled))));
+    assert_eq!(causes.found().last(), Some(&(target.id(), Some(CancelCause::Cancelled))));
     assert_eq!(cx.cancel_cause(), None, "cancelling another agent leaves the caller running");
     harness.shutdown().await;
 }

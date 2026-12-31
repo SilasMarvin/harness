@@ -1,0 +1,56 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          "IgnoreErrors",
+          {
+            "Do": {
+              "Wait": 10
+            }
+          },
+          {
+            "Do": {
+              "Spawn": {
+                "agent": 1,
+                "lifetime": "agent"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Do": {
+              "Wait": 5000
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Wait": 5
+      },
+      {
+        "Wait": 5
+      },
+      {
+        "Cancel": {
+          "Agent": 0
+        }
+      }
+    ]
+  ]
+}

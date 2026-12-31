@@ -7,6 +7,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::AgentId;
+use harness_core::Block;
 use harness_core::Cx;
 use harness_core::Error;
 use harness_core::Event;
@@ -82,7 +83,7 @@ async fn tool_uses_added_by_middleware_are_dispatched() {
             let mut outcome = next.run(req).await?;
             let mut message = (*outcome.message).clone();
             let tool_use = ToolUse { id: "added".into(), name: "echo".into(), input: json!({}) };
-            message.content.push(Box::new(tool_use));
+            message.content.push(Block::ToolUse(tool_use));
             outcome.message = Arc::new(message);
             Ok(outcome)
         }
@@ -139,7 +140,7 @@ fn echo_use(id: &str) -> Message {
     let input = json!({"text": "x"});
     Message::new(
         Role::Assistant,
-        vec![Box::new(ToolUse { id: id.into(), name: "echo".into(), input })],
+        vec![Block::ToolUse(ToolUse { id: id.into(), name: "echo".into(), input })],
     )
 }
 
@@ -156,7 +157,7 @@ impl Middleware<ModelCall> for DropTools {
 
 /// The text of the tool result `message` holds, and whether it is an error.
 fn answer(message: &Message) -> (String, bool) {
-    let result = message.content[0].as_any().downcast_ref::<harness_core::ToolResult>().unwrap();
+    let result = message.content[0].as_tool_result().unwrap();
     (harness_core::render_text(&result.content), result.is_error)
 }
 
@@ -257,7 +258,8 @@ async fn call_and_push_refuse_to_run_past_unanswered_tool_uses() {
         other => panic!("expected UnansweredToolUses, got {other:?}"),
     }
     assert_eq!(provider.calls(), 1, "the second call never reaches the provider");
-    assert_eq!(history.len(), 2, "nothing is appended after the unanswered tool use");
+    assert_eq!(history.len(), 3, "the finish answers the tool use, and nothing else is appended");
+    assert_eq!(history[2].role, Role::Tool);
 }
 
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -538,32 +540,33 @@ impl harness_core::Journal for SlowJournal {
     }
 }
 
-/// Abandons a push under a timeout, then pushes again.
-struct AbandonPush;
+/// Drops a push under a timeout, then pushes again.
+struct DropPush;
 
 #[async_trait]
-impl Policy for AbandonPush {
+impl Policy for DropPush {
     fn name(&self) -> std::borrow::Cow<'static, str> {
-        "AbandonPush".into()
+        "DropPush".into()
     }
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         let abandoned = std::time::Duration::from_millis(10);
         let first = tokio::time::timeout(abandoned, session.push(Message::user("a"))).await;
         assert!(first.is_err(), "the push is still journaling");
+        assert!(session.history().is_empty());
         session.push(Message::user("b")).await?;
-        unreachable!("the second push must fail")
+        let history: Vec<String> = session.history().iter().map(|m| m.text()).collect();
+        Ok(Arc::new(Message::assistant(history.join(","))))
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_append_dropped_mid_write_fails_every_later_append() {
+async fn a_push_dropped_mid_write_takes_effect_before_the_next() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(Arc::new(SlowJournal(journal.clone()))).build();
-    let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(AbandonPush));
+    let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(DropPush));
     let handle = harness.spawn(agent).execute().await.unwrap();
-    let result = handle.join().await;
-    assert!(matches!(&result, Err(Error::Journal(m)) if m.contains("dropped")), "{result:?}");
+    assert_eq!(handle.join().await.unwrap().text(), "a,b");
     harness.shutdown().await;
 }
 

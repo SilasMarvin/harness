@@ -106,8 +106,9 @@ pub(crate) fn read_text(path: &Path, max_bytes: u64) -> Result<String, ToolError
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // Opening a FIFO must not block before we can reject its file type.
-        open.custom_flags(libc::O_NONBLOCK);
+        // Opening a FIFO must not block, nor a terminal become this process's controlling one,
+        // before we can reject its file type.
+        open.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
     }
     let file = open.open(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -218,10 +219,16 @@ pub(crate) fn atomic_write(
     };
     let parent =
         target.parent().ok_or_else(|| invalid_arguments("file path must have a parent"))?;
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".harness-")
-        .tempfile_in(parent)
-        .map_err(|e| io_error("create temporary", parent, e))?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".harness-");
+    #[cfg(unix)]
+    if metadata.is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        // The umask applies. A replacement stays private until it has the original's mode.
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut temporary =
+        builder.tempfile_in(parent).map_err(|e| io_error("create temporary", parent, e))?;
     let result = (|| {
         temporary.write_all(bytes).map_err(|e| io_error("write", temporary.path(), e))?;
         if let Some(metadata) = metadata.as_ref() {
@@ -365,6 +372,17 @@ mod tests {
         ));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_gets_the_mode_other_programs_new_files_get() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |name| std::fs::metadata(dir.path().join(name)).unwrap().permissions().mode();
+        std::fs::File::create(dir.path().join("plain")).unwrap();
+        atomic_write(&dir.path().join("new"), b"x", &CancellationToken::new()).unwrap();
+        assert_eq!(mode("new"), mode("plain"));
     }
 
     #[test]
@@ -525,7 +543,7 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let first = tokio::spawn(mutate(CancellationToken::new(), move |_| {
             entered_tx.send(()).unwrap();
-            release_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            release_rx.recv().unwrap();
             Ok(())
         }));
         entered_rx.await.unwrap();
@@ -536,15 +554,9 @@ mod tests {
         let waiter = tokio::spawn(mutate::<()>(waiter_cancel, |_| panic!("cancelled waiter ran")));
         cancelled.cancel();
         assert!(matches!(waiter.await.unwrap(), Err(ToolError::Cancelled(CancelCause::Cancelled))));
-        let mut next = tokio::spawn(mutate(CancellationToken::new(), |_| Ok(())));
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(50), &mut next).await.is_err()
-        );
+        let mut next = std::pin::pin!(mutate(CancellationToken::new(), |_| Ok(())));
+        assert!(futures::poll!(&mut next).is_pending(), "the abandoned worker released the lock");
         release_tx.send(()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), next)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        next.await.unwrap();
     }
 }

@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::process::Command;
 
 pub struct RepoContext {
@@ -6,13 +7,17 @@ pub struct RepoContext {
     pub paths: Vec<String>,
 }
 
-pub fn load() -> RepoContext {
-    let Some(root) = git(&["rev-parse", "--show-toplevel"]) else {
+/// What is dirty in the repository that `dir` is in.
+pub fn load(dir: &Path) -> RepoContext {
+    let Some(root) = git(dir, &["rev-parse", "--show-toplevel"]) else {
         return RepoContext { diff: String::new(), paths: Vec::new() };
     };
-    let diff = git(&["diff", "--no-color"]).unwrap_or_default();
-    let names = git(&["diff", "--name-only"]).unwrap_or_default();
-    let paths = names.lines().filter(|l| !l.is_empty()).map(|p| format!("{root}/{p}")).collect();
+    let root = root.trim_end_matches('\n');
+    let diff = git(dir, &["diff", "--no-color", "--no-ext-diff", "--no-relative"]);
+    let diff = diff.unwrap_or_default().trim().to_string();
+    // Without `-z` git quotes and escapes a name that is not plain ASCII.
+    let names = git(dir, &["diff", "--name-only", "--no-relative", "-z"]).unwrap_or_default();
+    let paths = names.split_terminator('\0').map(|p| format!("{root}/{p}")).collect();
     RepoContext { diff, paths }
 }
 
@@ -44,12 +49,12 @@ pub fn render(ctx: &RepoContext) -> String {
     out
 }
 
-fn git(args: &[&str]) -> Option<String> {
-    let out = Command::new("git").args(args).output().ok()?;
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git").args(args).current_dir(dir).output().ok()?;
     if !out.status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(test)]
@@ -64,5 +69,29 @@ mod tests {
         assert!(rendered.contains("truncated to 31999 bytes"));
         assert!(rendered.contains(&format!("```\n{prefix}\n... (truncated")));
         assert!(!rendered.contains('…'));
+    }
+
+    #[test]
+    fn dirty_files_are_named_as_they_are_on_disk() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().canonicalize().unwrap();
+        let names = [" leading space", "a \"quoted\" name", "größe.txt"];
+        let write = |text: &str| names.map(|name| std::fs::write(root.join(name), text).unwrap());
+        write("one\n");
+        for args in [["init", "-q"], ["add", "-A"]] {
+            assert!(git(&root, &args).is_some());
+        }
+        write("two\n");
+        let context = load(&root);
+        assert_eq!(context.paths, names.map(|name| format!("{}/{name}", root.display())));
+        assert!(context.diff.contains("+two"));
+
+        let below = root.join("below");
+        std::fs::create_dir(&below).unwrap();
+        for args in [["config", "diff.external", "false"], ["config", "diff.relative", "true"]] {
+            assert!(git(&root, &args).is_some());
+        }
+        let configured = load(&below);
+        assert_eq!((configured.paths, configured.diff), (context.paths, context.diff));
     }
 }

@@ -10,6 +10,7 @@ use harness_core::ModelRequest;
 use harness_core::Provider;
 use harness_core::ProviderEvent;
 use harness_core::Role;
+use harness_testing::PreservedThinking;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use navigator::Pairing;
@@ -70,8 +71,8 @@ async fn pair(repo: &Path, driver: Arc<dyn Provider>, navigator: Arc<dyn Provide
         repo: repo.to_path_buf(),
         task: "Document Money.".into(),
         rules: "Say things once.".into(),
-        driver,
-        navigator,
+        driver: Arc::new(PreservedThinking::new(driver)),
+        navigator: Arc::new(PreservedThinking::new(navigator)),
     };
     tokio::time::timeout(Duration::from_secs(20), navigator::run(pairing))
         .await
@@ -98,12 +99,15 @@ async fn an_edit_reaches_the_navigator_and_its_note_the_drivers_next_turn() {
         Step::text("ok"),
         Step::text("ok"),
     ]));
-    // The driver's second call waits for the navigator's note, so its third turn is the first
-    // that can see it.
+    // The navigator starts once the driver has made its second call, which waits for the
+    // navigator's note. So the note comes during that call, and the driver's next turn is its
+    // third.
     let reviewed = navigator.clone();
     let held = gate(&driver, 1, Arc::new(move || reviewed.calls() >= 2));
+    let called = held.clone();
+    let after = gate(&navigator, 0, Arc::new(move || called.calls.load(Ordering::SeqCst) >= 2));
 
-    let report = pair(repo.path(), held, navigator.clone()).await;
+    let report = pair(repo.path(), held, after).await;
 
     let (role, edit) = last_message(&navigator, 0);
     assert_eq!(role, Role::User);

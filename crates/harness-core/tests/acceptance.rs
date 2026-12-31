@@ -14,6 +14,7 @@ use common::ToolLoop;
 use harness_core::Agent;
 use harness_core::AgentHandle;
 use harness_core::AgentId;
+use harness_core::Block;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Event;
@@ -26,7 +27,6 @@ use harness_core::Record;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::ToolError;
-use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::middleware::Middleware;
@@ -56,12 +56,8 @@ async fn tool_round_trip() {
     agent = agent.tool(Arc::new(EchoTool));
     let handle = harness.spawn(agent).prompt("use echo").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
-    let text: String = msg
-        .content
-        .iter()
-        .filter_map(|b| b.as_any().downcast_ref::<harness_core::Text>())
-        .map(|t| t.text.clone())
-        .collect();
+    let text: String =
+        msg.content.iter().filter_map(Block::as_text).map(|t| t.text.clone()).collect();
     assert_eq!(text, "done");
 }
 
@@ -77,11 +73,7 @@ async fn mixed_valid_and_unknown_tool_in_one_turn_produces_one_message_per_resul
     let handle = harness.spawn(agent).prompt("do both").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
     assert_eq!(
-        msg.content
-            .iter()
-            .filter_map(|b| b.as_any().downcast_ref::<harness_core::Text>())
-            .map(|t| t.text.clone())
-            .collect::<Vec<_>>(),
+        msg.content.iter().filter_map(Block::as_text).map(|t| t.text.clone()).collect::<Vec<_>>(),
         vec!["done"]
     );
 
@@ -94,7 +86,7 @@ async fn mixed_valid_and_unknown_tool_in_one_turn_produces_one_message_per_resul
         {
             tool_appends += 1;
             for b in &ma.message.content {
-                if let Some(tr) = b.as_any().downcast_ref::<harness_core::ToolResult>() {
+                if let Some(tr) = b.as_tool_result() {
                     appended_blocks.push((tr.id.clone(), tr.is_error));
                 }
             }
@@ -133,12 +125,8 @@ async fn tool_panic_isolated() {
     let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(PanicTool));
     let handle = harness.spawn(agent).prompt("explode").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
-    let text: String = msg
-        .content
-        .iter()
-        .filter_map(|b| b.as_any().downcast_ref::<harness_core::Text>())
-        .map(|t| t.text.clone())
-        .collect();
+    let text: String =
+        msg.content.iter().filter_map(Block::as_text).map(|t| t.text.clone()).collect();
     assert_eq!(text, "survived");
 }
 
@@ -177,11 +165,7 @@ async fn tool_error_surfaces_as_is_error_result() {
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
     assert_eq!(
-        msg.content
-            .iter()
-            .filter_map(|b| b.as_any().downcast_ref::<harness_core::Text>())
-            .map(|t| t.text.clone())
-            .collect::<Vec<_>>(),
+        msg.content.iter().filter_map(Block::as_text).map(|t| t.text.clone()).collect::<Vec<_>>(),
         vec!["recovered"]
     );
 }
@@ -237,10 +221,7 @@ async fn tool_input_that_is_not_an_object_is_rejected_with_the_raw_arguments() {
         harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
         let (text, is_error) = last_tool_result(&provider);
         assert!(is_error, "{raw}");
-        assert_eq!(
-            text,
-            format!("invalid tool arguments: expected a JSON object, got: {expected}")
-        );
+        assert_eq!(text, format!("invalid arguments: expected a JSON object, got: {expected}"));
         harness.shutdown().await;
     }
 }
@@ -258,12 +239,8 @@ async fn parallel_tool_calls_run_concurrently() {
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
     let elapsed = start.elapsed();
-    let text: String = msg
-        .content
-        .iter()
-        .filter_map(|b| b.as_any().downcast_ref::<harness_core::Text>())
-        .map(|t| t.text.clone())
-        .collect();
+    let text: String =
+        msg.content.iter().filter_map(Block::as_text).map(|t| t.text.clone()).collect();
     assert_eq!(text, "done");
     assert!(
         elapsed < Duration::from_millis(280),
@@ -294,7 +271,7 @@ async fn message_appended_fold_reconstructs_history() {
     let last_text = msgs[1]
         .content
         .iter()
-        .filter_map(|b| b.as_any().downcast_ref::<harness_core::Text>())
+        .filter_map(Block::as_text)
         .map(|t| t.text.clone())
         .collect::<String>();
     assert_eq!(last_text, "hello");
@@ -463,7 +440,7 @@ async fn tool_middleware_sees_unknown_tools_and_can_alias_or_answer() {
         .messages
         .iter()
         .flat_map(|message| &message.content)
-        .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
+        .filter_map(Block::as_tool_result)
         .map(|r| (r.id.clone(), render_text(&r.content), r.is_error))
         .collect();
     results.sort();
@@ -506,7 +483,7 @@ async fn spawn_middleware_sees_parent_and_depth() {
 fn last_tool_result(provider: &ScriptedProvider) -> (String, bool) {
     let requests = provider.requests();
     let last = requests.last().unwrap().messages.last().unwrap().clone();
-    let result = last.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
+    let result = last.content[0].as_tool_result().unwrap();
     (render_text(&result.content), result.is_error)
 }
 

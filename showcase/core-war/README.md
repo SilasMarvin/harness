@@ -40,19 +40,20 @@ HARNESS_MODEL=<commander model> HARNESS_FAST_MODEL=<troop model> \
   cargo run -p core-war -- [--rounds 2] [--secs 60]
 ```
 
-[`examples/README.md`](../../examples/README.md) lists the environment variables. Thinking is off
-for every agent (`ModelParams::disable_thinking`) so a model call fits in a 60-second round. In a
-terminal the screen redraws once a second; piped, it prints the log as it happens and the tree
-every ten seconds. `cargo test -p core-war` plays scripted rounds offline.
+[`examples/README.md`](../../examples/README.md) lists the environment variables. An agent plays
+only as often as its model answers, so take models that answer within a few seconds, or longer
+rounds. In a terminal the screen redraws once a second; piped, it prints the log as it happens and
+the tree every ten seconds. `cargo test -p core-war` plays scripted rounds offline.
 
 ## Observed
 
-Observed 2026-10-14 on Xiaomi MiMo v2.6, pro commanders and flash troops. One 45-second round
-spent 59k tokens. Of four matches played with these rules, all four had at least one subtree
-collapse, and three had troops dying of old age with their attached children. Whether interrupts
-matter varied: in some matches Red never interrupted, in others Red's commander interrupted every
-hunter every couple of seconds and Blue scored only with its own (uninterruptible) cancels. The
-models also kept trying to cancel the protected commanders, which the rules refuse.
+Observed 2026-10-14 on Xiaomi MiMo v2.6, pro commanders and flash troops, with thinking off
+(`ModelParams::disable_thinking`), which the showcase does not set since some models refuse it. One
+45-second round spent 59k tokens. Of four matches played with these rules, all four had at least one
+subtree collapse, and three had troops dying of old age with their attached children. Whether
+interrupts matter varied: in some matches Red never interrupted, in others Red's commander
+interrupted every hunter every couple of seconds and Blue scored only with its own (uninterruptible)
+cancels. The models also kept trying to cancel the protected commanders, which the rules refuse.
 
 A run with `--rounds 1 --secs 45`, piped, trimmed. Red fills the arena by 19 s, so its own late
 spawns fail on the live cap; Blue's two cancels collapse two attached subtrees.

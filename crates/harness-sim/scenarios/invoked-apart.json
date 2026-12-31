@@ -1,0 +1,21 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          "Step",
+          {"Do": {"Background": [{"Wait": 30}, {"Invoke": [{"AwaitDelivery": 100}]}]}},
+          {"Do": {"Wait": 60}},
+          "Step"
+        ]
+      }
+    }
+  ],
+  "clients": [
+    [
+      {"Spawn": {"agent": 0, "lifetime": "detached"}},
+      {"Wait": 20},
+      {"Interrupt": {"to": {"Agent": 0}, "note": "Text"}}
+    ]
+  ]
+}

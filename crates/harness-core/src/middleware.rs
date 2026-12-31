@@ -36,21 +36,22 @@
 //! }
 //! ```
 
+use std::mem::Discriminant;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::agent::Agent;
 use crate::agent::AgentHandle;
-use crate::cancel::CancelScope;
 use crate::content::Message;
-use crate::content::ToolUse;
 use crate::cx::Cx;
+use crate::driver::Under;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
+use crate::foreign::Shared;
 use crate::harness::LiveReservation;
 use crate::harness::RuntimeShared;
 use crate::lineage::Lineage;
@@ -61,9 +62,10 @@ use crate::provider::UsageMeter;
 use crate::session::LastReply;
 use crate::session::Outcome;
 use crate::spawn::Lifetime;
-use crate::spawn::ResumeRead;
+use crate::spawn::Resume;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
+use crate::watched::Signal;
 
 /// An intercepted operation, naming its input, its output, and how it fails.
 pub trait Operation: Send + Sync + 'static {
@@ -94,10 +96,13 @@ pub trait Terminal<Op: Operation>: Send + Sync {
 /// The remainder of a middleware chain. Cheap to clone, so a middleware can retry by running a
 /// clone more than once.
 pub struct Next<Op: Operation> {
-    chain: Arc<[Arc<dyn Middleware<Op>>]>,
+    chain: Arc<[Layer<Op>]>,
     index: usize,
-    terminal: Arc<dyn Terminal<Op>>,
+    terminal: Shared<dyn Terminal<Op>>,
 }
+
+/// One layer of a chain.
+pub(crate) type Layer<Op> = Shared<dyn Middleware<Op>>;
 
 impl<Op: Operation> Clone for Next<Op> {
     fn clone(&self) -> Self {
@@ -108,7 +113,11 @@ impl<Op: Operation> Clone for Next<Op> {
 impl<Op: Operation> Next<Op> {
     /// A chain that runs `chain` outermost-first, then `terminal`.
     pub fn new(chain: Arc<[Arc<dyn Middleware<Op>>]>, terminal: Arc<dyn Terminal<Op>>) -> Self {
-        Self { chain, index: 0, terminal }
+        Self::of(chain.iter().cloned().map(Layer::new), terminal)
+    }
+
+    fn of(layers: impl Iterator<Item = Layer<Op>>, terminal: Arc<dyn Terminal<Op>>) -> Self {
+        Self { chain: layers.collect(), index: 0, terminal: Shared::new(terminal) }
     }
 
     /// Run the rest of the chain on `input`.
@@ -125,11 +134,11 @@ impl<Op: Operation> Next<Op> {
 
 /// Runtime-level middleware wraps per-agent middleware.
 pub(crate) fn compose<Op: Operation>(
-    runtime: &[Arc<dyn Middleware<Op>>],
-    agent: &[Arc<dyn Middleware<Op>>],
+    runtime: &[Layer<Op>],
+    agent: &[Layer<Op>],
     terminal: Arc<dyn Terminal<Op>>,
 ) -> Next<Op> {
-    Next::new(runtime.iter().chain(agent).cloned().collect(), terminal)
+    Next::of(runtime.iter().chain(agent).cloned(), terminal)
 }
 
 /// Spawning an agent.
@@ -149,15 +158,8 @@ pub struct SpawnReq {
     /// Messages that start the agent's history after its instructions, journaled with its
     /// `AgentSpawned`. For a resumed agent they follow the resumed history.
     pub(crate) seed: Vec<Arc<Message>>,
-    pub(crate) resumed: Option<Vec<Arc<Message>>>,
-    /// For a resumed agent, the tool uses its history left unanswered.
-    pub(crate) unanswered: Vec<ToolUse>,
-    pub(crate) resumed_turn: Option<u32>,
-    /// For a resumed agent, the journal records its history was read from.
-    pub(crate) resumed_read: Option<ResumeRead>,
-    /// For a resumed agent, whether its journal ends in an interrupt with nothing appended after.
-    pub(crate) resumed_interrupted: bool,
-    pub(crate) last_reply: Option<LastReply>,
+    /// For a resumed agent, what its journal holds.
+    pub(crate) resume: Option<Resume>,
     pub(crate) lineage: Lineage,
     pub(crate) lifetime: Lifetime,
     pub(crate) tool_use: Option<String>,
@@ -165,12 +167,14 @@ pub struct SpawnReq {
     pub(crate) parent_usage: Option<Arc<UsageMeter>>,
     pub(crate) live_agent_count: usize,
     pub(crate) inbox: Option<InboxReservation>,
-    pub(crate) parent_scope: CancelScope,
-    /// Held until the agent finishes, so the spawn scopes it joined wait for it.
-    pub(crate) scopes: Vec<TaskTrackerToken>,
+    /// The scope that ends it, `None` under the runtime.
+    pub(crate) under: Option<Under>,
     pub(crate) runtime: Arc<RuntimeShared>,
-    pub(crate) reservation: LiveReservation,
-    pub(crate) _running: TaskTrackerToken,
+    pub(crate) live: LiveReservation,
+    /// Fires once nobody waits for the spawn.
+    pub(crate) over: Arc<Signal>,
+    /// The kind of error the start itself fails with.
+    pub(crate) failed: Arc<OnceLock<Discriminant<Error>>>,
 }
 
 impl SpawnReq {
@@ -214,12 +218,20 @@ impl Operation for ModelCall {
 /// Which of the reply's tool uses run is bound by the request the policy made, not by this one:
 /// a middleware that removes a tool from `request.tools` only stops offering it, and a model
 /// that calls it anyway has it run. To forbid a tool, refuse its calls in tool middleware.
+///
+/// Only the request changes, not the history. So a middleware changes the messages and tools alike
+/// in every request of a conversation, or a provider that
+/// [binds reasoning](crate::without_bound_thinking) to what came before it refuses a later one. A
+/// note for one turn belongs in the history, by way of [`ContextUpdate`].
 #[derive(Clone)]
 pub struct ModelCallReq {
     /// What to send.
     pub request: ModelRequest,
     /// Where to send it.
     pub provider: Arc<dyn Provider>,
+    /// The turn it attempts, one more than [`Cx::turn`]; `None` for a
+    /// [`Session::sample`](crate::Session::sample), which counts none.
+    pub turn: Option<u32>,
     /// The calling agent's [`Cx`].
     pub cx: Cx,
 }
@@ -271,7 +283,9 @@ impl Operation for ContextUpdate {
 }
 
 /// The history to rewrite. Changing it changes the agent's history durably, so a layer decides
-/// what the model must keep seeing, such as system instructions and the latest request.
+/// what the model must keep seeing, such as system instructions and the latest request. One that
+/// changes a message, or leaves out one that others follow, also takes out the reasoning after it;
+/// see [`without_bound_thinking`](crate::without_bound_thinking).
 #[derive(Clone)]
 pub struct ContextUpdateReq {
     /// The agent's history. Returning it unchanged writes no checkpoint.

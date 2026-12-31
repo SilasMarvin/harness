@@ -1,0 +1,136 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "CallThenDispatch": 0
+          },
+          {
+            "Beside": {
+              "op": "Step",
+              "give_up": 0,
+              "each": [
+                [
+                  {
+                    "Interrupt": {
+                      "to": "Me",
+                      "note": "Text"
+                    }
+                  }
+                ],
+                [
+                  "Record"
+                ]
+              ],
+              "first": true
+            }
+          },
+          "Step"
+        ]
+      },
+      "compact_over": 5,
+      "keeps_parked": true,
+      "replies": [
+        {
+          "calls": [
+            {
+              "recovers": true,
+              "acts": [
+                {
+                  "Send": {
+                    "Agent": 0
+                  }
+                },
+                {
+                  "Park": {
+                    "acts": [
+                      {
+                        "Request": {
+                          "to": "Clients"
+                        }
+                      },
+                      "HoldToken"
+                    ]
+                  }
+                },
+                {
+                  "Park": {
+                    "acts": []
+                  }
+                }
+              ]
+            },
+            {
+              "recovers": true
+            }
+          ],
+          "deltas": 1
+        }
+      ]
+    },
+    {
+      "policy": {
+        "Moves": [
+          "Step",
+          "PushUser"
+        ]
+      },
+      "max_turns": 1,
+      "instructions": 0,
+      "reasons": true
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "OnFinish": {
+          "agent": 1,
+          "wait": 5000,
+          "acts": []
+        }
+      },
+      {
+        "Interrupt": {
+          "to": {
+            "Agent": 0
+          },
+          "note": "Text"
+        }
+      },
+      {
+        "OnFinish": {
+          "agent": 1,
+          "wait": 5000,
+          "acts": [
+            {
+              "Resume": {
+                "agent": 1,
+                "elsewhere": true,
+                "instructions": 0,
+                "prompt": true
+              }
+            }
+          ]
+        }
+      }
+    ],
+    [
+      {
+        "Wait": 5000
+      },
+      {
+        "Resume": {
+          "agent": 0,
+          "prompt": true
+        }
+      }
+    ]
+  ]
+}

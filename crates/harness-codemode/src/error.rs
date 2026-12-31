@@ -7,6 +7,10 @@ pub enum BuildError {
     /// A tool name is empty or longer than 128 bytes.
     #[error("invalid tool name `{0}`: tool names are 1 to 128 bytes")]
     ToolName(String),
+    /// A tool's schema nests more than 127 levels deep, the most `serde_json` parses. Holds the
+    /// tool's name and which schema it is.
+    #[error("tool `{0}` has an {1} schema that nests more than {max} levels deep", max = harness_core::depth::MAX_DEPTH)]
+    DeepSchema(String, &'static str),
     /// The tools do not form a [`ToolSet`](harness_core::ToolSet). Holds the
     /// [`ToolSet::new`](harness_core::ToolSet::new) error.
     #[error(transparent)]

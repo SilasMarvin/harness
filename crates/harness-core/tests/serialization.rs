@@ -3,16 +3,17 @@
 
 use std::sync::Arc;
 
+use harness_core::Block;
 use harness_core::CancelCause;
 use harness_core::Event;
 use harness_core::Lifetime;
+use harness_core::Limit;
 use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::Record;
 use harness_core::RedactedThinking;
 use harness_core::Role;
 use harness_core::StopReason;
-use harness_core::Text;
 use harness_core::Thinking;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
@@ -31,40 +32,35 @@ use serde_json::json;
 
 #[test]
 fn blocks_round_trip() {
-    let t: Box<dyn harness_core::Block> = Box::new(Text { text: "hi".into() });
-    let trait_obj: &dyn harness_core::Block = t.as_ref();
-    let v = serde_json::to_value(trait_obj).unwrap();
+    let v = serde_json::to_value(Block::text("hi")).unwrap();
     assert_eq!(v["type"], "text", "got: {v}");
     assert_eq!(v["text"], "hi");
 
-    let t: Box<dyn harness_core::Block> =
-        Box::new(harness_core::Image { media_type: "image/png".into(), data: "AAAA".into() });
-    let v = serde_json::to_value(t.as_ref()).unwrap();
+    let t =
+        Block::Image(harness_core::Image { media_type: "image/png".into(), data: "AAAA".into() });
+    let v = serde_json::to_value(&t).unwrap();
     assert_eq!(v["type"], "image");
 
-    let t: Box<dyn harness_core::Block> =
-        Box::new(ToolUse { id: "c1".into(), name: "echo".into(), input: json!({"x": 1}) });
-    let v = serde_json::to_value(t.as_ref()).unwrap();
+    let t =
+        Block::ToolUse(ToolUse { id: "c1".into(), name: "echo".into(), input: json!({"x": 1}) });
+    let v = serde_json::to_value(&t).unwrap();
     assert_eq!(v["type"], "tool_use");
     assert_eq!(v["id"], "c1");
 
-    let t: Box<dyn harness_core::Block> = Box::new(ToolResult {
+    let t = Block::ToolResult(ToolResult {
         id: "c1".into(),
-        content: vec![Box::new(Text { text: "out".into() })],
+        content: vec![Block::text("out")],
         is_error: false,
     });
-    let v = serde_json::to_value(t.as_ref()).unwrap();
+    let v = serde_json::to_value(&t).unwrap();
     assert_eq!(v["type"], "tool_result");
     assert_eq!(v["is_error"], false);
 
     let t = harness_core::json_content(json!({"sum": 5})).unwrap().remove(0);
-    let v = serde_json::to_value(t.as_ref()).unwrap();
+    let v = serde_json::to_value(&t).unwrap();
     assert_eq!(v, json!({"type": "json", "value": {"sum": 5}}));
-    let back: Box<dyn harness_core::Block> = serde_json::from_value(v).unwrap();
-    assert_eq!(
-        back.as_any().downcast_ref::<harness_core::Json>().unwrap().value,
-        json!({"sum": 5})
-    );
+    let back: Block = serde_json::from_value(v).unwrap();
+    assert_eq!(back.as_json().unwrap().value, json!({"sum": 5}));
     let pairs = std::collections::HashMap::from([((1, 2), "pair")]);
     assert!(harness_core::json_content(pairs).is_err(), "JSON object keys are strings");
 }
@@ -82,6 +78,7 @@ fn events_round_trip_with_stable_tags() {
                 policy: "Chat".into(),
                 name: None,
                 resumed: false,
+                after: None,
                 tool_use: None,
                 lifetime: None,
             }),
@@ -120,6 +117,7 @@ fn events_round_trip_with_stable_tags() {
                 message: Arc::new(Message::user("hi")),
                 usage: None,
                 stop: None,
+                counted: false,
             }),
         ),
         (
@@ -140,7 +138,7 @@ fn events_round_trip_with_stable_tags() {
                 agent,
                 tool_use: "c1".into(),
                 name: "echo".into(),
-                content: vec![Box::new(harness_core::Text { text: "ok".into() })],
+                content: vec![harness_core::Block::text("ok")],
                 is_error: false,
                 origin: ToolCallOrigin::Invoked { parent_call: Some("c0".into()) },
             }),
@@ -200,13 +198,13 @@ fn an_event_without_a_tag_names_the_missing_tag() {
 
 #[test]
 fn arc_message_round_trips_inside_message_appended() {
-    let m =
-        Arc::new(Message { role: Role::User, content: vec![Box::new(Text { text: "hi".into() })] });
+    let m = Arc::new(Message { role: Role::User, content: vec![Block::text("hi")] });
     let ev = MessageAppended {
         agent: harness_core::AgentId::new(),
         message: m.clone(),
         usage: None,
         stop: None,
+        counted: false,
     };
     let event = Event::from(ev);
     let trait_obj: &Event = &event;
@@ -220,19 +218,18 @@ fn arc_message_round_trips_inside_message_appended() {
 
 #[test]
 fn thinking_blocks_round_trip() {
-    let t: Box<dyn harness_core::Block> =
-        Box::new(Thinking { text: "hmm".into(), signature: Some("sig".into()) });
-    let v = serde_json::to_value(t.as_ref()).unwrap();
+    let t = Block::Thinking(Thinking { text: "hmm".into(), signature: Some("sig".into()) });
+    let v = serde_json::to_value(&t).unwrap();
     assert_eq!(v, json!({"type": "thinking", "text": "hmm", "signature": "sig"}));
-    let back: Box<dyn harness_core::Block> = serde_json::from_value(v).unwrap();
-    let back = back.as_any().downcast_ref::<Thinking>().expect("thinking");
+    let back: Block = serde_json::from_value(v).unwrap();
+    let back = back.as_thinking().expect("thinking");
     assert_eq!(back.signature.as_deref(), Some("sig"));
 
-    let t: Box<dyn harness_core::Block> = Box::new(RedactedThinking { data: "opaque".into() });
-    let v = serde_json::to_value(t.as_ref()).unwrap();
+    let t = Block::RedactedThinking(RedactedThinking { data: "opaque".into() });
+    let v = serde_json::to_value(&t).unwrap();
     assert_eq!(v, json!({"type": "redacted_thinking", "data": "opaque"}));
-    let back: Box<dyn harness_core::Block> = serde_json::from_value(v).unwrap();
-    assert_eq!(back.as_any().downcast_ref::<RedactedThinking>().expect("redacted").data, "opaque");
+    let back: Block = serde_json::from_value(v).unwrap();
+    assert_eq!(back.as_redacted_thinking().expect("redacted").data, "opaque");
 }
 
 #[test]
@@ -302,6 +299,7 @@ fn agent_spawned_round_trips_its_lineage() {
         policy: "p".into(),
         name: None,
         resumed: true,
+        after: None,
         tool_use: Some("toolu_1".into()),
         lifetime: None,
     });
@@ -323,6 +321,22 @@ fn agent_spawned_journaled_without_a_name_or_lifetime_loads_without_them() {
 }
 
 #[test]
+fn agent_spawned_says_what_a_resume_read_only_when_set() {
+    let agent = harness_core::AgentId::new();
+    let old = json!({"event": "agent_spawned", "agent": agent, "lineage": {"ancestors": []},
+        "policy": "p", "resumed": true});
+    let event: Event = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&event).unwrap(), old, "absent when not set");
+    let Event::AgentSpawned(mut event) = event else { panic!("{event:?}") };
+    assert_eq!(event.after, None);
+
+    event.after = Some(u64::MAX);
+    let json = serde_json::to_value(Event::from(event.clone())).unwrap();
+    assert_eq!(json["after"], u64::MAX);
+    assert_eq!(serde_json::from_value::<Event>(json).unwrap(), Event::from(event));
+}
+
+#[test]
 fn agent_spawned_round_trips_its_lifetime() {
     for (lifetime, text) in
         [(Lifetime::Call, "call"), (Lifetime::Agent, "agent"), (Lifetime::Detached, "detached")]
@@ -333,6 +347,7 @@ fn agent_spawned_round_trips_its_lifetime() {
             policy: "p".into(),
             name: None,
             resumed: false,
+            after: None,
             tool_use: None,
             lifetime: Some(lifetime),
         });
@@ -390,4 +405,20 @@ fn an_invoked_origin_serializes_its_parent_call_as_parent() {
     let value = serde_json::to_value(&origin).unwrap();
     assert_eq!(value, json!({"kind": "invoked", "parent": "c0"}));
     assert_eq!(serde_json::from_value::<ToolCallOrigin>(value).unwrap(), origin);
+}
+
+#[test]
+fn a_limit_reads_back_as_itself() {
+    let expected = [
+        (Limit::Depth, json!("depth")),
+        (Limit::LiveAgents, json!("live_agents")),
+        (Limit::Tokens, json!("tokens")),
+        (Limit::Turns, json!("turns")),
+        (Limit::TurnsPerLoop, json!("turns_per_loop")),
+        (Limit::Other("turns".into()), json!({ "other": "turns" })),
+    ];
+    for (limit, wire) in expected {
+        assert_eq!(serde_json::to_value(&limit).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Limit>(wire).unwrap(), limit);
+    }
 }

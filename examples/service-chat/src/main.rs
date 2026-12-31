@@ -162,6 +162,7 @@ async fn find_chat(journal: &dyn Journal) -> Result<Option<AgentId>> {
 
 #[cfg(test)]
 mod tests {
+    use harness_testing::PreservedThinking;
     use harness_testing::ScriptedProvider;
     use harness_testing::Step;
 
@@ -177,6 +178,7 @@ mod tests {
     ) -> (AgentId, harness_core::Result<String>) {
         let journal = Arc::new(JsonlJournal::open(path).await.unwrap());
         let harness = harness(journal.clone(), max_tokens).await.unwrap();
+        let provider = Arc::new(PreservedThinking::new(provider));
         let summarizer = Arc::new(ScriptedProvider::new([]));
         let handle =
             start(&harness, journal.as_ref(), chat_agent(provider, summarizer)).await.unwrap();

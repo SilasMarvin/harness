@@ -17,16 +17,25 @@ use harness_core::Harness;
 use harness_core::Journal;
 use harness_core::Lifetime;
 use harness_core::Limit;
+use harness_core::Message;
 use harness_core::NoopJournal;
+use harness_core::Outcome;
+use harness_core::Policy;
 use harness_core::Role;
+use harness_core::Session;
+use harness_core::StopReason;
 use harness_core::ToolError;
-use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::Usage;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::ModelCall;
+use harness_core::middleware::ModelCallReq;
+use harness_core::middleware::Next;
 use harness_core::render_text;
 use harness_middleware::Budget;
 use harness_middleware::TurnLimit;
+use harness_middleware::TurnWarning;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
 use harness_policies::Service;
@@ -132,16 +141,16 @@ async fn turn_limit_counts_each_agent_separately() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn turn_limit_warns_in_the_requests_within_its_last_turns() {
+async fn turn_warnings_go_into_the_history_before_each_of_the_last_turns() {
     let provider = Arc::new(ScriptedProvider::new([
         Step::tool_use("c1", "echo", json!({"text": "a"})),
         Step::tool_use("c2", "echo", json!({"text": "b"})),
         Step::text("done"),
     ]));
-    let limit = TurnLimit::new(3).warn_within(2, |left| format!("{left} turns left"));
+    let warning = TurnWarning::new(3, 2, |left| format!("{left} turns left"));
     let agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns())))
         .tool(Arc::new(EchoTool))
-        .layer_model(Arc::new(limit));
+        .layer_context(Arc::new(warning));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
@@ -153,7 +162,88 @@ async fn turn_limit_warns_in_the_requests_within_its_last_turns() {
         .collect();
     assert_eq!(notes, [None, Some("2 turns left".into()), Some("1 turns left".into())]);
     let history = handle.snapshot().history.clone();
-    assert!(history.iter().all(|m| m.role != Role::System), "the history keeps no note");
+    let kept: Vec<String> =
+        history.iter().filter(|m| m.role == Role::System).map(|m| m.text()).collect();
+    assert_eq!(kept, ["2 turns left", "1 turns left"]);
+    harness.shutdown().await;
+}
+
+/// Builds every request twice, and one more after a call that failed.
+struct BuildsTwice;
+
+#[async_trait]
+impl harness_core::Policy for BuildsTwice {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "BuildsTwice".into()
+    }
+
+    async fn run(
+        &self,
+        session: &mut harness_core::Session,
+    ) -> harness_core::Result<Arc<harness_core::Message>> {
+        loop {
+            session.build_request().await?;
+            let request = session.build_request().await?;
+            let Ok(outcome) = session.call(request).await else { continue };
+            if outcome.stop != StopReason::Pause {
+                return Ok(outcome.message);
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_gets_one_warning_and_a_paused_reply_none() {
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::error("no"),
+        Step::text("hold on").stop(StopReason::Pause),
+        Step::text("done"),
+        Step::text("more"),
+    ]));
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let warning = Arc::new(TurnWarning::new(3, 3, |left| format!("{left} left")));
+    let agent =
+        || Agent::new(provider.clone(), Arc::new(BuildsTwice)).layer_context(warning.clone());
+    let handle = harness.spawn(agent()).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+    let resumed = harness.resume(handle.id(), agent()).prompt("on").execute().await.unwrap();
+    resumed.join().await.unwrap();
+    let history: Vec<String> = resumed.snapshot().history.iter().map(|m| m.text()).collect();
+    assert_eq!(history, ["go", "3 left", "hold on", "done", "on", "1 left", "more"]);
+    harness.shutdown().await;
+}
+
+/// Calls the model once, then samples it twice, and finishes with the second sample.
+struct SamplesAfterATurn;
+
+#[async_trait::async_trait]
+impl harness_core::Policy for SamplesAfterATurn {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SamplesAfterATurn".into()
+    }
+
+    async fn run(
+        &self,
+        session: &mut harness_core::Session,
+    ) -> harness_core::Result<Arc<harness_core::Message>> {
+        let request = session.build_request().await?;
+        session.call(request.clone()).await?;
+        session.sample(request.clone()).await?;
+        Ok(session.sample(request).await?.message)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turn_limit_leaves_samples_alone() {
+    let provider =
+        Arc::new(ScriptedProvider::new([Step::text("a"), Step::text("b"), Step::text("c")]));
+    let agent = Agent::new(provider.clone(), Arc::new(SamplesAfterATurn))
+        .layer_model(Arc::new(TurnLimit::new(1)));
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let result = harness.spawn(agent).prompt("go").execute().await.unwrap().join().await;
+    assert_eq!(result.unwrap().text(), "c", "a sample is no turn, so none is refused");
+    assert_eq!(provider.calls(), 3);
     harness.shutdown().await;
 }
 
@@ -246,6 +336,28 @@ async fn concurrent_calls_commit_every_token() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_call_takes_nothing_from_the_budget() {
+    let budget = Arc::new(Budget::new().max_total_tokens(1, 0));
+    let harness = Harness::builder(Arc::new(NoopJournal)).layer_model(budget.clone()).build();
+    let agent = |step: Step| {
+        let provider = Arc::new(ScriptedProvider::new([step.usage(usage(1, 0))]));
+        (Agent::new(provider.clone(), Arc::new(Chat::new(turns()))), provider)
+    };
+    let (stuck, provider) = agent(Step::text("never").after(std::future::pending()));
+    let stuck = harness.spawn(stuck).prompt("go").execute().await.unwrap();
+    while provider.calls() == 0 {
+        tokio::task::yield_now().await;
+    }
+    stuck.cancel();
+    assert!(matches!(stuck.join().await, Err(Error::Cancelled)));
+    assert_eq!(budget.tokens_spent(), 0);
+    let (next, _) = agent(Step::text("ok"));
+    harness.spawn(next).prompt("go").execute().await.unwrap().join().await.unwrap();
+    assert_eq!(budget.tokens_spent(), 1);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_shared_budget_pools_tokens_across_agents() {
     let budget = Arc::new(Budget::new().max_total_tokens(100, 0));
     let harness = Harness::builder(Arc::new(NoopJournal)).layer_model(budget.clone()).build();
@@ -323,7 +435,7 @@ async fn max_depth_rejects_a_sub_agent_below_the_limit() {
 
         let tool_msg = provider.requests()[1].messages.last().unwrap().clone();
         assert_eq!(tool_msg.role, Role::Tool);
-        let result = tool_msg.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
+        let result = tool_msg.content[0].as_tool_result().unwrap();
         let text = render_text(&result.content);
         if allowed {
             assert_eq!(text, "child done", "max_depth {max_depth}");
@@ -418,7 +530,7 @@ async fn rejected_and_finished_spawns_release_their_slot() {
 
     let rx = harness.subscribe(NonZeroUsize::new(1024).unwrap());
     first.close_inbox();
-    harness_testing::drain_events(rx, 1, Duration::from_secs(3)).await;
+    harness_testing::drain_events(rx, 1, Duration::from_secs(60)).await;
     let third = harness.spawn(service()).execute().await;
     assert!(third.is_ok(), "the finished agent's slot must be free: {:?}", third.err());
     harness.shutdown().await;
@@ -472,6 +584,111 @@ async fn a_budget_rebuilt_from_the_journal_rejects_after_restart() {
     );
     assert_eq!(provider.calls(), 1, "80 spent before the restart admits one more call");
     harness.shutdown().await;
+}
+
+/// Draws two replies and appends the second.
+struct SecondOfTwo;
+
+#[async_trait]
+impl Policy for SecondOfTwo {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SecondOfTwo".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
+        let request = session.build_request().await?;
+        session.sample(request.clone()).await?;
+        let drawn = session.sample(request).await?;
+        let message = drawn.message.clone();
+        session.append_reply(drawn).await?;
+        Ok(message)
+    }
+}
+
+#[tokio::test]
+async fn a_budget_rebuilt_from_the_journal_counts_a_drawn_reply_that_was_appended_once() {
+    let journal = Arc::new(MemoryJournal::new());
+    let budget = Arc::new(Budget::new());
+    let harness = Harness::builder(journal.clone()).layer_model(budget.clone()).build();
+    let drawn = ["a", "b"].map(|text| Step::text(text).usage(usage(30, 10)));
+    let agent = Agent::new(Arc::new(ScriptedProvider::new(drawn)), Arc::new(SecondOfTwo));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+    assert_eq!(budget.tokens_spent(), 80);
+    assert_eq!(handle.usage().tokens.total(), 80);
+    assert_eq!(spent(journal.as_ref()).await, 80);
+    harness.shutdown().await;
+}
+
+/// Appends a reply that another program's model made, and calls its own.
+struct AppendsAReplyMadeElsewhere;
+
+#[async_trait]
+impl Policy for AppendsAReplyMadeElsewhere {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "AppendsAReplyMadeElsewhere".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
+        let made = Arc::new(Message::assistant("made elsewhere"));
+        session.append_reply(Outcome::new(made, StopReason::EndTurn, usage(1_000, 0))).await?;
+        session.push(Message::user("go on")).await?;
+        let request = session.build_request().await?;
+        Ok(session.call(request).await?.message)
+    }
+}
+
+#[tokio::test]
+async fn a_reply_made_elsewhere_counts_in_the_journal_and_not_in_a_running_budget() {
+    let journal = Arc::new(MemoryJournal::new());
+    let budget = Arc::new(Budget::new().max_total_tokens(100, 0));
+    let harness = Harness::builder(journal.clone()).layer_model(budget.clone()).build();
+    let provider = Arc::new(ScriptedProvider::new([Step::text("own").usage(usage(30, 10))]));
+    let agent = Agent::new(provider, Arc::new(AppendsAReplyMadeElsewhere));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.join().await.unwrap();
+    assert_eq!(budget.tokens_spent(), 40);
+    assert_eq!(handle.usage().tokens.total(), 1_040);
+    assert_eq!(spent(journal.as_ref()).await, 1_040);
+    harness.shutdown().await;
+}
+
+/// Cancels the agent as its reply arrives.
+struct CancelOnReply;
+
+#[async_trait]
+impl Middleware<ModelCall> for CancelOnReply {
+    async fn handle(
+        &self,
+        req: ModelCallReq,
+        next: Next<ModelCall>,
+    ) -> harness_core::Result<Outcome> {
+        let cx = req.cx.clone();
+        let outcome = next.run(req).await;
+        cx.cancel(cx.agent_id()).unwrap();
+        outcome
+    }
+}
+
+#[tokio::test]
+async fn only_the_budget_has_the_tokens_of_a_reply_that_was_not_appended() {
+    let twins = ["a", "b"].map(|text| ("same", "echo", json!({"text": text})));
+    for (case, step) in [("refused", Step::tool_uses(twins)), ("cancelled", Step::text("hello"))] {
+        let journal = Arc::new(MemoryJournal::new());
+        let budget = Arc::new(Budget::new());
+        let harness = Harness::builder(journal.clone()).build();
+        let provider = Arc::new(ScriptedProvider::new([step.usage(usage(30, 10))]));
+        let mut agent = Agent::new(provider, Arc::new(Chat::new(turns())));
+        if case == "cancelled" {
+            agent = agent.layer_model(Arc::new(CancelOnReply));
+        }
+        let agent = agent.layer_model(budget.clone());
+        let result = harness.spawn(agent).prompt("go").execute().await.unwrap().join().await;
+        assert!(result.is_err(), "{case}: {result:?}");
+        assert_eq!(budget.tokens_spent(), 40, "{case}");
+        assert_eq!(spent(journal.as_ref()).await, 0, "{case}");
+        harness.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

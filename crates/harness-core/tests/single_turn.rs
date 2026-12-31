@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use common::ToolLoop;
 use harness_core::Agent;
+use harness_core::Block;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::NoopJournal;
@@ -23,12 +24,8 @@ async fn single_turn_no_tools() {
     let handle = harness.spawn(agent).prompt("hi").execute().await.unwrap();
     let msg = handle.join().await.unwrap();
 
-    let texts: Vec<String> = msg
-        .content
-        .iter()
-        .filter_map(|b| b.as_any().downcast_ref::<harness_core::Text>())
-        .map(|t| t.text.clone())
-        .collect();
+    let texts: Vec<String> =
+        msg.content.iter().filter_map(Block::as_text).map(|t| t.text.clone()).collect();
     assert_eq!(texts, vec!["hello world".to_string()]);
 }
 

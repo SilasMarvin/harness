@@ -1,5 +1,7 @@
 //! Interrupting an agent: what it cancels, what it leaves running, and the history it leaves.
 
+mod common;
+
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -9,6 +11,14 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::Fault;
+use common::FaultyJournal;
+use common::Gate;
+use common::SOON;
+use common::calls;
+use common::policy;
+use common::provider;
+use futures::FutureExt;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use harness_core::Lifetime;
@@ -109,7 +119,7 @@ fn result_of(history: &[Arc<Message>], id: &str) -> (String, bool) {
     history
         .iter()
         .flat_map(|m| &m.content)
-        .filter_map(|b| b.as_any().downcast_ref::<ToolResult>())
+        .filter_map(Block::as_tool_result)
         .find(|r| r.id == id)
         .map(|r| (render_text(&r.content), r.is_error))
         .unwrap_or_else(|| panic!("tool use {id} has no result"))
@@ -140,7 +150,7 @@ async fn an_interrupted_tool_call_is_answered_cancelled_and_the_agent_goes_on() 
     let agent = Agent::new(provider.clone(), policy.clone()).tool(hang.clone());
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     hang.started.notified().await;
-    handle.interrupt(None);
+    handle.interrupt(None).unwrap();
 
     assert_eq!(handle.join().await.unwrap().text(), "done");
     assert_eq!(policy.interrupts.load(Ordering::SeqCst), 1);
@@ -155,6 +165,27 @@ async fn an_interrupted_tool_call_is_answered_cancelled_and_the_agent_goes_on() 
     harness.shutdown().await;
 }
 
+// On one thread, so the call cannot end between the interrupt and the cancel.
+#[tokio::test]
+async fn a_cancel_while_an_interrupted_call_still_stops_is_what_the_call_reports() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let hang = Arc::new(Hang::default());
+    let provider = Arc::new(ScriptedProvider::new([Step::tool_use("c1", "hang", json!({}))]));
+    let policy = Arc::new(Persist::new(NonZeroUsize::MIN));
+    let agent = Agent::new(provider, policy.clone()).tool(hang.clone());
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    hang.started.notified().await;
+    handle.interrupt(None).unwrap();
+    handle.cancel();
+
+    assert!(matches!(handle.join().await, Err(Error::Cancelled)));
+    assert_eq!(policy.interrupts.load(Ordering::SeqCst), 0, "the policy heard of the cancel only");
+    assert_eq!(interrupts(&journal), 0, "the interrupt is not journaled");
+    check_tool_pairing(&handle.snapshot().history).unwrap();
+    harness.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_model_call_appends_nothing() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
@@ -164,7 +195,7 @@ async fn an_interrupted_model_call_appends_nothing() {
     let agent = Agent::new(provider, Arc::new(Persist::new(NonZeroUsize::new(16).unwrap())));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     while !matches!(&*events.recv().await.unwrap(), Event::ModelAttemptStarted(_)) {}
-    handle.interrupt(None);
+    handle.interrupt(None).unwrap();
 
     assert_eq!(handle.join().await.unwrap().text(), "done");
     let snapshot = handle.snapshot();
@@ -197,7 +228,7 @@ async fn an_interrupt_keeps_finished_tool_results_and_never_starts_waiting_calls
         .tool(hang.clone());
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     hang.started.notified().await;
-    handle.interrupt(None);
+    handle.interrupt(None).unwrap();
 
     assert_eq!(handle.join().await.unwrap().text(), "done");
     let history = handle.snapshot().history.clone();
@@ -249,7 +280,7 @@ async fn an_interrupt_between_session_calls_fails_the_next_one() {
     let agent = Agent::new(provider, Arc::new(policy)).tool(hang.clone());
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     paused.notified().await;
-    handle.interrupt(None);
+    handle.interrupt(None).unwrap();
     release.notify_one();
 
     assert_eq!(handle.join().await.unwrap().text(), "ok");
@@ -281,12 +312,12 @@ async fn an_interrupt_while_waiting_for_input_does_nothing() {
     let provider = Arc::new(ScriptedProvider::new([Step::text("answer")]));
     let agent = Agent::new(provider, Arc::new(Receive));
     let handle = harness.spawn(agent).execute().await.unwrap();
-    handle.interrupt(None);
+    handle.interrupt(None).unwrap();
     main.interrupt(handle.id(), None).unwrap();
     main.send(handle.id(), text_content("question")).unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "answer");
 
-    handle.interrupt(None);
+    handle.interrupt(None).unwrap();
     let err = main.interrupt(handle.id(), None).unwrap_err();
     assert!(matches!(err, Error::Unreachable(id) if id == handle.id()), "got: {err:?}");
     harness.shutdown().await;
@@ -393,8 +424,11 @@ impl Spawned {
     async fn spawn_and_join(&self, cx: &Cx) -> Result<()> {
         let kept = cx.spawn(waiting(&self.kept_started), Lifetime::Agent).execute().await?;
         *self.kept.lock().unwrap() = Some(kept.id());
-        let call = cx.spawn(waiting(&self.call_started), Lifetime::Call).execute().await?;
+        let started = Arc::new(Notify::new());
+        let call = cx.spawn(waiting(&started), Lifetime::Call).execute().await?;
         *self.call.lock().unwrap() = Some(call.id());
+        started.notified().await;
+        self.call_started.notify_one();
         call.join().await?;
         Ok(())
     }
@@ -453,7 +487,7 @@ async fn an_interrupted_context_update_ends_the_sub_agents_of_its_call_only() {
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     layer.spawned.kept_started.notified().await;
     layer.spawned.call_started.notified().await;
-    handle.interrupt(None);
+    handle.interrupt(None).unwrap();
 
     assert_eq!(handle.join().await.unwrap().text(), "done");
     assert_eq!(policy.interrupts.load(Ordering::SeqCst), 1);
@@ -513,7 +547,7 @@ async fn an_interrupted_tool_call_ends_its_nested_calls_and_the_sub_agents_of_it
     hang.started.notified().await;
     nest.spawned.kept_started.notified().await;
     nest.spawned.call_started.notified().await;
-    handle.interrupt(None);
+    handle.interrupt(None).unwrap();
 
     assert_eq!(handle.join().await.unwrap().text(), "done");
     assert!(hang.all_stopped(), "the nested call saw the interrupt");
@@ -646,7 +680,7 @@ impl DynTool for Outer {
     }
     async fn invoke(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
         let quit = cx.invoke_tool(self.tools.clone(), "quit", json!({})).await;
-        assert!(matches!(quit, Err(ToolError::Cancelled(_))), "got: {quit:?}");
+        assert!(matches!(quit, Err(ToolError::Failed(_))), "nobody cancelled the call: {quit:?}");
         cx.invoke_tool(self.tools.clone(), "keep", json!({})).await?;
         tokio::task::yield_now().await;
         let nested = self.keep.0.lock().unwrap().clone().expect("keep ran");
@@ -778,7 +812,7 @@ async fn an_interrupt_after_a_call_returned_leaves_its_result() {
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     paused.notified().await;
     assert!(kept.0.lock().unwrap()[0].is_cancelled(), "a model call's token ends with it");
-    handle.interrupt(None);
+    handle.interrupt(None).unwrap();
     release.notify_one();
 
     assert_eq!(handle.join().await.unwrap().text(), "done");
@@ -820,9 +854,10 @@ impl Middleware<ContextUpdate> for JoinHangingSubAgent {
     ) -> Result<Vec<Arc<Message>>> {
         let provider = Arc::new(ScriptedProvider::new([Step::tool_use("h", "hang", json!({}))]));
         let sub = Agent::new(provider, Arc::new(ToAnswer)).tool(self.hang.clone());
-        let sub = input.cx.spawn(sub, Lifetime::Call).prompt("work").execute().await?;
-        *self.spawned.lock().unwrap() = Some(sub.id());
-        sub.join().await?;
+        let reserved = input.cx.reserve_inbox();
+        *self.spawned.lock().unwrap() = Some(reserved.id());
+        let sub = input.cx.spawn(sub, Lifetime::Call).prompt("work").inbox(&reserved);
+        sub.execute().await?.join().await?;
         next.run(input).await
     }
 }
@@ -897,7 +932,7 @@ async fn a_tool_waiting_for_a_delivery_does_not_start_new_work() {
     let agent = Agent::new(provider, policy.clone()).tool(Arc::new(WaitThenHang(started.clone())));
     let handle = harness.spawn(agent).prompt("go").inbox(&reservation).execute().await.unwrap();
     started.notified().await;
-    handle.interrupt(None);
+    handle.interrupt(None).unwrap();
 
     let joined = tokio::time::timeout(Duration::from_secs(5), handle.join()).await;
     assert_eq!(joined.expect("the interrupt reached the tool").unwrap().text(), "done");
@@ -937,7 +972,7 @@ async fn a_policy_waiting_for_a_delivery_starts_new_work() {
     let policy = WaitThenWork { paused: paused.clone(), release: release.clone() };
     let handle = harness.spawn(Agent::new(provider, Arc::new(policy))).execute().await.unwrap();
     paused.notified().await;
-    handle.interrupt(None);
+    handle.interrupt(None).unwrap();
     main.send(handle.id(), text_content("question")).unwrap();
     release.notify_one();
     assert_eq!(handle.join().await.unwrap().text(), "answer", "the wait discarded the interrupt");
@@ -983,7 +1018,7 @@ async fn an_interrupt_during_a_dropped_wait_does_not_reach_the_work_after_it() {
     let agent = Agent::new(provider, Arc::new(DropWaitThenAnswer(release.clone())));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     waiting_for_input(&harness, handle.id()).await;
-    handle.interrupt(None);
+    handle.interrupt(None).unwrap();
     release.notify_one();
     assert_eq!(handle.join().await.unwrap().text(), "answer");
     harness.shutdown().await;
@@ -1098,7 +1133,7 @@ async fn an_interrupt_during_a_checkpoint_write_lets_it_complete_and_fails_the_n
         .layer_context(Arc::new(SummarizeOnce::default()));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     journal.writing.notified().await;
-    handle.interrupt(None);
+    handle.interrupt(None).unwrap();
     journal.release.notify_one();
 
     assert_eq!(handle.join().await.unwrap().text(), "done");
@@ -1200,7 +1235,7 @@ async fn an_interrupt_is_journaled_in_one_append_after_the_cancelled_results() {
     let agent = Agent::new(provider, policy.clone()).tool(hang.clone());
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     hang.started.notified().await;
-    handle.interrupt(None);
+    handle.interrupt(None).unwrap();
 
     assert!(matches!(handle.join().await, Err(Error::Interrupted)));
     assert!(policy.interrupted.load(Ordering::SeqCst));
@@ -1226,7 +1261,7 @@ async fn an_interrupt_note_is_appended_as_a_user_message_before_the_event() {
     let agent = Agent::new(provider, policy.clone()).tool(hang.clone());
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     hang.started.notified().await;
-    handle.interrupt(Some(text_content("use the other file")));
+    handle.interrupt(Some(text_content("use the other file"))).unwrap();
 
     assert!(matches!(handle.join().await, Err(Error::Interrupted)));
     assert!(policy.interrupted.load(Ordering::SeqCst));
@@ -1254,7 +1289,7 @@ async fn an_interrupted_call_keeps_the_text_it_streamed() {
     let agent = Agent::new(provider, Arc::new(Persist::new(NonZeroUsize::new(16).unwrap())));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     text_deltas(&mut events, 5).await;
-    handle.interrupt(None);
+    handle.interrupt(None).unwrap();
 
     assert_eq!(handle.join().await.unwrap().text(), "done");
     let snapshot = handle.snapshot();
@@ -1291,7 +1326,7 @@ async fn an_interrupted_call_that_streamed_only_whitespace_appends_nothing() {
     let agent = Agent::new(provider, Arc::new(Persist::new(NonZeroUsize::new(16).unwrap())));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     text_deltas(&mut events, 3).await;
-    handle.interrupt(None);
+    handle.interrupt(None).unwrap();
 
     assert_eq!(handle.join().await.unwrap().text(), "done");
     let snapshot = handle.snapshot();
@@ -1324,7 +1359,7 @@ async fn a_cut_off_reply_holds_only_the_latest_attempt() {
     let agent = Agent::new(provider, policy).layer_model(Arc::new(Twice));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     text_deltas(&mut events, 5).await;
-    handle.interrupt(None);
+    handle.interrupt(None).unwrap();
 
     assert!(matches!(handle.join().await, Err(Error::Interrupted)));
     let history = handle.snapshot().history.clone();
@@ -1332,8 +1367,82 @@ async fn a_cut_off_reply_holds_only_the_latest_attempt() {
     harness.shutdown().await;
 }
 
-/// Samples the model and expects the sample to be interrupted. Checks that nothing is journaled
-/// for it yet, then pushes `next` if given, and returns.
+/// Streams `half`, then fails.
+struct FailsHalfway;
+
+impl Provider for FailsHalfway {
+    fn model(&self) -> &str {
+        "fails-halfway"
+    }
+
+    fn complete(&self, _: ModelRequest) -> BoxStream<'static, ProviderEvent> {
+        let half = ProviderEvent::Delta(Delta::Text("half".into()));
+        let failed = ProviderEvent::Error(ProviderError::stream("the connection was lost"));
+        futures::stream::iter([half, failed]).boxed()
+    }
+}
+
+/// Waits forever once an attempt has failed, as before a retry.
+struct BacksOff(Arc<Notify>);
+
+#[async_trait]
+impl Middleware<ModelCall> for BacksOff {
+    async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
+        assert!(next.run(req).await.is_err());
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn a_call_interrupted_before_a_retry_keeps_nothing_of_the_failed_attempt() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let failed = Arc::new(Notify::new());
+    let agent = Agent::new(Arc::new(FailsHalfway), Arc::new(StopOnInterrupt::default()))
+        .layer_model(Arc::new(BacksOff(failed.clone())));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    failed.notified().await;
+    handle.interrupt(None).unwrap();
+    assert!(matches!(handle.join().await, Err(Error::Interrupted)));
+    assert_eq!(handle.snapshot().history.len(), 1, "only the prompt");
+    harness.shutdown().await;
+}
+
+/// Makes a second attempt beside the first, and then gives the first up.
+struct Hedges;
+
+#[async_trait]
+impl Middleware<ModelCall> for Hedges {
+    async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
+        let mut first = next.clone().run(req.clone()).boxed();
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut second = next.run(req).boxed();
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(first);
+        second.await
+    }
+}
+
+#[tokio::test]
+async fn giving_up_an_earlier_attempt_takes_nothing_from_the_latest() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
+    let provider = Arc::new(ScriptedProvider::new([
+        Step::text("abc").stall_after(2),
+        Step::text("xyz").stall_after(2),
+    ]));
+    let agent = Agent::new(provider, Arc::new(StopOnInterrupt::default()));
+    let agent = agent.layer_model(Arc::new(Hedges));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    text_deltas(&mut events, 4).await;
+    handle.interrupt(None).unwrap();
+    assert!(matches!(handle.join().await, Err(Error::Interrupted)));
+    assert_eq!(handle.snapshot().history.last().unwrap().text(), "xy");
+    harness.shutdown().await;
+}
+
+/// Samples the model and expects the sample to be interrupted, with the interrupt journaled. Then
+/// pushes `next` if given, and returns.
 struct SampleThen {
     started: Arc<Notify>,
     next: Option<&'static str>,
@@ -1350,8 +1459,8 @@ impl Policy for SampleThen {
         self.started.notify_one();
         assert!(matches!(session.sample(request).await, Err(Error::Interrupted)));
         let records: Vec<Record> = session.records().map(|r| r.unwrap()).collect().await;
-        assert!(!records.iter().any(|r| matches!(*r.event, Event::AgentInterrupted(_))));
-        assert!(!session.is_interrupted(), "a sample's interrupt is not journaled yet");
+        assert!(matches!(*records.last().unwrap().event, Event::AgentInterrupted(_)));
+        assert!(session.is_interrupted());
         if let Some(next) = self.next {
             session.push(Message::user(next)).await?;
             assert!(!session.is_interrupted(), "the push came after the interrupt");
@@ -1368,7 +1477,7 @@ async fn sample_interrupted(next: Option<&'static str>) -> Vec<String> {
     let agent = Agent::new(provider, Arc::new(SampleThen { started: started.clone(), next }));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     started.notified().await;
-    handle.interrupt(Some(text_content("stop")));
+    handle.interrupt(Some(text_content("stop"))).unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "done");
     harness.shutdown().await;
     let events = journal.events_of(handle.id());
@@ -1378,13 +1487,13 @@ async fn sample_interrupted(next: Option<&'static str>) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_interrupt_only_sample_reported_is_journaled_at_the_next_session_call() {
+async fn a_sample_reports_an_interrupt_once_it_is_journaled() {
     let text = sample_interrupted(Some("next")).await;
     assert_eq!(text, ["User: go", "User: stop", "interrupted, note: true", "User: next"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_interrupt_only_sample_reported_is_journaled_at_finish() {
+async fn an_interrupt_a_sample_reported_is_journaled_before_the_finish() {
     let text = sample_interrupted(None).await;
     assert_eq!(text, ["User: go", "User: stop", "interrupted, note: true"]);
 }
@@ -1396,7 +1505,7 @@ async fn an_interrupt_while_waiting_journals_nothing_and_drops_its_note() {
     let main = harness.endpoint();
     let provider = Arc::new(ScriptedProvider::new([Step::text("answer")]));
     let handle = harness.spawn(Agent::new(provider, Arc::new(Receive))).execute().await.unwrap();
-    handle.interrupt(Some(text_content("dropped")));
+    handle.interrupt(Some(text_content("dropped"))).unwrap();
     main.send(handle.id(), text_content("question")).unwrap();
     assert_eq!(handle.join().await.unwrap().text(), "answer");
     assert_eq!(journaled(&journal, handle.id()), ["User: question", "Assistant: answer"]);
@@ -1412,8 +1521,8 @@ async fn a_second_interrupt_keeps_the_first_note() {
     let agent = Agent::new(provider, Arc::new(StopOnInterrupt::default())).tool(hang.clone());
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     hang.started.notified().await;
-    handle.interrupt(Some(text_content("first")));
-    handle.interrupt(Some(text_content("second")));
+    handle.interrupt(Some(text_content("first"))).unwrap();
+    handle.interrupt(Some(text_content("second"))).unwrap();
 
     assert!(matches!(handle.join().await, Err(Error::Interrupted)));
     let text = journaled(&journal, handle.id());
@@ -1431,7 +1540,7 @@ async fn a_failed_interrupt_write_fails_the_call_with_the_journal_error() {
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     hang.started.notified().await;
     journal.fail_after(0);
-    handle.interrupt(None);
+    handle.interrupt(None).unwrap();
 
     let err = handle.join().await.unwrap_err();
     assert!(matches!(err, Error::Journal(_)), "got: {err:?}");
@@ -1468,7 +1577,7 @@ async fn a_resume_reads_the_interrupt() {
     let agent = Agent::new(provider, Arc::new(StopOnInterrupt::default())).tool(hang.clone());
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     hang.started.notified().await;
-    handle.interrupt(None);
+    handle.interrupt(None).unwrap();
     assert!(matches!(handle.join().await, Err(Error::Interrupted)));
     let id = handle.id();
 
@@ -1488,4 +1597,177 @@ async fn a_resume_reads_the_interrupt() {
     assert!(!resumed(|a| a, Some("go on")).await, "a seed clears it");
     assert!(!resumed(|a| a, None).await);
     harness.shutdown().await;
+}
+
+fn is_push(events: &[Arc<Event>], text: &str) -> bool {
+    matches!(&*events[0], Event::MessageAppended(m) if m.message.text() == text)
+}
+
+fn interrupts(memory: &MemoryJournal) -> usize {
+    let records = memory.records();
+    records.iter().filter(|r| matches!(&*r.event, Event::AgentInterrupted(_))).count()
+}
+
+/// `Session::recv`: "While the inbox is closed, an interrupt before it fails this with
+/// `Error::Interrupted`, once the interrupt is journaled, without taking a delivery."
+#[tokio::test]
+async fn a_wait_on_a_closed_inbox_reports_an_interrupt_made_while_a_dropped_push_settles() {
+    let memory = Arc::new(MemoryJournal::new());
+    let gate = Gate::new();
+    let held = gate.clone();
+    let journal = FaultyJournal::new(&memory, move |_, events| {
+        is_push(events, "given up").then(|| Fault::Hold(held.clone()))
+    });
+    let harness = Harness::builder(journal).build();
+    let received: Arc<Mutex<Option<Result<String, Error>>>> = Arc::default();
+    let (saw, writing) = (received.clone(), gate.clone());
+    let runs = policy(move |session: &mut Session| {
+        let (saw, writing) = (saw.clone(), writing.clone());
+        async move {
+            // As under a timeout.
+            tokio::select! {
+                biased;
+                pushed = session.push(Message::user("given up")) => pushed?,
+                () = writing.reached() => {}
+            }
+            let me = session.cx().agent_id();
+            session.cx().close_inbox(me)?;
+            session.cx().interrupt(me, Some(text_content("stop")))?;
+            // The write ends once the wait has begun.
+            let release = async {
+                tokio::task::yield_now().await;
+                writing.open();
+            };
+            let (result, ()) = tokio::join!(session.recv(), release);
+            *saw.lock().unwrap() = Some(result.map(|delivery| delivery.text()));
+            Ok(Arc::new(Message::assistant("done")))
+        }
+        .boxed()
+    });
+    let reservation = harness.reserve_inbox();
+    harness.endpoint().send(reservation.id(), text_content("queued")).unwrap();
+    let agent = Agent::new(provider([]), runs);
+    let handle = harness.spawn(agent).inbox(&reservation).execute().await.unwrap();
+    tokio::time::timeout(SOON, handle.join()).await.unwrap().unwrap();
+    let received = received.lock().unwrap().take().unwrap();
+    assert!(matches!(received, Err(Error::Interrupted)), "the wait returned {received:?}");
+    assert_eq!(interrupts(&memory), 1);
+}
+
+/// `AgentHandle::interrupt`: "Once the work is interrupted, a further interrupt does nothing, so
+/// the first note stays." The work ends when "a session call last failed with
+/// `Error::Interrupted`", which none has while the interrupt is still being journaled.
+#[tokio::test]
+async fn a_second_interrupt_made_before_the_first_is_reported_does_nothing() {
+    let memory = Arc::new(MemoryJournal::new());
+    let gate = Gate::new();
+    let held = gate.clone();
+    let journal = FaultyJournal::new(&memory, move |_, events| {
+        let interrupts = events.iter().any(|e| matches!(&**e, Event::AgentInterrupted(_)));
+        interrupts.then(|| Fault::Hold(held.clone()))
+    });
+    let harness = Harness::builder(journal).build();
+    let started = Gate::new();
+    let calling = started.clone();
+    let hang = common::tool("hang", move |_, _| {
+        let calling = calling.clone();
+        async move {
+            calling.hold().await;
+            unreachable!("it is interrupted")
+        }
+        .boxed()
+    });
+    // Answers the note of an interrupt with a new model call.
+    let runs = policy(|session: &mut Session| {
+        async move {
+            let request = session.build_request().await?;
+            let stepped = session.step(request, common::ONE).await;
+            assert!(matches!(stepped, Err(Error::Interrupted)));
+            let request = session.build_request().await?;
+            Ok(session.call(request).await?.message)
+        }
+        .boxed()
+    });
+    let steps = [calls("hang", &["c1"]), Step::text("answer to the note")];
+    let agent = Agent::new(provider(steps), runs).tool(hang);
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    started.reached().await;
+    handle.interrupt(Some(text_content("first"))).unwrap();
+    gate.reached().await;
+    // The user presses stop again: no session call has reported the first yet.
+    handle.interrupt(Some(text_content("second"))).unwrap();
+    gate.open();
+    gate.open();
+    let joined = tokio::time::timeout(SOON, handle.join()).await.unwrap();
+    let history = common::brief_history(&handle.snapshot().history);
+    assert_eq!(joined.map(|m| m.text()).ok().as_deref(), Some("answer to the note"), "{history:?}");
+}
+
+/// `AgentHandle::interrupt_delivery`: "If the work that served it has ended, or was interrupted
+/// already, this does nothing, so it never reaches work for a later delivery."
+#[tokio::test]
+async fn interrupting_a_delivery_again_does_not_reach_the_work_for_a_later_one() {
+    let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
+    let second_taken = Gate::new();
+    let taken = second_taken.clone();
+    let runs = policy(move |session: &mut Session| {
+        let taken = taken.clone();
+        async move {
+            let first = session.recv().await?;
+            session.push(Message::user(first.text())).await?;
+            let me = session.cx().agent_id();
+            session.cx().interrupt_delivery(me, first.id(), None)?;
+            assert!(matches!(session.build_request().await, Err(Error::Interrupted)));
+            // The work for the first delivery was interrupted. New work serves the second.
+            let second = session.try_recv()?.expect("it is queued");
+            session.push(Message::user(second.text())).await?;
+            taken.hold().await;
+            let request = session.build_request().await?;
+            Ok(session.call(request).await?.message)
+        }
+        .boxed()
+    });
+    let agent = Agent::new(provider([Step::text("answer to the second")]), runs);
+    let handle = harness.spawn(agent).execute().await.unwrap();
+    let me = harness.endpoint();
+    let first = me.send(handle.id(), text_content("first")).unwrap();
+    me.send(handle.id(), text_content("second")).unwrap();
+    second_taken.reached().await;
+    handle.interrupt_delivery(first, None).unwrap();
+    second_taken.open();
+    let joined = tokio::time::timeout(SOON, handle.join()).await.unwrap();
+    assert_eq!(
+        joined.map(|m| m.text()).map_err(|e| e.to_string()),
+        Ok("answer to the second".into())
+    );
+}
+
+/// `AgentHandle::interrupt`: "if none was [running], the next `Session::call` [...] does [fail]",
+/// and it "does nothing while the agent waits for input with its inbox open". This agent waits for
+/// nothing: its inbox is closed and drained, and it is at work on its last reply.
+#[tokio::test]
+async fn an_interrupt_after_the_inbox_was_drained_fails_the_next_call() {
+    let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
+    let working = Gate::new();
+    let works = working.clone();
+    let runs = policy(move |session: &mut Session| {
+        let works = works.clone();
+        async move {
+            assert!(matches!(session.recv().await, Err(Error::Closed)));
+            works.hold().await;
+            let request = session.build_request().await?;
+            Ok(session.call(request).await?.message)
+        }
+        .boxed()
+    });
+    let agent = Agent::new(provider([Step::text("a last summary")]), runs);
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    handle.close_inbox();
+    working.reached().await;
+    assert!(!harness.live_agents()[0].waiting_for_input);
+    handle.interrupt(None).unwrap();
+    working.open();
+    let joined = tokio::time::timeout(SOON, handle.join()).await.unwrap();
+    let joined = joined.map(|m| m.text());
+    assert!(matches!(joined, Err(Error::Interrupted)), "the agent finished with {joined:?}");
 }

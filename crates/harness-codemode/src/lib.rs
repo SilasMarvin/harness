@@ -42,8 +42,8 @@
 //! # fn scripted(replies: impl IntoIterator<Item = ProviderEvent>) -> Arc<Scripted> {
 //! #     Arc::new(Scripted(std::sync::Mutex::new(replies.into_iter().collect())))
 //! # }
-//! # fn reply(block: impl Block + 'static, stop: StopReason) -> ProviderEvent {
-//! #     ProviderEvent::Done { content: vec![Box::new(block)], stop, usage: Default::default() }
+//! # fn reply(block: impl Into<Block>, stop: StopReason) -> ProviderEvent {
+//! #     ProviderEvent::Done { content: vec![block.into()], stop, usage: Default::default() }
 //! # }
 //! # fn text(text: &str) -> ProviderEvent {
 //! #     reply(Text { text: text.into() }, StopReason::EndTurn)
@@ -149,7 +149,11 @@
 //!
 //! A tool's result reaches the program as the value its output schema describes
 //! ([`ToolValue::to_json`](harness_core::ToolValue::to_json)): JSON as itself, an image as
-//! `{type: "image", media_type, data}`, and a list as an array.
+//! `{type: "image", media_type, data}`, and a list as an array. An integer beyond ±(2^53 − 1),
+//! which a JavaScript number would round, such as a 64-bit id, is a `BigInt`, and the types of
+//! integers of 64 bits or more say so. `===` tells it from the number it equals, and mixing the two
+//! in arithmetic throws. In arguments, output and the program's own `JSON.stringify`, a `BigInt` is
+//! a JSON integer; one that 64 bits do not hold throws there.
 //!
 //! The program adds output with `text(value)`, `image(image)`, `console.log(...)` and its return
 //! value, and can end early with `exit()`. Strings are added as they are and other values as JSON,
@@ -158,9 +162,11 @@
 //! to use `image()`, since the image would otherwise reach the model as base64 text. The code
 //! tool's result says whether the program completed and how long it ran, then shows the items in
 //! order, numbered when there are several, and the `console` lines in one block after them. A
-//! returned object's getters and `toJSON` run once. A program that throws or runs out of time
-//! keeps its output: the call fails with that output, images included, ending with the error's
-//! type, message and stack, cut to [`VmLimits::max_diagnostic_bytes`].
+//! returned object's getters and `toJSON` run once. Half of a surrogate pair, which cutting a
+//! string can leave in it, becomes U+FFFD in everything the program passes, outputs or throws. A
+//! program that throws or runs out of time keeps its output: the call fails with that output,
+//! images included, ending with the error's type, message and stack, cut to
+//! [`VmLimits::max_diagnostic_bytes`].
 //!
 //! A program that calls `text("2 orders")` and `console.log("checked", 2)`, then returns
 //! `{total: 42}`, gives this result, as one text block:
@@ -253,6 +259,9 @@ use harness_core::ToolError;
 use harness_core::ToolOutput;
 use harness_core::ToolSet;
 use harness_core::ToolValue;
+use harness_core::depth::MAX_DEPTH;
+use harness_core::depth::dismantle;
+use harness_core::depth::fits;
 use harness_core::input_schema_for;
 pub use limits::VmLimits;
 use schemars::JsonSchema;
@@ -262,6 +271,9 @@ pub use vm::Vm;
 
 /// The longest tool name a code tool accepts, for itself or the tools it holds.
 pub(crate) const MAX_NAME_BYTES: usize = 128;
+
+/// The largest integer up to which a JavaScript number holds every integer: 2^53 - 1.
+pub(crate) const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 /// A tool, named `code` unless renamed, that runs a JavaScript program over the tools it was built
 /// with. Register it on an agent like any tool; the tools it holds need not be registered too.
@@ -316,13 +328,22 @@ impl CodeToolBuilder {
         self
     }
 
-    /// The code tool. Fails if a name is empty or longer than 128 bytes, or the tools do not form
-    /// a [`ToolSet`].
+    /// The code tool. Fails if a name is empty or longer than 128 bytes, a schema nests more than
+    /// 127 levels deep, or the tools do not form a [`ToolSet`].
     pub fn build(self) -> Result<CodeTool, BuildError> {
         check_name(&self.name)?;
-        let names = self.tools.iter().map(|tool| tool.spec().name).collect::<Vec<_>>();
-        for name in &names {
-            check_name(name)?;
+        let mut names = Vec::new();
+        for tool in &self.tools {
+            let spec = tool.spec();
+            check_name(&spec.name)?;
+            let schemas = [("input", spec.input_schema), ("output", tool.output_schema())];
+            for (which, schema) in schemas {
+                if !fits(&schema, MAX_DEPTH) {
+                    dismantle(schema);
+                    return Err(BuildError::DeepSchema(spec.name, which));
+                }
+            }
+            names.push(spec.name);
         }
         let description = description(&self.tools, self.vm.limits());
         let tools = ToolSet::new(self.tools).map_err(BuildError::Tools)?;

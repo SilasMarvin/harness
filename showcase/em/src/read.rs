@@ -10,18 +10,26 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 const OUTPUT_MAX: usize = 16_000;
+/// Keeps git from escaping the names of files that are not plain ASCII.
+pub(crate) const NAMES: &str = "core.quotePath=false";
 const TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Run `program` with `args` in `dir`, no shell between; its exit code and its stdout followed by
-/// its stderr, cut to `max` bytes. The process is killed when the call is cancelled or after ten
-/// minutes.
+/// What a process left behind.
+pub(crate) struct Ran {
+    /// The exit code; -1 for a process a signal ended.
+    pub(crate) code: i32,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+}
+
+/// Run `program` with `args` in `dir`, no shell between. The process is killed when the call is
+/// cancelled or after ten minutes.
 pub(crate) async fn run(
     dir: &Path,
     program: &str,
     args: &[&str],
-    max: usize,
     cx: &Cx,
-) -> Result<(i32, String), ToolError> {
+) -> Result<Ran, ToolError> {
     let mut command = tokio::process::Command::new(program);
     let output = command.args(args).current_dir(dir).kill_on_drop(true).output();
     let cancel = cx.cancel_token();
@@ -31,13 +39,15 @@ pub(crate) async fn run(
             .map_err(|e| ToolError::message(format!("{program}: {e}")))?,
         () = cancel.cancelled() => return Err(Error::Cancelled.into()),
     };
-    let text =
-        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    Ok((out.status.code().unwrap_or(-1), clip(&text, max)))
+    Ok(Ran {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
 }
 
 /// `text` cut to `max` bytes on a character boundary.
-fn clip(text: &str, max: usize) -> String {
+pub(crate) fn clip(text: &str, max: usize) -> String {
     match text.char_indices().find(|(i, _)| *i >= max) {
         Some((cut, _)) => format!("{}\n… (cut)", &text[..cut]),
         None => text.to_string(),
@@ -71,11 +81,15 @@ impl Tool for GrepTool {
 
     async fn call(&self, input: GrepInput, cx: Cx) -> Result<String, ToolError> {
         let path = input.path.as_deref().unwrap_or(".");
-        let args = ["grep", "-n", "-I", "--untracked", "-E", "-e", &input.pattern, "--", path];
-        match run(&self.0, "git", &args, OUTPUT_MAX, &cx).await? {
-            (0, matches) => Ok(matches),
-            (1, _) => Ok("(no matches)".into()),
-            (_, error) => Err(ToolError::message(error)),
+        let grep = ["-c", NAMES, "grep", "-n", "-I", "--untracked"];
+        // Whatever the user's own configuration says.
+        let plain = ["--no-color", "--no-column", "--no-full-name", "--no-recurse-submodules"];
+        let args = [&grep[..], &plain, &["-E", "-e", &input.pattern, "--", path]].concat();
+        let ran = run(&self.0, "git", &args, &cx).await?;
+        match ran.code {
+            0 => Ok(clip(&ran.stdout, OUTPUT_MAX)),
+            1 => Ok("(no matches)".into()),
+            _ => Err(ToolError::message(clip(&ran.stderr, OUTPUT_MAX))),
         }
     }
 }
@@ -104,11 +118,13 @@ impl Tool for ListTool {
 
     async fn call(&self, input: ListInput, cx: Cx) -> Result<String, ToolError> {
         let path = input.path.as_deref().unwrap_or(".");
-        let args = ["ls-files", "--cached", "--others", "--exclude-standard", "--", path];
-        match run(&self.0, "git", &args, OUTPUT_MAX, &cx).await? {
-            (0, files) if files.is_empty() => Ok("(no files)".into()),
-            (0, files) => Ok(files),
-            (_, error) => Err(ToolError::message(error)),
+        let args =
+            ["-c", NAMES, "ls-files", "--cached", "--others", "--exclude-standard", "--", path];
+        let ran = run(&self.0, "git", &args, &cx).await?;
+        match ran.code {
+            0 if ran.stdout.is_empty() => Ok("(no files)".into()),
+            0 => Ok(clip(&ran.stdout, OUTPUT_MAX)),
+            _ => Err(ToolError::message(clip(&ran.stderr, OUTPUT_MAX))),
         }
     }
 }

@@ -5,13 +5,20 @@ use harness_core::ToolError;
 use harness_core::text_content;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use tokio::sync::watch;
+
+/// An agent to send to, and whether it has finished. A dropped sender says that it has.
+pub struct Peer {
+    pub id: AgentId,
+    pub finished: watch::Receiver<bool>,
+}
 
 pub struct BroadcastTool {
-    peers: Vec<AgentId>,
+    peers: Vec<Peer>,
 }
 
 impl BroadcastTool {
-    pub fn new(peers: Vec<AgentId>) -> Self {
+    pub fn new(peers: Vec<Peer>) -> Self {
         Self { peers }
     }
 }
@@ -20,7 +27,7 @@ impl BroadcastTool {
 pub struct BroadcastInput {
     /// Message to send.
     content: String,
-    /// Whether to block until a peer replies.
+    /// Whether to block until a peer sends a message or every peer has finished.
     wait_for_response: bool,
 }
 
@@ -33,7 +40,8 @@ impl Tool for BroadcastTool {
     }
 
     fn description(&self) -> &str {
-        "Send a message to every peer. With wait_for_response, blocks until at least one peer replies."
+        "Send a message to every peer. With wait_for_response, blocks until at least one peer sends \
+         a message, or all of them have finished."
     }
 
     async fn call(&self, input: BroadcastInput, cx: Cx) -> harness_core::Result<String, ToolError> {
@@ -45,7 +53,7 @@ impl Tool for BroadcastTool {
         if !wait_for_response {
             return Ok(sent_summary);
         }
-        let wait_summary = wait(&cx).await?;
+        let wait_summary = self.wait(&cx).await?;
         Ok(format!("{sent_summary}{wait_summary}"))
     }
 }
@@ -54,9 +62,9 @@ impl BroadcastTool {
     fn broadcast(&self, cx: &Cx, content: &str) -> String {
         let mut sent = 0usize;
         let mut closed = 0usize;
-        for &peer in &self.peers {
-            match cx.send(peer, text_content(content)) {
-                Ok(()) => sent += 1,
+        for peer in &self.peers {
+            match cx.send(peer.id, text_content(content)) {
+                Ok(_) => sent += 1,
                 Err(_) => closed += 1,
             }
         }
@@ -69,14 +77,24 @@ impl BroadcastTool {
             )
         }
     }
-}
 
-/// Block until a peer's message is queued, leaving it for the policy to receive.
-async fn wait(cx: &Cx) -> Result<String, harness_core::Error> {
-    match cx.wait_for_delivery().await {
-        Ok(()) => Ok("; a peer message arrived".into()),
-        Err(harness_core::Error::Closed) => Ok("; inbox closed, not waiting".into()),
-        Err(e) => Err(e),
+    /// Block until a peer's message is queued, leaving it for the policy to receive, or until
+    /// every peer has finished.
+    async fn wait(&self, cx: &Cx) -> harness_core::Result<&'static str> {
+        let all_finished = async {
+            for peer in &self.peers {
+                let _ = peer.finished.clone().wait_for(|finished| *finished).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            delivery = cx.wait_for_delivery() => match delivery {
+                Ok(()) => Ok("; a peer message arrived"),
+                Err(harness_core::Error::Closed) => Ok("; inbox closed, not waiting"),
+                Err(e) => Err(e),
+            },
+            () = all_finished => Ok("; every peer has finished and sends nothing more"),
+        }
     }
 }
 

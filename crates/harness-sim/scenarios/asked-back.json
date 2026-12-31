@@ -1,0 +1,22 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [{"Do": {"Request": {"to": {"Agent": 1}, "wait": null}}}, {"Do": {"Wait": 200}}]
+      }
+    },
+    {
+      "policy": {"Service": {"batch": false}},
+      "seed": "Empty",
+      "replies": [{}, {"calls": [{"acts": [{"Request": {"to": {"Agent": 0}, "wait": 50}}]}]}]
+    }
+  ],
+  "clients": [
+    [
+      {"Spawn": {"agent": 1, "lifetime": "detached"}},
+      {"Spawn": {"agent": 0, "lifetime": "detached"}},
+      {"Wait": 50},
+      {"Send": {"Agent": 1}}
+    ]
+  ]
+}

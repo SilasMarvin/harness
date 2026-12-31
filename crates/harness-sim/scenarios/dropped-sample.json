@@ -1,0 +1,39 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Beside": {
+              "op": "Sample",
+              "give_up": 0,
+              "each": [
+                [
+                  "Record"
+                ]
+              ],
+              "first": true
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ],
+  "faults": {
+    "Listed": {
+      "append a0 1": {
+        "Fail": "None"
+      }
+    }
+  }
+}

@@ -1,17 +1,22 @@
-(function (start, resume, emit, isPromise, toolsJson, limitsJson) {
+(function (start, resume, emit, isPromise, repair, toolsJson, limitsJson) {
     'use strict';
     const parse = JSON.parse;
-    const stringify = JSON.stringify;
+    const rawJSON = JSON.rawJSON;
+    const nativeStringify = JSON.stringify;
     const create = Object.create;
     const freeze = Object.freeze;
     const values = Object.values;
     const isArray = Array.isArray;
     const own = Function.call.bind(Object.prototype.hasOwnProperty);
     const tag = Function.call.bind(Object.prototype.toString);
+    const includes = Function.call.bind(String.prototype.includes);
+    const toWellFormed = Function.call.bind(String.prototype.toWellFormed);
+    const isSafeInteger = Number.isSafeInteger;
     const captureStackTrace = Error.captureStackTrace;
     const ErrorCtor = Error;
     const PromiseCtor = Promise;
     const StringCtor = String;
+    const BigIntCtor = BigInt;
     const limits = parse(limitsJson);
     // Calls started and not yet settled, by id.
     const pending = new Map();
@@ -47,10 +52,31 @@
         Object.defineProperty(globalThis, name, { value: globalThis[name], writable: false, configurable: false });
     }
 
+    // A program cutting a string can leave half a surrogate pair, which only JavaScript strings
+    // hold. In every text that leaves the program it is U+FFFD; JSON text has it as an escape.
+    const stringify = (value, replacer) => {
+        const json = nativeStringify(value, replacer);
+        return json !== undefined && includes(json, '\\ud') ? repair(json) : json;
+    };
+    // An integer a number cannot hold is a BigInt in the program, and an integer in JSON. The
+    // host reads integers of 64 bits.
+    Object.defineProperty(BigInt.prototype, 'toJSON', {
+        value: function toJSON() {
+            if (this < -(2n ** 63n) || this >= 2n ** 64n) {
+                throw new ErrorCtor(`${this} is not a 64-bit integer; make it a string with String()`);
+            }
+            return rawJSON(StringCtor(this));
+        }, writable: true, configurable: true
+    });
+    const revive = (_key, value, { source }) =>
+        typeof value !== 'number' || isSafeInteger(value) || includes(source, '.') || includes(source, 'e')
+            ? value : BigIntCtor(source);
+
     // An error's type and message, and where it was thrown; line numbers match the program's.
     // Each of those properties is read once, so a getter's side effects happen at most once. A
     // thrown value without a message is described as `text()` would add it.
-    const describe = (error) => {
+    const describe = (error) => toWellFormed(description(error));
+    const description = (error) => {
         try {
             const message = error?.message;
             if (typeof message !== 'string') return render(error);
@@ -88,7 +114,7 @@
             return reject(thrown);
         }
         if (input === undefined) return refuse('Undefined native arguments');
-        const id = start(name, input);
+        const id = start(toWellFormed(name), input);
         const refusals = {
             '-1': `unknown tool: ${name}`,
             '-3': `this program has made as many tool calls as it may (${limits.max_calls})`,
@@ -174,7 +200,8 @@
     return freeze({
         run(fn) { return fn(tools, callTool, text, image, console, exit); },
         settle(wire) {
-            const response = parse(wire);
+            let response = parse(wire);
+            if (response.big) response = parse(wire, revive);
             const entry = get(response.id);
             if (!entry) throw new ErrorCtor('Unknown native completion id');
             remove(response.id);

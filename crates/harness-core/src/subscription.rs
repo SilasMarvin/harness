@@ -24,6 +24,7 @@ use serde::de::Error as _;
 use serde_json::Map;
 use serde_json::Value;
 
+use crate::after::After;
 use crate::error::Error;
 use crate::error::Result;
 use crate::event::AgentFinished;
@@ -42,9 +43,13 @@ use crate::event::ModelCallStarted;
 use crate::event::TextDelta;
 use crate::event::ThinkingDelta;
 use crate::event::ToolCallCompleted;
+use crate::event::ToolCallParked;
 use crate::event::ToolCallStarted;
+use crate::event::ToolCallUnparked;
 use crate::event::ToolInputDelta;
 use crate::event::UnknownEvent;
+use crate::foreign::contained;
+use crate::foreign::discard;
 use crate::id::AgentId;
 
 macro_rules! events {
@@ -54,7 +59,7 @@ macro_rules! events {
         /// journaled before the agent proceeds; every other event is telemetry, sent to
         /// subscribers best-effort and never journaled. An extension's events travel as
         /// [`Custom`](crate::event::Custom).
-        #[derive(Debug, Serialize)]
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
         #[serde(tag = "event")]
         #[non_exhaustive]
         pub enum Event {
@@ -109,6 +114,8 @@ events! {
     ToolInputDelta = "tool_input_delta",
     MessageAppended = "message_appended",
     AgentInterrupted = "interrupted",
+    ToolCallParked = "tool_call_parked",
+    ToolCallUnparked = "tool_call_unparked",
     ToolCallStarted = "tool_call_started",
     ToolCallCompleted = "tool_call_completed",
     ModelCallCompleted = "model_call_completed",
@@ -134,6 +141,8 @@ impl Event {
             | Event::ToolInputDelta(ToolInputDelta { agent, .. })
             | Event::MessageAppended(MessageAppended { agent, .. })
             | Event::AgentInterrupted(AgentInterrupted { agent, .. })
+            | Event::ToolCallParked(ToolCallParked { agent, .. })
+            | Event::ToolCallUnparked(ToolCallUnparked { agent, .. })
             | Event::ToolCallStarted(ToolCallStarted { agent, .. })
             | Event::ToolCallCompleted(ToolCallCompleted { agent, .. })
             | Event::ModelCallCompleted(ModelCallCompleted { agent, .. })
@@ -146,10 +155,10 @@ impl Event {
     }
 
     /// Whether the runtime journals this event. The durable events are [`AgentSpawned`],
-    /// [`ContextCheckpoint`], [`MessageAppended`], [`AgentInterrupted`], [`ModelCallCompleted`],
-    /// [`AgentFinished`], a [`Custom`] event recorded with [`Cx::record`](crate::Cx::record), and
-    /// an [`Unknown`](Event::Unknown) event, which was journaled by another build. Every other
-    /// event is telemetry.
+    /// [`ContextCheckpoint`], [`MessageAppended`], [`AgentInterrupted`], [`ToolCallParked`],
+    /// [`ToolCallUnparked`], [`ModelCallCompleted`], [`AgentFinished`], a [`Custom`] event recorded
+    /// with [`Cx::record`](crate::Cx::record), and an [`Unknown`](Event::Unknown) event, which was
+    /// journaled by another build. Every other event is telemetry.
     pub fn is_durable(&self) -> bool {
         match self {
             Event::AgentSpawned(_)
@@ -157,6 +166,8 @@ impl Event {
             | Event::AgentFinished(_)
             | Event::MessageAppended(_)
             | Event::AgentInterrupted(_)
+            | Event::ToolCallParked(_)
+            | Event::ToolCallUnparked(_)
             | Event::ModelCallCompleted(_)
             | Event::Unknown(_) => true,
             Event::Custom(custom) => custom.durable,
@@ -204,6 +215,13 @@ impl<'de> Deserialize<'de> for Event {
 /// A slow subscriber never blocks agents. Its queue holds the capacity it was subscribed with;
 /// when it overflows, the subscription misses events, telemetry before durable events and oldest
 /// first, and next receives a [`Lagged`] saying how many. Dropping it unsubscribes.
+///
+/// An agent's [`AgentFinished`] is the last event of its run: nothing of the agent is sent after
+/// it, whatever still holds its [`Cx`](crate::Cx). The events of a later run of it, once it is
+/// resumed, begin with an [`AgentSpawned`]. The one event outside any run is a
+/// [`DeliveryDropped`]: all that a resume or [`abandon`](crate::Harness::abandon) which fails, or a
+/// dropped [`InboxReservation`](crate::InboxReservation), publishes is one for each delivery that
+/// was sent to it.
 pub struct Events {
     queue: Arc<Queue>,
 }
@@ -232,17 +250,20 @@ impl Stream for Events {
     type Item = Arc<Event>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(polled) = self.queue.state.lock().poll(cx) {
+            return polled;
+        }
+        // Cloning and dropping a waker runs its owner's code, so neither is done under the lock.
+        let waker = cx.waker().clone();
         let mut state = self.queue.state.lock();
-        if let Some(ev) = state.pop() {
-            return Poll::Ready(Some(ev));
+        if let Some(polled) = state.poll(cx) {
+            drop(state);
+            discard(waker);
+            return polled;
         }
-        if state.closed {
-            return Poll::Ready(None);
-        }
-        match &mut state.waker {
-            Some(waker) => waker.clone_from(cx.waker()),
-            None => state.waker = Some(cx.waker().clone()),
-        }
+        let replaced = state.waker.replace(waker);
+        drop(state);
+        discard(replaced);
         Poll::Pending
     }
 }
@@ -274,6 +295,18 @@ struct QueueState {
 }
 
 impl QueueState {
+    /// The answer to a poll with `cx`. `None` if its waker is to be kept first.
+    fn poll(&mut self, cx: &Context<'_>) -> Option<Poll<Option<Arc<Event>>>> {
+        if let Some(event) = self.pop() {
+            return Some(Poll::Ready(Some(event)));
+        }
+        if self.closed {
+            return Some(Poll::Ready(None));
+        }
+        let kept = self.waker.as_ref().is_some_and(|waker| waker.will_wake(cx.waker()));
+        kept.then_some(Poll::Pending)
+    }
+
     /// The lag marker if events were dropped since the last one, else the oldest queued event.
     fn pop(&mut self) -> Option<Arc<Event>> {
         if self.dropped > 0 {
@@ -304,9 +337,24 @@ struct Release {
 impl Release {
     fn run(self) {
         if let Some(waker) = self.waker {
-            waker.wake();
+            let _ = contained(|| waker.wake());
         }
         drop(self.dropped);
+    }
+}
+
+/// An event was queued. What that leaves to do, for each subscription.
+#[must_use]
+pub(crate) struct Emitted(Vec<(Arc<Queue>, Release)>);
+
+impl Emitted {
+    /// Wake the subscribers. Call it once no lock is held.
+    pub(crate) fn wake(self) {
+        for (queue, release) in self.0 {
+            release.run();
+            // Its subscription may be gone, and leave its waker to be dropped here.
+            discard(queue);
+        }
     }
 }
 
@@ -365,9 +413,13 @@ impl EventBus {
         Self { subscribers: parking_lot::Mutex::new(Some(Vec::new())) }
     }
 
-    /// Queue `ev` for every live subscription, forgetting dropped ones. Does nothing once closed.
-    /// Subscribers are woken, and the queues and events released, after the lock is.
-    pub(crate) fn emit(&self, ev: Arc<Event>) {
+    /// Queue `ev` for every live subscription, and leave it to `after` to wake their subscribers.
+    pub(crate) fn queue(&self, ev: Arc<Event>, after: &mut After) {
+        after.emitted(self.push(ev));
+    }
+
+    /// Queue `ev` for every live subscription, forgetting those dropped. Does nothing once closed.
+    fn push(&self, ev: Arc<Event>) -> Emitted {
         let mut pushed = Vec::new();
         if let Some(subscribers) = self.subscribers.lock().as_mut() {
             subscribers.retain(|queue| match queue.upgrade() {
@@ -379,17 +431,18 @@ impl EventBus {
                 None => false,
             });
         }
-        for (_queue, release) in pushed {
-            release.run();
-        }
+        Emitted(pushed)
     }
 
     /// A subscription to every event emitted from now on, queueing up to `capacity` of them; one
-    /// that has already ended if the bus is closed.
+    /// that has already ended if the bus is closed. Forgets those dropped.
     pub(crate) fn subscribe(&self, capacity: NonZeroUsize) -> Events {
         let queue = Arc::new(Queue::new(capacity));
         match self.subscribers.lock().as_mut() {
-            Some(subscribers) => subscribers.push(Arc::downgrade(&queue)),
+            Some(subscribers) => {
+                subscribers.retain(|queue| queue.strong_count() > 0);
+                subscribers.push(Arc::downgrade(&queue));
+            }
             None => queue.close().run(),
         }
         Events { queue }
@@ -401,6 +454,7 @@ impl EventBus {
         let Some(subscribers) = self.subscribers.lock().take() else { return };
         for queue in subscribers.iter().filter_map(Weak::upgrade) {
             queue.close().run();
+            discard(queue);
         }
     }
 }
@@ -558,12 +612,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_subscription_sees_only_later_events_and_ends_after_close() {
         let bus = EventBus::new();
-        bus.emit(ev());
+        bus.push(ev()).wake();
         let mut events = bus.subscribe(cap(4));
         let later = ev();
-        bus.emit(later.clone());
+        bus.push(later.clone()).wake();
         bus.close();
-        bus.emit(ev());
+        bus.push(ev()).wake();
         assert!(Arc::ptr_eq(&events.recv().await.unwrap(), &later));
         assert!(matches!(events.recv().await, Err(Error::Closed)));
         assert!(
@@ -579,7 +633,7 @@ mod tests {
         let bus = EventBus::new();
         let kept = bus.subscribe(cap(4));
         drop(bus.subscribe(cap(4)));
-        bus.emit(ev());
+        bus.push(ev()).wake();
         assert_eq!(bus.subscribers.lock().as_ref().unwrap().len(), 1);
         drop(kept);
     }

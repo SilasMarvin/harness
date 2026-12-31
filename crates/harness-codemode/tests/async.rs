@@ -27,7 +27,6 @@ use harness_core::Outcome;
 use harness_core::Policy;
 use harness_core::Session;
 use harness_core::ToolError;
-use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::middleware::Middleware;
@@ -158,7 +157,7 @@ async fn execute(
     let parent = handle.id();
     let message = tokio::time::timeout(Duration::from_secs(5), handle.join()).await??;
     tokio::time::timeout(Duration::from_secs(2), harness.shutdown()).await?;
-    let result = message.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
+    let result = message.content[0].as_tool_result().unwrap();
     ensure!(
         provider.requests().len() == 1
             && provider.requests()[0].tools.len() == 1
@@ -201,7 +200,7 @@ async fn execute(
     );
     harness_testing::check_tool_pairing(&history).map_err(anyhow::Error::msg)?;
     ensure!(trace.active.load(Ordering::SeqCst) == 0, "tool work survived execution");
-    Ok((harness_core::clone_content(&result.content), result.is_error))
+    Ok((result.content.clone(), result.is_error))
 }
 
 struct Local {
@@ -401,7 +400,8 @@ async fn real_task_subagents_overlap_and_floating_task_is_cancelled_and_settled(
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// The clock moves only once everything waits, so calls that may overlap do.
+#[tokio::test(start_paused = true)]
 async fn calls_beyond_the_pending_bounds_wait_and_other_bounds_refuse() -> Result<()> {
     let vm = vm()?;
     let twelve: Vec<String> = (0..12).map(|i| format!("n{i}")).collect();
@@ -438,9 +438,9 @@ async fn calls_beyond_the_pending_bounds_wait_and_other_bounds_refuse() -> Resul
             8,
             vec![String::new(); 32],
         ),
-        // A lone surrogate is not valid JSON, which a call that would wait is refused for too.
+        // Arguments the host cannot parse, which a call that would wait is refused for too.
         (
-            "const all=Array.from({length:8},(_,i)=>tools.nap({label:'n'+i})); try{await tools.nap({label:'\\ud800'});}catch(e){await Promise.all(all); return e.message;}",
+            "const all=Array.from({length:8},(_,i)=>tools.nap({label:'n'+i})); let deep=[]; for(let i=0;i<200;i++) deep=[deep]; try{await tools.nap({deep});}catch(e){await Promise.all(all); return e.message;}",
             json!("the tool arguments are not valid JSON"),
             8,
             twelve[..8].to_vec(),
@@ -607,13 +607,13 @@ async fn sub_agents_of_a_programs_tool_calls_finish_before_the_code_result() -> 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tool_call_progresses_while_the_program_computes() -> Result<()> {
-    struct Nap(Arc<Mutex<Option<std::time::Instant>>>);
+    struct Finishes(Arc<Notify>);
     #[async_trait]
-    impl DynTool for Nap {
+    impl DynTool for Finishes {
         fn spec(&self) -> ToolSpec {
             ToolSpec {
-                name: "nap".into(),
-                description: "Sleep briefly.".into(),
+                name: "finishes".into(),
+                description: "Waits a little.".into(),
                 input_schema: json!({"type":"object"}),
             }
         }
@@ -621,26 +621,25 @@ async fn a_tool_call_progresses_while_the_program_computes() -> Result<()> {
             json!({})
         }
         async fn invoke(&self, _: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            *self.0.lock().unwrap() = Some(std::time::Instant::now());
-            Ok(ToolValue::text("rested"))
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            self.0.notify_one();
+            Ok(ToolValue::text("done"))
         }
     }
 
-    let finished = Arc::new(Mutex::new(None));
-    let code = common::code_tool(vm()?, vec![Arc::new(Nap(finished.clone()))]).build()?;
+    let finished = Arc::new(Notify::new());
+    let vm = Arc::new(Vm::new(VmLimits { max_fuel: u64::MAX >> 1, ..Default::default() })?);
+    let code = common::code_tool(vm, vec![Arc::new(Finishes(finished.clone()))]).build()?;
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
-    let started = std::time::Instant::now();
-    let source =
-        "const nap=tools.nap({}); const t=Date.now(); while(Date.now()-t<300){} return await nap;";
-    let content = code.invoke(json!({"source": source}), Cx::for_test(&harness)).await?;
+    // The program never waits for the call.
+    let input = json!({"source": "tools.finishes({}); while(true){}", "timeout_ms": 60_000});
+    tokio::select! {
+        result = code.invoke(input, Cx::for_test(&harness)) => {
+            anyhow::bail!("the call did not run while the program did: {result:?}")
+        }
+        _ = finished.notified() => {}
+    }
     harness.shutdown().await;
-    ensure!(returned(&content) == json!("rested"), "unexpected result");
-    let finished = finished.lock().unwrap().expect("the tool ran") - started;
-    ensure!(
-        finished < Duration::from_millis(250),
-        "the call waited for the program to await it: finished after {finished:?}"
-    );
     Ok(())
 }
 

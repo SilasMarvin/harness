@@ -15,7 +15,7 @@ Cargo.lock.bak
 
 # Journals written by local runs
 *.jsonl
-!crates/harness-journal-jsonl/tests/fixtures/*.jsonl
+!crates/*/tests/fixtures/*.jsonl
 *.db
 *.db-*
 *.sqlite
@@ -48,3 +48,6 @@ log.txt
 secrets/
 # Hegel property-test example database
 .hegel/
+
+# Lean build output, and links to the proof tools
+/proofs/.lake

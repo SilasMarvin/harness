@@ -4,31 +4,49 @@
 mod common;
 
 use std::num::NonZeroUsize;
+use std::pin::pin;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::Gate;
+use common::SOON;
 use common::SlowTool;
 use common::ToolLoop;
 use common::UNKNOWN_OUTCOME;
+use common::cap;
+use common::provider;
+use common::waiting;
+use futures::FutureExt;
 use futures::StreamExt;
+use futures::TryStreamExt;
+use futures::stream::BoxStream;
 use harness_core::Agent;
+use harness_core::AgentHandle;
+use harness_core::AgentId;
+use harness_core::Block;
 use harness_core::CancelCause;
 use harness_core::Cx;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
+use harness_core::Journal;
 use harness_core::Lifetime;
 use harness_core::Message;
 use harness_core::NoopJournal;
 use harness_core::Policy;
+use harness_core::Record;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
-use harness_core::Text;
+use harness_core::Thinking;
 use harness_core::ToolError;
-use harness_core::ToolResult;
 use harness_core::ToolValue;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::Next;
+use harness_core::middleware::Spawn;
+use harness_core::middleware::SpawnReq;
 use harness_core::render_text;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -216,6 +234,27 @@ async fn unchanged_instructions_journal_nothing_on_resume() {
     harness.shutdown().await;
 }
 
+/// A provider binds its reasoning to all that came before it, the instructions first.
+#[tokio::test(flavor = "multi_thread")]
+async fn other_instructions_on_resume_take_out_the_reasoning_bound_to_the_earlier_ones() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let thinking = Thinking { text: "hm".into(), signature: Some("sig".into()) };
+    let reply = Message::new(Role::Assistant, vec![thinking.into(), Block::text("one")]);
+    let seed = vec![Arc::new(Message::user("go")), Arc::new(reply)];
+    let first = harness.spawn(instructed("two", Some("be brief"))).seed(seed).prompt("again");
+    let first = first.execute().await.unwrap();
+    first.join().await.unwrap();
+    let content = |handle: &AgentHandle| handle.snapshot().history[2].content.clone();
+    for (instructions, blocks) in [("be brief", 2), ("be verbose", 1)] {
+        let agent = instructed("more", Some(instructions));
+        let resumed = harness.resume(first.id(), agent).prompt("again").execute().await.unwrap();
+        resumed.join().await.unwrap();
+        assert_eq!(content(&resumed).len(), blocks, "{instructions}");
+    }
+    harness.shutdown().await;
+}
+
 /// Reports the stop reason of the latest reply it was resumed with.
 struct ReportLastReply;
 
@@ -299,7 +338,7 @@ async fn a_for_test_cx_unregisters_when_its_last_clone_drops() {
     let id = cx.agent_id();
     let clone = cx.clone();
     drop(cx);
-    main.send(id, vec![Box::new(Text { text: "hi".into() })]).unwrap();
+    main.send(id, vec![Block::text("hi")]).unwrap();
     drop(clone);
     let err = main.close_inbox(id).unwrap_err();
     assert!(matches!(err, Error::Unreachable(_)), "got: {err:?}");
@@ -310,18 +349,19 @@ async fn a_for_test_cx_unregisters_when_its_last_clone_drops() {
 async fn shutdown_reports_in_flight_tool_calls_as_unknown_outcome() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
+    let mut events = harness.subscribe(cap(64));
     let provider = Arc::new(ScriptedProvider::new(vec![Step::tool_use("c1", "slow", json!({}))]));
     let agent = Agent::new(provider, Arc::new(ToolLoop))
         .tool(Arc::new(SlowTool { delay: Duration::from_secs(60) }));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let id = handle.id();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    while !matches!(&*events.recv().await.unwrap(), Event::ToolCallStarted(_)) {}
     harness.shutdown().await;
 
     let history = harness_testing::transcript(
         journal.records().into_iter().filter(|r| r.event.agent() == Some(id)),
     );
-    let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>().cloned();
+    let result = history.last().unwrap().content[0].as_tool_result().cloned();
     let result = result.expect("the dispatch's tool message is journaled");
     assert_eq!((render_text(&result.content).as_str(), result.is_error), (UNKNOWN_OUTCOME, true));
 }
@@ -364,7 +404,7 @@ async fn a_detached_sub_agent_outlives_its_parent_and_names_the_tool_use_that_sp
         let parent = harness.spawn(parent).prompt("go").execute().await.unwrap();
         parent.join().await.unwrap();
         let tool_message = provider.requests()[1].messages.last().unwrap().clone();
-        let result = tool_message.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
+        let result = tool_message.content[0].as_tool_result().unwrap();
         let child: harness_core::AgentId = render_text(&result.content).parse().unwrap();
 
         let spawned = journal.events_of(child);
@@ -411,8 +451,8 @@ async fn finishing_cancels_an_agents_children_but_not_the_agent() {
     harness.shutdown().await;
 }
 
-/// Takes one delivery and finishes without replying.
-struct TakeOne;
+/// Takes one delivery, leaves it where it can still be answered, and finishes without replying.
+struct TakeOne(Arc<std::sync::Mutex<Option<harness_core::Delivery>>>);
 
 #[async_trait]
 impl Policy for TakeOne {
@@ -421,7 +461,7 @@ impl Policy for TakeOne {
     }
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
-        session.recv().await?;
+        *self.0.lock().unwrap() = Some(session.recv().await?);
         Ok(Arc::new(Message::assistant("")))
     }
 }
@@ -430,10 +470,13 @@ impl Policy for TakeOne {
 async fn an_agent_is_journaled_finished_before_a_requester_learns_it_stopped() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
-    let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), Arc::new(TakeOne));
+    let taken = Arc::default();
+    let policy = Arc::new(TakeOne(Arc::clone(&taken)));
+    let agent = Agent::new(Arc::new(ScriptedProvider::new(Vec::new())), policy);
     let handle = harness.spawn(agent).execute().await.unwrap();
     let main = harness.endpoint();
     let result = main.request(handle.id(), harness_core::text_content("q"), Duration::MAX).await;
+    assert!(taken.lock().unwrap().is_some(), "it could still be answered");
     assert!(matches!(result, Err(Error::NoReply(_))), "{result:?}");
     let finished = journal
         .events_of(handle.id())
@@ -443,8 +486,9 @@ async fn an_agent_is_journaled_finished_before_a_requester_learns_it_stopped() {
     harness.shutdown().await;
 }
 
-/// Waits for the agent's cancel, then fails as a tool that notices a cancel does.
-struct StopsOnCancel;
+/// Says that it started, waits for the agent's cancel, then fails as a tool that notices a cancel
+/// does.
+struct StopsOnCancel(Arc<tokio::sync::Notify>);
 
 #[async_trait]
 impl harness_core::DynTool for StopsOnCancel {
@@ -459,6 +503,7 @@ impl harness_core::DynTool for StopsOnCancel {
         json!({})
     }
     async fn invoke(&self, _input: serde_json::Value, cx: Cx) -> Result<ToolValue, ToolError> {
+        self.0.notify_one();
         cx.cancel_token().cancelled().await;
         Err(Error::Cancelled.into())
     }
@@ -471,15 +516,285 @@ async fn a_tool_that_stops_itself_on_shutdown_is_journaled_unknown_outcome() {
         let harness = Harness::builder(journal.clone()).build();
         let provider =
             Arc::new(ScriptedProvider::new(vec![Step::tool_use("c1", "wait", json!({}))]));
-        let agent = Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(StopsOnCancel));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let agent =
+            Agent::new(provider, Arc::new(ToolLoop)).tool(Arc::new(StopsOnCancel(started.clone())));
         let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         let id = handle.id();
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        started.notified().await;
         harness.shutdown().await;
 
         let records = journal.records().into_iter().filter(|r| r.event.agent() == Some(id));
         let history = harness_testing::transcript(records);
-        let result = history.last().unwrap().content[0].as_any().downcast_ref::<ToolResult>();
+        let result = history.last().unwrap().content[0].as_tool_result();
         assert_eq!(render_text(&result.unwrap().content), UNKNOWN_OUTCOME);
     }
+}
+
+#[tokio::test]
+async fn shutdown_returns_while_the_caller_holds_a_spawn_it_does_not_poll() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let agent = Agent::new(provider([]), waiting());
+    let mut spawn = pin!(harness.spawn(agent).execute());
+    // What `select! { spawned = &mut spawn => .., () = stop => harness.shutdown().await }` does.
+    assert!(futures::poll!(spawn.as_mut()).is_pending());
+    let shutdown = tokio::time::timeout(SOON, harness.shutdown()).await;
+    assert!(shutdown.is_ok(), "shutdown waits for a spawn that waits for its caller");
+}
+
+/// A journal whose loads never yield.
+struct NeverLoads(MemoryJournal);
+
+#[async_trait]
+impl Journal for NeverLoads {
+    async fn append(&self, events: &[Arc<Event>]) -> Result<()> {
+        self.0.append(events).await
+    }
+    fn load(&self, _: AgentId) -> BoxStream<'static, Result<Record>> {
+        futures::stream::pending().boxed()
+    }
+    fn agents(&self) -> BoxStream<'static, Result<AgentId>> {
+        self.0.agents()
+    }
+}
+
+#[tokio::test]
+async fn shutdown_returns_while_the_caller_holds_an_abandon_it_does_not_poll() {
+    let harness = Harness::builder(Arc::new(NeverLoads(MemoryJournal::new()))).build();
+    let mut abandon = pin!(harness.abandon(AgentId::new()));
+    assert!(futures::poll!(abandon.as_mut()).is_pending());
+    let shutdown = tokio::time::timeout(SOON, harness.shutdown()).await;
+    assert!(shutdown.is_ok(), "shutdown waits for an abandon that waits for its caller");
+}
+
+#[test]
+fn a_harness_dropped_outside_its_runtime_closes_endpoints_and_subscriptions() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (harness, endpoint, handle, mut events) = rt.block_on(async {
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
+        let endpoint = harness.endpoint();
+        let events = harness.subscribe(cap(64));
+        let agent = Agent::new(provider([]), waiting());
+        let handle = harness.spawn(agent).execute().await.unwrap();
+        (harness, endpoint, handle, events)
+    });
+    drop(harness);
+    rt.block_on(async {
+        let joined = tokio::time::timeout(SOON, handle.join()).await.expect("the agent stops");
+        assert!(matches!(joined, Err(Error::ShutDown)), "{joined:?}");
+        let received = tokio::time::timeout(Duration::from_secs(2), endpoint.recv()).await;
+        let ended = async { while events.recv().await.is_ok() {} };
+        let ended = tokio::time::timeout(Duration::from_secs(2), ended).await;
+        assert!(
+            received.is_ok() && ended.is_ok(),
+            "endpoint closed: {}, subscription ended: {}",
+            received.is_ok(),
+            ended.is_ok()
+        );
+    });
+}
+
+#[tokio::test]
+async fn a_shutdown_ends_what_waits_for_the_journal_to_load() {
+    let harness = Harness::builder(Arc::new(NeverLoads(MemoryJournal::new()))).build();
+    let resume = harness.resume(AgentId::new(), idle()).execute();
+    let abandon = harness.abandon(AgentId::new());
+    let ended = async {
+        let shutdown = async {
+            tokio::task::yield_now().await;
+            harness.shutdown().await;
+        };
+        futures::join!(resume, abandon, shutdown)
+    };
+    let (resumed, abandoned, ()) = tokio::time::timeout(SOON, ended).await.expect("they end");
+    assert!(matches!(resumed, Err(Error::ShutDown)));
+    assert!(matches!(abandoned, Err(Error::ShutDown)));
+}
+
+/// Shuts its harness down as the read of an agent's records ends.
+struct ShutsDown(Arc<MemoryJournal>, Arc<OnceLock<Harness>>);
+
+#[async_trait]
+impl Journal for ShutsDown {
+    async fn append(&self, events: &[Arc<Event>]) -> Result<()> {
+        self.0.append(events).await
+    }
+    fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record>> {
+        let harness = self.1.clone();
+        let shutdown = futures::stream::once(async move {
+            harness.get().unwrap().shutdown().now_or_never().expect("no agent runs");
+        });
+        self.0.load(agent).chain(shutdown.flat_map(|()| futures::stream::empty())).boxed()
+    }
+    fn agents(&self) -> BoxStream<'static, Result<AgentId>> {
+        self.0.agents()
+    }
+}
+
+#[tokio::test]
+async fn a_shutdown_just_before_the_write_refuses_it() {
+    for abandons in [true, false] {
+        let journal = Arc::new(MemoryJournal::new());
+        journal.fail_after(1);
+        let crashes = Harness::builder(journal.clone()).build();
+        let handle = crashes.spawn(idle()).execute().await.unwrap();
+        handle.cancel();
+        assert!(handle.join().await.is_err());
+        journal.fail_after(usize::MAX);
+        let built = Arc::new(OnceLock::new());
+        let shuts_down = ShutsDown(journal.clone(), built.clone());
+        let harness = built.get_or_init(|| Harness::builder(Arc::new(shuts_down)).build());
+        let refused = match abandons {
+            true => harness.abandon(handle.id()).await,
+            false => harness.resume(handle.id(), idle()).execute().await.map(drop),
+        };
+        assert!(matches!(refused, Err(Error::ShutDown)), "{refused:?}");
+        assert_eq!(journal.records().len(), 1);
+    }
+}
+
+/// A spawn, a resume and an abandon, each held where it waits, once the shutdown has ended.
+#[tokio::test]
+async fn what_a_shutdown_overtakes_is_refused_and_journals_nothing() {
+    let journal = Arc::new(MemoryJournal::new());
+    let crashes = Harness::builder(journal.clone()).build();
+    let mut open = Vec::new();
+    for _ in 0..2 {
+        journal.fail_after(1);
+        let handle = crashes.spawn(idle()).execute().await.unwrap();
+        handle.cancel();
+        assert!(handle.join().await.is_err());
+        open.push(handle.id());
+        journal.fail_after(usize::MAX);
+    }
+    let journaled = journal.records().len();
+
+    let gate = Gate::new();
+    let harness = Harness::builder(Arc::new(LoadsHeld(journal.clone(), gate.clone())));
+    let harness = harness.layer_spawn(Arc::new(SpawnsHeld(gate.clone()))).build();
+    let mut spawn = harness.spawn(idle()).execute().boxed();
+    let mut resume = harness.resume(open[0], idle()).execute().boxed();
+    let mut abandon = harness.abandon(open[1]).boxed();
+    assert!(futures::poll!(&mut spawn).is_pending());
+    assert!(futures::poll!(&mut resume).is_pending());
+    assert!(futures::poll!(&mut abandon).is_pending());
+    tokio::time::timeout(SOON, harness.shutdown()).await.expect("it waits for none of them");
+    for _ in 0..3 {
+        gate.open();
+    }
+    assert!(matches!(spawn.await, Err(Error::ShutDown)));
+    assert!(matches!(resume.await, Err(Error::ShutDown)));
+    assert!(matches!(abandon.await, Err(Error::ShutDown)));
+    assert_eq!(journal.records().len(), journaled);
+}
+
+/// A journal whose resumes read once `1` lets them through.
+struct LoadsHeld(Arc<MemoryJournal>, Arc<Gate>);
+
+#[async_trait]
+impl Journal for LoadsHeld {
+    async fn append(&self, events: &[Arc<Event>]) -> Result<()> {
+        self.0.append(events).await
+    }
+    fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record>> {
+        let (gate, load) = (self.1.clone(), self.0.load(agent));
+        futures::stream::once(async move { gate.hold().await })
+            .flat_map(|()| futures::stream::empty())
+            .chain(load)
+            .boxed()
+    }
+    fn agents(&self) -> BoxStream<'static, Result<AgentId>> {
+        self.0.agents()
+    }
+}
+
+struct SpawnsHeld(Arc<Gate>);
+
+#[async_trait]
+impl Middleware<Spawn> for SpawnsHeld {
+    async fn handle(&self, req: SpawnReq, next: Next<Spawn>) -> Result<AgentHandle> {
+        self.0.hold().await;
+        next.run(req).await
+    }
+}
+
+/// Interrupts itself before anything is in its history, and reports whether it is interrupted.
+struct InterruptedAtFirst;
+
+#[async_trait]
+impl Policy for InterruptedAtFirst {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "InterruptedAtFirst".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        if !session.is_interrupted() && session.restored_len() == 0 {
+            session.cx().interrupt(session.cx().agent_id(), None)?;
+            assert!(matches!(session.build_request().await, Err(Error::Interrupted)));
+        }
+        Ok(Arc::new(Message::assistant(session.is_interrupted().to_string())))
+    }
+}
+
+/// `Agent::instructions`: given to an agent without a history on a resume, they are its first
+/// message, and it does not read as interrupted any more.
+#[tokio::test]
+async fn instructions_given_on_resume_to_an_agent_without_a_history_are_its_first_message() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let agent = Agent::new(provider([]), Arc::new(InterruptedAtFirst));
+    let first = harness.spawn(agent.clone()).execute().await.unwrap();
+    assert_eq!(first.join().await.unwrap().text(), "true");
+    let instructed = agent.clone().instructions("be brief");
+    for (agent, interrupted) in [(agent, "true"), (instructed, "false")] {
+        let resumed = harness.resume(first.id(), agent).execute().await.unwrap();
+        assert_eq!(resumed.join().await.unwrap().text(), interrupted);
+    }
+    assert!(checkpoints(&journal, first.id()).is_empty());
+    let records: Vec<Record> = journal.load(first.id()).try_collect().await.unwrap();
+    let history = harness_core::history(records).unwrap();
+    assert_eq!(texts(&history), [(Role::System, "be brief".into())]);
+    harness.shutdown().await;
+}
+
+/// Cancels an agent when it is woken.
+struct CancelsOther(AgentHandle);
+
+impl std::task::Wake for CancelsOther {
+    fn wake(self: Arc<Self>) {
+        self.0.cancel();
+    }
+}
+
+/// A token of one agent wakes someone who cancels another, whose token is cancelled then too.
+#[tokio::test]
+async fn a_cancel_made_by_a_waker_of_another_agents_token_cancels_the_tokens_of_its_agent() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let tokens = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keep = tokens.clone();
+    let waits = common::policy(move |session| {
+        keep.lock().unwrap().push(session.cx().cancel_token());
+        async move { session.recv().await.map(|_| Arc::new(Message::assistant("received"))) }
+            .boxed()
+    });
+    let agent = Agent::new(provider([]), waits);
+    let first = harness.spawn(agent.clone()).execute().await.unwrap();
+    while tokens.lock().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    let second = harness.spawn(agent).execute().await.unwrap();
+    while tokens.lock().unwrap().len() < 2 {
+        tokio::task::yield_now().await;
+    }
+    let tokens = std::mem::take(&mut *tokens.lock().unwrap());
+    let waker = std::task::Waker::from(Arc::new(CancelsOther(second.clone())));
+    let mut cancelled = pin!(tokens[0].cancelled());
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+    first.cancel();
+    assert!(tokens[0].is_cancelled() && tokens[1].is_cancelled());
+    for handle in [first, second] {
+        assert!(matches!(handle.join().await, Err(Error::Cancelled)));
+    }
+    harness.shutdown().await;
 }

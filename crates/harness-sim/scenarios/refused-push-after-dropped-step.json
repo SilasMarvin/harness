@@ -1,0 +1,4 @@
+{
+  "agents": [{"policy": {"Moves": [{"StepFor": 0}, "PushTooDeep"]}}],
+  "clients": [[{"Spawn": {"agent": 0, "lifetime": "detached"}}]]
+}

@@ -155,11 +155,8 @@ impl Policy for Inspect {
         if self.tools {
             check_tool_pairing(session.history()).unwrap();
             assert_eq!(session.history().last().unwrap().role, Role::Tool);
-            let block = session.history().last().unwrap().content[0]
-                .as_any()
-                .downcast_ref::<ToolResult>()
-                .unwrap();
-            assert_eq!(render_text(&block.content), common::UNKNOWN_OUTCOME);
+            let block = session.history().last().unwrap().content[0].as_tool_result().unwrap();
+            assert_eq!(render_text(&block.content), "cancelled");
         }
         Ok(Arc::new(Message::assistant("inspected")))
     }
@@ -283,7 +280,7 @@ impl Policy for LeaveTool {
     }
 }
 #[tokio::test]
-async fn unfinished_tools_are_rejected_at_checkpoint_and_suffix_tools_repaired_on_resume() {
+async fn unfinished_tools_are_rejected_at_checkpoint_and_answered_when_the_agent_finishes() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
     let h = harness
@@ -388,7 +385,6 @@ impl Policy for FaultPolicy {
         let before = serde_json::to_value(session.history()).unwrap();
         let proposed = replacement(session);
         if matches!(self.0.mode, Failure::Pause) {
-            let cx = session.cx().clone();
             let mut pending = Box::pin(async {
                 if self.1 {
                     session.build_request().await.map(|_| ())
@@ -400,17 +396,21 @@ impl Policy for FaultPolicy {
                 result=&mut pending=>panic!("checkpoint must pause: {result:?}"),
                 _=self.0.committed.notified()=>{}
             }
-            cx.cancel(cx.agent_id()).unwrap();
             drop(pending);
+            assert_eq!(serde_json::to_value(session.history()).unwrap(), before);
             self.0.release.notify_one();
-        } else {
-            let result = if self.1 {
-                session.build_request().await.map(|_| ())
-            } else {
-                session.checkpoint_context(proposed).await
-            };
-            assert!(matches!(result, Err(Error::Journal(_))));
+            session.push(Message::user("after")).await?;
+            let history: Vec<_> = session.history().iter().map(|m| m.text()).collect();
+            let kept = ["trusted", "summary", "recent question", "recent answer", "after"];
+            assert_eq!(history, kept);
+            return Ok(Arc::new(Message::assistant("done")));
         }
+        let result = if self.1 {
+            session.build_request().await.map(|_| ())
+        } else {
+            session.checkpoint_context(proposed).await
+        };
+        assert!(matches!(result, Err(Error::Journal(_))));
         assert_eq!(serde_json::to_value(session.history()).unwrap(), before);
         assert_eq!(session.cx().turn(), 2);
         assert!(matches!(
@@ -434,7 +434,7 @@ impl Policy for FaultPolicy {
     }
 }
 #[tokio::test]
-async fn failed_or_abandoned_checkpoint_poison_session_and_resume_matches_actual_commit() {
+async fn a_failed_checkpoint_poisons_the_session_and_a_dropped_one_takes_effect() {
     for (mode, layered) in [Failure::Before, Failure::After, Failure::Pause]
         .into_iter()
         .flat_map(|mode| [(mode, false), (mode, true)])
@@ -462,7 +462,7 @@ async fn failed_or_abandoned_checkpoint_poison_session_and_resume_matches_actual
             .unwrap();
         let result = h.join().await;
         match mode {
-            Failure::Pause => assert!(matches!(result, Err(Error::Cancelled))),
+            Failure::Pause => assert_eq!(result.unwrap().text(), "done"),
             Failure::Before | Failure::After => {
                 assert!(matches!(result, Err(Error::Journal(_))), "{result:?}");
             }

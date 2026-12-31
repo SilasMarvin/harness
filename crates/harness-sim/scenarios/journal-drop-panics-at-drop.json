@@ -1,0 +1,5 @@
+{
+  "agents": [{"policy": {"Service": {"batch": false}}, "seed": "Empty"}],
+  "clients": [[{"Spawn": {"agent": 0, "lifetime": "detached"}}, "DropHarness"]],
+  "journal_dropped": ["Panic"]
+}

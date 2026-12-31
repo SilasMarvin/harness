@@ -1,0 +1,62 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Beside": {
+              "op": {
+                "AppendReply": {
+                  "wait": 5000,
+                  "calls": [
+                    {}
+                  ]
+                }
+              },
+              "give_up": 15,
+              "each": [
+                [
+                  {
+                    "Wait": 10
+                  },
+                  {
+                    "CloseInbox": "Me"
+                  }
+                ]
+              ],
+              "first": true,
+              "stays": true
+            }
+          },
+          {
+            "Do": {
+              "Background": [
+                {
+                  "Interrupt": {
+                    "to": "Me",
+                    "note": "Text"
+                  }
+                },
+                {
+                  "AwaitDelivery": 5000
+                }
+              ]
+            }
+          },
+          "CallSampleDispatch"
+        ]
+      },
+      "tools_at_once": 3
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ]
+}

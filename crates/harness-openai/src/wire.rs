@@ -64,9 +64,11 @@ pub enum Message {
     },
     Assistant {
         content: AssistantContent,
-        /// Text of the message's `Thinking` blocks, in the field compatible servers stream it in.
+        /// Text of the message's `Thinking` blocks, in this field or in `reasoning`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_calls: Vec<ToolCall>,
     },
@@ -76,12 +78,14 @@ pub enum Message {
     },
 }
 
-/// `assistant` content is `null` (when only `tool_calls` is set) or an array of
-/// content parts; the bare-string form is never emitted, since it cannot hold images.
+/// `assistant` content is `null` (when `tool_calls` is set and there is no other content), an array
+/// of content parts, or a string, emitted only empty: the API requires content without
+/// `tool_calls`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AssistantContent {
     Null,
+    Text(String),
     Parts(Vec<ContentPart>),
 }
 
@@ -205,7 +209,7 @@ pub struct StreamChunk {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ChunkChoice {
     #[serde(default, deserialize_with = "null_as_default")]
-    pub index: usize,
+    pub index: u64,
     #[serde(default, deserialize_with = "null_as_default")]
     pub delta: StreamDelta,
     #[serde(default)]
@@ -225,8 +229,20 @@ pub struct StreamDelta {
     /// Reasoning text, sent by compatible servers (not by OpenAI itself).
     #[serde(default)]
     pub reasoning_content: Option<String>,
+    /// The same, as vLLM, OpenRouter and Ollama name it. A server may send both.
+    #[serde(default)]
+    pub reasoning: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub tool_calls: Vec<ToolCallDelta>,
+    /// The deprecated form of a tool call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function_call: Option<Value>,
+    /// Generated audio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<Value>,
+    /// Citations of the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<Value>,
 }
 
 /// A field that compatible servers may send as `null` in place of its default.
@@ -240,8 +256,9 @@ where
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ToolCallDelta {
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub index: usize,
+    /// Which call of the reply this is a piece of. Some compatible servers leave it out.
+    #[serde(default)]
+    pub index: Option<u64>,
     #[serde(default)]
     pub id: Option<String>,
     #[serde(rename = "type", default)]

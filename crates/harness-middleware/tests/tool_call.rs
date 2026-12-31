@@ -14,11 +14,12 @@ use harness_core::NoopJournal;
 use harness_core::Part;
 use harness_core::Role;
 use harness_core::ToolError;
-use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
 use harness_core::middleware::Middleware;
+use harness_core::middleware::Next;
 use harness_core::middleware::ToolCall;
+use harness_core::middleware::ToolCallReq;
 use harness_core::render_text;
 use harness_middleware::SchemaValidation;
 use harness_policies::Chat;
@@ -47,11 +48,15 @@ async fn run_one_call(
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let msg = harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
     assert_eq!(msg.text(), "done");
+    last_result(&provider)
+}
 
+/// The text and error flag of the tool result the model saw on its second call.
+fn last_result(provider: &ScriptedProvider) -> (String, bool) {
     let requests = provider.requests();
     let tool_msg = requests[1].messages.last().unwrap();
     assert_eq!(tool_msg.role, Role::Tool);
-    let result = tool_msg.content[0].as_any().downcast_ref::<ToolResult>().unwrap();
+    let result = tool_msg.content[0].as_tool_result().unwrap();
     (render_text(&result.content), result.is_error)
 }
 
@@ -363,6 +368,79 @@ async fn schema_validation_reads_null_for_an_optional_property_as_absent() {
         )
         .await;
         assert!(is_error, "a null for a required property is still invalid, got: {text}");
+    }
+}
+
+/// Returns its input nested `.0` arrays deep.
+struct Nests(usize);
+
+#[async_trait]
+impl DynTool for Nests {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "nests".into(),
+            description: "Nests.".into(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+    async fn invoke(&self, input: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
+        Ok(ToolValue::Json((0..self.0).fold(input, |inner, _| Value::Array(vec![inner]))))
+    }
+}
+
+fn nested(value: Value, levels: usize) -> Value {
+    (0..levels).fold(value, |inner, _| Value::Array(vec![inner]))
+}
+
+/// Nests the property `a` of its input and the result `.0` and `.1` arrays deeper.
+struct Deepen(usize, usize);
+
+#[async_trait]
+impl Middleware<ToolCall> for Deepen {
+    async fn handle(
+        &self,
+        mut req: ToolCallReq,
+        next: Next<ToolCall>,
+    ) -> harness_core::Result<ToolValue, ToolError> {
+        let input = req.input["a"].take();
+        req.input["a"] = nested(input, self.0);
+        match next.run(req).await? {
+            ToolValue::Json(value) => Ok(ToolValue::Json(nested(value, self.1))),
+            value => Ok(value),
+        }
+    }
+}
+
+/// 127 levels is the most `serde_json` parses. Core refuses a tool's own input and result that nest
+/// deeper, so another middleware makes these.
+#[tokio::test(flavor = "multi_thread")]
+async fn schema_validation_refuses_json_nested_too_deep() {
+    for (input, result, expected) in [
+        (125, 0, None),
+        (126, 0, Some("invalid input for tool `nests`:\n- /: it nests more than 127 levels deep")),
+        (1_000_000, 0, Some("- /: it nests more than 127 levels deep")),
+        (0, 125, None),
+        (0, 126, Some("its result nests more than 127 levels deep")),
+        (0, 1_000_000, Some("its result nests more than 127 levels deep")),
+    ] {
+        let provider = Arc::new(ScriptedProvider::new([
+            Step::tool_use("c1", "nests", json!({"a": []})),
+            Step::text("done"),
+        ]));
+        let harness = Harness::builder(Arc::new(NoopJournal)).build();
+        let agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns())))
+            .tool(Arc::new(Nests(0)))
+            .layer_tool(Arc::new(Deepen(input, 0)))
+            .layer_tool(Arc::new(SchemaValidation::new()))
+            .layer_tool(Arc::new(Deepen(0, result)));
+        harness.spawn(agent).prompt("go").execute().await.unwrap().join().await.unwrap();
+        let (text, is_error) = last_result(&provider);
+        assert_eq!(is_error, expected.is_some(), "{text}");
+        assert!(text.contains(expected.unwrap_or("[")), "{text}");
+        harness.shutdown().await;
     }
 }
 

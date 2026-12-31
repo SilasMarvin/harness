@@ -188,6 +188,7 @@ mod tests {
 
     use async_trait::async_trait;
     use harness_core::AgentHandle;
+    use harness_core::Block;
     use harness_core::CancelCause;
     use harness_core::Content;
     use harness_core::Cx;
@@ -199,7 +200,6 @@ mod tests {
     use harness_core::Outcome;
     use harness_core::Policy;
     use harness_core::Session;
-    use harness_core::Text;
     use harness_core::Thinking;
     use harness_core::ToolValue;
     use harness_core::middleware::Middleware;
@@ -408,7 +408,7 @@ mod tests {
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let cx = Cx::for_test(&harness);
         let out = tool.invoke(json!({ "prompt": "do the thing" }), cx).await.expect("task call");
-        assert_eq!(out.to_json().unwrap()["reply"], "sub-agent reply");
+        assert_eq!(out.to_json()["reply"], "sub-agent reply");
         harness.shutdown().await;
     }
 
@@ -444,7 +444,7 @@ mod tests {
             .messages
             .iter()
             .flat_map(|m| &m.content)
-            .filter_map(|b| b.as_any().downcast_ref::<harness_core::ToolResult>())
+            .filter_map(Block::as_tool_result)
             .map(|r| {
                 let output: serde_json::Value =
                     serde_json::from_str(&harness_core::render_text(&r.content)).unwrap();
@@ -511,9 +511,9 @@ mod tests {
         async fn run(&self, session: &mut Session) -> harness_core::Result<Arc<Message>> {
             *self.0.lock().unwrap() = Some(session.cx().agent_id());
             let content: Content = vec![
-                Box::new(Thinking { text: "private".into(), signature: None }),
-                Box::new(Text { text: "done".into() }),
-                Box::new(Json { value: json!({"passed": 3}) }),
+                Block::Thinking(Thinking { text: "private".into(), signature: None }),
+                Block::text("done"),
+                Block::Json(Json { value: json!({"passed": 3}) }),
             ];
             Ok(Arc::new(Message::new(Role::Assistant, content)))
         }
@@ -527,10 +527,7 @@ mod tests {
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let out = tool.invoke(json!({ "prompt": "x" }), Cx::for_test(&harness)).await.unwrap();
         let id = reports.0.lock().unwrap().expect("the sub-agent ran").to_string();
-        assert_eq!(
-            out.to_json().unwrap(),
-            json!({"agent_id": id, "reply": "done\n{\"passed\":3}"})
-        );
+        assert_eq!(out.to_json(), json!({"agent_id": id, "reply": "done\n{\"passed\":3}"}));
         harness.shutdown().await;
     }
 
@@ -625,6 +622,7 @@ mod tests {
         use harness_core::event::AgentSpawned;
         use harness_core::event::MessageAppended;
         use harness_core::render_text;
+        use harness_core::text_content;
         use harness_testing::MemoryJournal;
         use serde_json::Value;
 
@@ -645,13 +643,15 @@ mod tests {
                 policy: "Chat".into(),
                 name: None,
                 resumed: false,
+                after: None,
                 tool_use: tool_use.map(Into::into),
                 lifetime: None,
             };
             let mut events: Vec<Arc<Event>> = vec![Arc::new(spawned.into())];
             for message in messages {
                 let message = Arc::new(message);
-                let appended = MessageAppended { agent, message, usage: None, stop: None };
+                let appended =
+                    MessageAppended { agent, message, usage: None, stop: None, counted: false };
                 events.push(Arc::new(appended.into()));
             }
             events.extend(finished.map(|f| Arc::new(Event::from(f))));
@@ -663,7 +663,7 @@ mod tests {
             let id = AgentId::new();
             let call =
                 ToolUse { id: "t1".into(), name: "task".into(), input: json!({"prompt": "p"}) };
-            let calling = Message { role: Role::Assistant, content: vec![Box::new(call)] };
+            let calling = Message { role: Role::Assistant, content: vec![Block::ToolUse(call)] };
             let messages = vec![Message::user("go"), calling];
             journal_agent(journal, id, Lineage::root(), None, messages, None).await;
             id
@@ -690,10 +690,7 @@ mod tests {
             assert_eq!(handle.join().await.unwrap().text(), "done");
             harness.shutdown().await;
             let request = &provider.requests()[0];
-            let result = request.messages.last().unwrap().content[0]
-                .as_any()
-                .downcast_ref::<ToolResult>()
-                .unwrap();
+            let result = request.messages.last().unwrap().content[0].as_tool_result().unwrap();
             assert_eq!(result.id, "t1");
             (render_text(&result.content), result.is_error)
         }
@@ -711,6 +708,39 @@ mod tests {
             assert!(!is_error);
             let value: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(value, json!({"agent_id": child, "reply": "child reply"}));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_resumed_parent_ignores_the_child_of_an_earlier_call_with_the_same_id() {
+            let journal = Arc::new(MemoryJournal::new());
+            let parent = parent(&journal).await;
+            let child = AgentId::new();
+            let done = finished(child, Some("earlier reply"), None);
+            let lineage = Lineage::root().child(parent);
+            journal_agent(&journal, child, lineage, Some("t1"), vec![], Some(done)).await;
+            let result = ToolResult {
+                id: "t1".into(),
+                content: text_content("earlier reply"),
+                is_error: false,
+            };
+            let call =
+                ToolUse { id: "t1".into(), name: "task".into(), input: json!({"prompt": "q"}) };
+            let calling = Message::new(Role::Assistant, vec![Block::ToolUse(call)]);
+            for message in [Message::tool_results(vec![result]), calling] {
+                let message = Arc::new(message);
+                let appended = MessageAppended {
+                    agent: parent,
+                    message,
+                    usage: None,
+                    stop: None,
+                    counted: false,
+                };
+                journal.append(&[Arc::new(appended.into())]).await.unwrap();
+            }
+
+            let (text, is_error) = resumed_result(journal, parent).await;
+            assert!(is_error);
+            assert!(text.starts_with("unknown outcome:"), "{text}");
         }
 
         #[tokio::test(flavor = "multi_thread")]

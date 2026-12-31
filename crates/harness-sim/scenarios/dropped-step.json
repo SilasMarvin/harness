@@ -1,0 +1,39 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "StepFor": 15
+          }
+        ]
+      },
+      "tools_at_once": 1,
+      "replies": [
+        {
+          "wait": 10,
+          "calls": [
+            {
+              "acts": [
+                "HoldToken",
+                {
+                  "Wait": 10
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ]
+}

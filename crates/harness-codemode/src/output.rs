@@ -4,7 +4,6 @@ use base64::Engine as _;
 use harness_core::Block;
 use harness_core::Image;
 use harness_core::Part;
-use harness_core::Text;
 use serde_json::Value;
 
 use crate::VmLimits;
@@ -41,24 +40,23 @@ impl Output {
 
     /// Add a text item, if it fits the limits.
     pub(crate) fn add_text(&mut self, text: String) -> Result<(), Refused> {
-        let block = Text { text };
-        self.budget.charge(&block)?;
-        self.items.push(Part::Json(Value::String(block.text)));
+        self.budget.charge(&Block::text(text.as_str()))?;
+        self.items.push(Part::text(text));
         Ok(())
     }
 
     /// Add an image, if it fits the limits.
     pub(crate) fn add_image(&mut self, image: Image) -> Result<(), Refused> {
-        self.budget.charge(&image)?;
-        self.items.push(image.into());
+        let block = Block::Image(image);
+        self.budget.charge(&block)?;
+        self.items.push(Part::Block(block));
         Ok(())
     }
 
     /// Add a `console` line, if it fits the limits.
     pub(crate) fn log(&mut self, line: String) -> Result<(), Refused> {
-        let block = Text { text: line };
-        self.budget.charge(&block)?;
-        self.console.push(block.text);
+        self.budget.charge(&Block::text(line.as_str()))?;
+        self.console.push(line);
         Ok(())
     }
 
@@ -156,11 +154,11 @@ impl OutputBudget {
         anyhow::ensure!(self.bytes <= self.cap, "emitted content exceeds output bound");
         Ok(())
     }
-    fn charge(&mut self, block: &dyn Block) -> Result<(), Refused> {
+    fn charge(&mut self, block: &Block) -> Result<(), Refused> {
         if self.blocks >= self.max_blocks {
             return Err(Refused::Items);
         }
-        let image = usize::from(block.as_any().is::<Image>());
+        let image = usize::from(matches!(block, Block::Image(_)));
         if self.images + image > self.max_images {
             return Err(Refused::Images);
         }
@@ -238,10 +236,8 @@ mod tests {
     use std::time::Duration;
 
     use base64::Engine as _;
-    use harness_core::Block;
     use harness_core::Image;
     use harness_core::Part;
-    use harness_core::Text;
     use serde_json::Value;
     use serde_json::json;
 
@@ -286,8 +282,7 @@ mod tests {
 
     #[test]
     fn serialized_byte_bound_is_exact_and_checked_before_adding() {
-        let block = Text { text: "\n文".into() };
-        let cap = serde_json::to_vec(&vec![&block as &dyn Block]).unwrap().len();
+        let cap = serde_json::to_vec(&harness_core::text_content("\n文")).unwrap().len();
         let limits = VmLimits { max_output_bytes: cap, ..Default::default() };
         Output::new(&limits).add_text("\n文".into()).unwrap();
         let limits = VmLimits { max_output_bytes: cap - 1, ..Default::default() };

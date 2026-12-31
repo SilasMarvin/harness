@@ -15,6 +15,18 @@
 //! `docs/spec.md` in the repository states the layering, extension points, and guarantees, and
 //! `docs/architecture.md` defines the vocabulary and shows how the pieces fit.
 //!
+//! # Locks of your own
+//!
+//! Core holds none of its locks while it runs code of yours, so that code may call back into core:
+//! the wakers of tasks that wait on it, the drops of values it was given, the `Serialize` of a
+//! [`CustomEvent`](event::CustomEvent). Much of it runs on the thread that calls core, before the
+//! call returns, so it deadlocks if it takes a lock that the caller holds.
+//!
+//! A call into core waits for code of yours on another thread in one case. One that cancels tokens,
+//! as a cancel, an interrupt, a shutdown and the drop of one of core's futures may, or that gives
+//! one out, waits for the wakers that another thread runs as it cancels the same ones. See
+//! [`Cx::cancel_token`].
+//!
 //! # Where to start
 //!
 //! - Running agents: [`Harness`], [`Agent`], [`SpawnBuilder`], [`AgentHandle`], [`Lifetime`].
@@ -25,7 +37,8 @@
 //! - Messaging: [`Endpoint`], [`InboxReservation`], [`Delivery`].
 //! - Journals and events: [`Journal`], [`JournalRead`], [`Record`], [`Event`], [`Events`], and the
 //!   [`event`] module's payloads.
-//! - Content: [`Message`], [`Block`], [`Content`].
+//! - Content: [`Message`], [`Block`], [`Content`], and [`CustomBlock`] for a block type of your
+//!   own.
 //!
 //! [`Tool::call`] is a native `async fn`; implement [`Policy`],
 //! [`Middleware`](middleware::Middleware) and [`Journal`] with `#[async_trait]`.
@@ -63,8 +76,8 @@
 //! # fn scripted(replies: impl IntoIterator<Item = ProviderEvent>) -> Arc<Scripted> {
 //! #     Arc::new(Scripted(std::sync::Mutex::new(replies.into_iter().collect())))
 //! # }
-//! # fn reply(block: impl Block + 'static, stop: StopReason) -> ProviderEvent {
-//! #     ProviderEvent::Done { content: vec![Box::new(block)], stop, usage: Default::default() }
+//! # fn reply(block: impl Into<Block>, stop: StopReason) -> ProviderEvent {
+//! #     ProviderEvent::Done { content: vec![block.into()], stop, usage: Default::default() }
 //! # }
 //! # fn text(text: &str) -> ProviderEvent {
 //! #     reply(Text { text: text.into() }, StopReason::EndTurn)
@@ -135,16 +148,20 @@
 
 #![warn(missing_docs)]
 
+mod after;
 mod agent;
-mod cancel;
-mod checkpoint;
+mod ask;
 mod content;
 mod cx;
+pub mod depth;
+mod driver;
 mod error;
 pub mod event;
+mod event_json;
+mod executor;
+mod foreign;
 mod harness;
 mod id;
-mod interrupt;
 mod journal;
 mod lineage;
 mod mailbox;
@@ -152,18 +169,20 @@ pub mod middleware;
 mod policy;
 mod provider;
 mod router;
-mod scope;
 mod session;
+mod shape;
 mod spawn;
 mod subscription;
 mod terminal;
 mod tool;
-mod writer;
+mod watched;
 
 pub use agent::Agent;
 pub use agent::AgentHandle;
 pub use content::Block;
 pub use content::Content;
+pub use content::Custom;
+pub use content::CustomBlock;
 pub use content::Image;
 pub use content::Json;
 pub use content::Message;
@@ -173,19 +192,18 @@ pub use content::Text;
 pub use content::Thinking;
 pub use content::ToolResult;
 pub use content::ToolUse;
-pub use content::UnknownBlock;
-pub use content::block_type;
-pub use content::clone_content;
-pub use content::deserialize_content;
 pub use content::json_content;
 pub use content::render_text;
 pub use content::text_content;
+pub use content::without_bound_thinking;
 pub use cx::Cx;
 pub use error::CancelCause;
 pub use error::Error;
 pub use error::Limit;
 pub use error::Result;
 pub use error::ToolError;
+pub use executor::Executor;
+pub use executor::TokioExecutor;
 pub use harness::Harness;
 pub use harness::HarnessBuilder;
 pub use harness::LiveAgent;
@@ -201,6 +219,7 @@ pub use journal::now_millis;
 pub use journal::usage;
 pub use lineage::Lineage;
 pub use mailbox::Delivery;
+pub use mailbox::DeliveryId;
 pub use mailbox::Endpoint;
 pub use mailbox::InboxReservation;
 pub use policy::Policy;

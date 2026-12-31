@@ -1,0 +1,76 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          "Step"
+        ]
+      },
+      "replies": [
+        {
+          "wait": 1000
+        }
+      ]
+    },
+    {
+      "policy": "Chat",
+      "in_model": [
+        {
+          "Spawn": {
+            "agent": 0,
+            "lifetime": "call"
+          }
+        }
+      ],
+      "replies": [
+        {
+          "wait": 1000
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 1,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "OnFinish": {
+          "agent": 1,
+          "wait": 5000,
+          "acts": [
+            {
+              "Resume": {
+                "agent": 1,
+                "prompt": true
+              }
+            }
+          ]
+        }
+      }
+    ],
+    [
+      {
+        "Wait": 10
+      },
+      {
+        "Cancel": {
+          "Agent": 1
+        }
+      }
+    ]
+  ],
+  "faults": {
+    "Listed": {
+      "append a0.1 0": {
+        "Slow": [
+          100,
+          0
+        ]
+      }
+    }
+  }
+}

@@ -37,10 +37,7 @@ use harness_core::middleware::SpawnReq;
 /// Depth and live agents are facts of the running process, but tokens spent before a restart are
 /// not in a new `Budget`'s count. A program restarted on a journal passes them to
 /// [`max_total_tokens`](Self::max_total_tokens) as already spent, read from the journal with
-/// [`harness_core::usage`] before anything runs. A reply journaled before model calls were
-/// journaled has its usage only on its `MessageAppended`, so removing the messages a context
-/// checkpoint supersedes from such a journal, as `SqliteJournal::remove_superseded` does, lowers
-/// what `usage` reads, and a budget rebuilt from it starts below what was spent:
+/// [`harness_core::usage`] before anything runs:
 ///
 /// ```
 /// # use std::sync::Arc;
@@ -65,9 +62,15 @@ use harness_core::middleware::SpawnReq;
 ///   lineage places them in trees this runtime ran.
 /// - Calls billed but still in flight when the process stopped, and failed calls, are not counted,
 ///   by the journal or by `Budget`.
-/// - `Budget` counts what reaches its layer of the model chain and the journal what the agent's
-///   session received, so the two differ only when a model middleware outside `Budget` changes
-///   [`Outcome::usage`].
+/// - A running `Budget` does not count a reply made elsewhere, of which a policy made an
+///   [`Outcome::new`] for [`Session::append_reply`](harness_core::Session::append_reply): no call
+///   for it goes through the model chain. The journal does, so a budget rebuilt from it starts with
+///   that reply's tokens spent.
+/// - `Budget` counts every reply that reaches its layer of the model chain, and the journal only
+///   what the agent's session took. The journal is behind by a reply that arrived as the agent was
+///   cancelled or interrupted, or that the session refused
+///   ([`Session::call`](harness_core::Session::call)). The two differ too when a model middleware
+///   outside `Budget` fails a reply or changes its [`Outcome::usage`].
 #[derive(Debug)]
 pub struct Budget {
     max_depth: Option<u32>,

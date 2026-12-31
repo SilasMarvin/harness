@@ -24,6 +24,7 @@ use harness_core::Role;
 use harness_core::text_content;
 use harness_policies::Chat;
 use harness_policies::Service;
+use harness_testing::PreservedThinking;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
 use harness_testing::drain_events;
@@ -34,7 +35,8 @@ use serde_json::json;
 const WAIT: Duration = Duration::from_secs(10);
 
 fn seat(provider: &Arc<ScriptedProvider>) -> Seat {
-    Seat { provider: provider.clone(), params: ModelParams::new() }
+    let provider = Arc::new(PreservedThinking::new(provider.clone()));
+    Seat { provider, params: ModelParams::new() }
 }
 
 fn harness() -> (Harness, Events) {
@@ -44,6 +46,7 @@ fn harness() -> (Harness, Events) {
 }
 
 fn lead(model: Arc<ScriptedProvider>, fan_out: impl Policy + 'static) -> Agent {
+    let model = Arc::new(PreservedThinking::new(model));
     Agent::new(model, Arc::new(Service::new(Arc::new(fan_out))))
 }
 
@@ -150,15 +153,18 @@ async fn cancelling_the_lead_cancels_its_children() {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-        .args(args)
-        .output()
-        .unwrap();
+    let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Make `dir` a repository, whose user is `user`, with one commit of what is there.
+fn commit_all(dir: &Path) {
+    git(dir, &["init", "-q"]);
+    git(dir, &["config", "user.name", "user"]);
+    git(dir, &["config", "user.email", "user@localhost"]);
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", "start"]);
 }
 
 fn write(path: &str, content: &str) -> Step {
@@ -171,9 +177,7 @@ async fn in_the_code_preset_the_pick_lands_and_the_worktrees_go() {
     let repo = root.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     std::fs::write(repo.join("answer.txt"), "todo\n").unwrap();
-    git(&repo, &["init", "-q"]);
-    git(&repo, &["add", "-A"]);
-    git(&repo, &["commit", "-qm", "start"]);
+    commit_all(&repo);
 
     let answers = ["ok one\n", "nope\n", "ok three\n"];
     let engineers: Vec<Arc<ScriptedProvider>> = answers
@@ -223,4 +227,81 @@ async fn in_the_code_preset_the_pick_lands_and_the_worktrees_go() {
     assert_eq!(git(&repo, &["branch", "--format=%(refname:short)"]).lines().count(), 1);
     lead.close_inbox();
     harness.shutdown().await;
+}
+
+/// What the lead reads of one engineer that adds `new.txt` to `repo`, and the worktree it did so
+/// in.
+async fn one_engineer(repo: &Path) -> (String, Arc<Worktrees>) {
+    let engineer =
+        Arc::new(ScriptedProvider::new([write("new.txt", "hello\n"), Step::text("Done.")]));
+    let trees = Worktrees::new(repo.to_path_buf());
+    let template =
+        code::subagent(trees.clone(), "true".into(), code::ROLE.into(), vec![seat(&engineer)]);
+    let choice = json!({"variant": 1, "what": "adds new.txt", "why": "because"});
+    let ranking = json!({"top": [choice], "tradeoff": "t"}).to_string();
+    let lead_model = Arc::new(ScriptedProvider::new([Step::text(ranking)]));
+    let lead = lead(lead_model.clone(), FanOut::new(1, template, code::lead(trees.clone())));
+    let (harness, _) = harness();
+    let lead = harness.spawn(lead).execute().await.unwrap();
+    let _ = harness.endpoint().request(lead.id(), text_content("Go."), WAIT).await;
+    harness.shutdown().await;
+    (last_user(&lead_model.requests()[0]), trees)
+}
+
+/// A repository in `dir` with an executable pre-commit hook that runs `hook`.
+#[cfg(unix)]
+fn with_hook(dir: &Path, hook: &str) {
+    let path = dir.join("hooks/pre-commit");
+    std::fs::create_dir(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, format!("#!/bin/sh\n{hook}\n")).unwrap();
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    commit_all(dir);
+    git(dir, &["config", "core.hooksPath", "hooks"]);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lead_reads_an_engineers_diff_whatever_the_repositorys_settings() {
+    for settings in [
+        &[("core.hooksPath", "hooks")][..],
+        &[("commit.gpgSign", "true"), ("gpg.program", "false")],
+        &[("status.showUntrackedFiles", "no")],
+        &[("diff.external", "false")],
+        &[("diff.noprefix", "true"), ("color.ui", "always")],
+    ] {
+        let repo = tempfile::tempdir().unwrap();
+        with_hook(repo.path(), "exit 1");
+        git(repo.path(), &["config", "--unset", "core.hooksPath"]);
+        for (name, value) in settings {
+            git(repo.path(), &["config", name, value]);
+        }
+        let (brief, _trees) = one_engineer(repo.path()).await;
+        let diff = "+++ b/new.txt\n@@ -0,0 +1 @@\n+hello\n";
+        assert!(brief.contains(diff), "{settings:?}: {brief}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_variant_lands_as_a_commit_of_the_user_that_passed_their_hooks() {
+    let repo = tempfile::tempdir().unwrap();
+    let repo = repo.path();
+    with_hook(
+        repo,
+        "git diff --cached --name-only; exec test -e \"$(git rev-parse --git-common-dir)/ok\"",
+    );
+    let start = git(repo, &["rev-parse", "HEAD"]);
+    let (_, trees) = one_engineer(repo).await;
+
+    let refused = format!("{:#}", trees.land(1).unwrap_err());
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), start);
+    assert!(refused.contains("new.txt"), "the hook sees the change: {refused}");
+    let commit = refused.split(' ').nth(1).unwrap();
+    assert_eq!(git(repo, &["show", &format!("{commit}:new.txt")]), "hello\n");
+
+    std::fs::write(repo.join(".git/ok"), "").unwrap();
+    trees.land(1).unwrap();
+    assert_eq!(std::fs::read_to_string(repo.join("new.txt")).unwrap(), "hello\n");
+    let by = git(repo, &["log", "-1", "--format=%an %cn %s"]);
+    assert_eq!(by, "fan-out user eng-1: Done.\n");
 }

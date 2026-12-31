@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::Weak;
 
 use futures::stream::BoxStream;
 use parking_lot::Mutex;
@@ -9,9 +10,11 @@ use serde_json::Value;
 
 use crate::content::Message;
 
-/// Why the model stopped generating. Serializes as the string [`as_str`](Self::as_str) returns.
+/// Why the model stopped generating. Serializes as the string [`as_str`](Self::as_str) returns,
+/// except that an [`Other`](Self::Other) holding another variant's name, such as `end_turn`,
+/// serializes as `{"other": "end_turn"}`, so every value reads back as itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(into = "String", from = "String")]
+#[serde(rename_all = "snake_case")]
 pub enum StopReason {
     /// The model finished its reply.
     EndTurn,
@@ -30,7 +33,41 @@ pub enum StopReason {
     /// streamed until then. Providers never report it.
     Interrupted,
     /// A stop reason this crate has no variant for, verbatim from the provider.
+    #[serde(untagged, with = "other_stop")]
     Other(String),
+}
+
+/// [`StopReason::Other`] as its string, or as `{"other": string}` when the string alone would read
+/// back as another variant.
+mod other_stop {
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serialize;
+    use serde::Serializer;
+    use serde::de::IntoDeserializer;
+    use serde::de::value::Error;
+
+    use super::StopReason;
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum Wire<S> {
+        Plain(S),
+        Marked { other: S },
+    }
+
+    pub(super) fn serialize<S: Serializer>(stop: &str, ser: S) -> Result<S::Ok, S::Error> {
+        let plain: Result<_, Error> = StopReason::deserialize(stop.into_deserializer());
+        match plain {
+            Ok(StopReason::Other(_)) => Wire::Plain(stop),
+            _ => Wire::Marked { other: stop },
+        }
+        .serialize(ser)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+        Wire::deserialize(de).map(|(Wire::Plain(stop) | Wire::Marked { other: stop })| stop)
+    }
 }
 
 impl StopReason {
@@ -55,35 +92,11 @@ impl std::fmt::Display for StopReason {
     }
 }
 
-impl From<StopReason> for String {
-    fn from(stop: StopReason) -> Self {
-        match stop {
-            StopReason::Other(s) => s,
-            known => known.as_str().to_string(),
-        }
-    }
-}
-
-impl From<String> for StopReason {
-    fn from(s: String) -> Self {
-        match s.as_str() {
-            "end_turn" => StopReason::EndTurn,
-            "tool_use" => StopReason::ToolUse,
-            "max_tokens" => StopReason::MaxTokens,
-            "stop_sequence" => StopReason::StopSequence,
-            "refusal" => StopReason::Refusal,
-            "pause" => StopReason::Pause,
-            "interrupted" => StopReason::Interrupted,
-            _ => StopReason::Other(s),
-        }
-    }
-}
-
 /// Live streaming deltas. They drive [`TextDelta`](crate::event::TextDelta),
 /// [`ThinkingDelta`](crate::event::ThinkingDelta) and
 /// [`ToolInputDelta`](crate::event::ToolInputDelta) events and are never stored in history; the
 /// final content arrives in `ProviderEvent::Done`.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Delta {
     /// A piece of reply text.
     Text(String),
@@ -101,8 +114,8 @@ pub enum Delta {
     },
 }
 
-/// One item of a [`Provider::complete`] stream. A successful stream ends with `Done`.
-#[derive(Debug)]
+/// One item of a [`Provider::complete`] stream. The first `Done` or `Error` ends the call.
+#[derive(Clone, Debug)]
 pub enum ProviderEvent {
     /// Streaming progress.
     Delta(Delta),
@@ -152,6 +165,10 @@ pub struct ProviderError {
     pub status: Option<u16>,
     /// Human-readable detail.
     pub message: String,
+    /// How long the provider asked to wait before another attempt, if it said. An earlier attempt
+    /// is likely to fail the same way. It does not make the error
+    /// [retryable](Self::is_retryable).
+    pub retry_after: Option<std::time::Duration>,
 }
 
 impl ProviderError {
@@ -160,7 +177,7 @@ impl ProviderError {
 
     /// An error of `kind`.
     pub fn new(kind: ProviderErrorKind, message: impl Into<String>) -> Self {
-        Self { kind, status: None, message: message.into() }
+        Self { kind, status: None, message: message.into(), retry_after: None }
     }
 
     /// Whether an identical request may succeed later: the kind is
@@ -292,23 +309,30 @@ impl AgentUsage {
 pub(crate) struct UsageMeter {
     own: Mutex<AgentUsage>,
     with_descendants: Mutex<AgentUsage>,
-    parent: Option<Arc<UsageMeter>>,
+    /// The ancestors' meters, nearest first. One goes with its agent and the last handle to read
+    /// it.
+    ancestors: Vec<Weak<UsageMeter>>,
 }
 
 impl UsageMeter {
-    /// A meter that also counts into `parent`'s descendants.
-    pub(crate) fn new(parent: Option<Arc<UsageMeter>>) -> Self {
+    /// A meter that also counts into `parent`'s descendants, and those of `parent`'s ancestors.
+    pub(crate) fn new(parent: Option<&Arc<UsageMeter>>) -> Self {
         let zero = || Mutex::new(AgentUsage::default());
-        Self { own: zero(), with_descendants: zero(), parent }
+        let ancestors = parent.map_or_else(Vec::new, |parent| {
+            // Only those that something can still read, so that a long line of agents which each
+            // spawn the next does not add up.
+            let above = parent.ancestors.iter().filter(|meter| meter.strong_count() > 0);
+            std::iter::once(Arc::downgrade(parent)).chain(above.cloned()).collect()
+        });
+        Self { own: zero(), with_descendants: zero(), ancestors }
     }
 
     /// Count one model call that used `usage`.
     pub(crate) fn add(&self, usage: Usage) {
         self.own.lock().add(usage);
-        let mut meter = Some(self);
-        while let Some(at) = meter {
-            at.with_descendants.lock().add(usage);
-            meter = at.parent.as_deref();
+        self.with_descendants.lock().add(usage);
+        for ancestor in self.ancestors.iter().filter_map(Weak::upgrade) {
+            ancestor.with_descendants.lock().add(usage);
         }
     }
 
@@ -322,16 +346,17 @@ impl UsageMeter {
 }
 
 /// Whether and which tools the model must call.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ToolChoice {
     /// Nothing is sent, so the provider's default applies.
     #[default]
     Auto,
-    /// The model must call at least one tool.
+    /// The model must call at least one tool. Some models refuse this, and the call then fails.
     Required,
     /// The model must not call tools.
     None,
-    /// The model must call the named tool.
+    /// The model must call the named tool. Models that refuse [`Required`](Self::Required) refuse
+    /// this too.
     Named(String),
 }
 
@@ -345,16 +370,17 @@ pub enum ToolChoice {
 /// let params = ModelParams::new().temperature(0.2).disable_thinking();
 /// assert!(params.disable_thinking);
 /// ```
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModelParams {
-    /// Sampling temperature.
+    /// Sampling temperature. Some models refuse any but their default, and the call then fails.
     pub temperature: Option<f32>,
     /// Stop sequences.
     pub stop_sequences: Vec<String>,
     /// Tool choice.
     pub tool_choice: ToolChoice,
     /// Turn the model's thinking (reasoning) off. Each provider sends it as its own request field,
-    /// and fails the call as unsupported when it cannot, or when `extra` sets that field too.
+    /// and fails the call as unsupported when it cannot, or when `extra` sets that field too. Some
+    /// models refuse to have it turned off, and the call then fails.
     pub disable_thinking: bool,
     /// Provider-specific request fields, merged into the request body. They belong to the agent,
     /// not to a provider: a middleware that sends the request to a different provider (a
@@ -368,7 +394,7 @@ impl ModelParams {
         Self::default()
     }
 
-    /// Sample at `temperature`.
+    /// Sample at `temperature`; see [`temperature`](Self#structfield.temperature).
     pub fn temperature(mut self, temperature: f32) -> Self {
         self.temperature = Some(temperature);
         self
@@ -400,7 +426,7 @@ impl ModelParams {
 }
 
 /// A tool as described to the model.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolSpec {
     /// The tool's name.
     pub name: String,
@@ -412,7 +438,7 @@ pub struct ToolSpec {
 }
 
 /// Everything a provider needs for one model call.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ModelRequest {
     /// The conversation so far.
     pub messages: Vec<Arc<Message>>,
@@ -425,11 +451,70 @@ pub struct ModelRequest {
 
 /// A model backend, configured with one model and its output limit: a different model or limit
 /// is a different provider.
+///
+/// # What a reply must hold
+///
+/// The content of [`ProviderEvent::Done`] becomes an assistant message of the agent's history. The
+/// agent runs its tool uses and sends the message back in later requests. Core fails the call,
+/// journaling nothing, if two tool uses of the content share an id, if it holds a
+/// [`ToolResult`](crate::ToolResult), or if it nests more than 127 levels deep. The provider must
+/// guarantee what only it can check, and fail the call with a [`ProviderEvent::Error`] otherwise:
+///
+/// - The content has nothing the provider would refuse in an assistant message of a later request.
+/// - Each [`ToolUse`](crate::ToolUse) has a name and an id that is not empty.
+/// - No tool use was cut off. When the model was stopped before it finished, as by the output token
+///   limit, its last call may lack arguments even if what arrived is valid JSON, so such a reply
+///   holds no tool use that may be incomplete.
+/// - A tool use's `input` is a JSON object. Arguments the model finished that are not one are kept
+///   as a JSON string of the text it wrote, which fails the call and shows the model its mistake.
+///   The provider must then accept that input in a request, in a form its API takes.
+/// - The reply is whole. A response that ends early is an error, never a shorter reply.
 pub trait Provider: Send + Sync {
     /// The model every request is sent to.
     fn model(&self) -> &str;
 
-    /// Stream the model's reply to `request`. The stream ends with [`ProviderEvent::Done`] or
-    /// yields a [`ProviderEvent::Error`].
+    /// Stream the model's reply to `request`, until a [`ProviderEvent::Done`] or a
+    /// [`ProviderEvent::Error`]. Core reads nothing after the first of either: it drops the stream,
+    /// so one that stays open holds nothing up. Dropping it before then abandons the call.
     fn complete(&self, request: ModelRequest) -> BoxStream<'static, ProviderEvent>;
+}
+
+#[cfg(test)]
+mod tests {
+    use hegel::TestCase;
+    use hegel::generators as gs;
+    use serde_json::json;
+
+    use super::*;
+
+    const NAMED: [StopReason; 7] = [
+        StopReason::EndTurn,
+        StopReason::ToolUse,
+        StopReason::MaxTokens,
+        StopReason::StopSequence,
+        StopReason::Refusal,
+        StopReason::Pause,
+        StopReason::Interrupted,
+    ];
+
+    fn round_trip(stop: &StopReason) -> StopReason {
+        serde_json::from_str(&serde_json::to_string(stop).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn an_other_holding_a_variants_name_reads_back_as_other() {
+        for named in NAMED {
+            assert_eq!(serde_json::to_value(&named).unwrap(), json!(named.as_str()));
+            assert_eq!(round_trip(&named), named);
+            let other = StopReason::Other(named.as_str().into());
+            assert_eq!(serde_json::to_value(&other).unwrap(), json!({"other": named.as_str()}));
+            assert_eq!(round_trip(&other), other);
+        }
+    }
+
+    #[hegel::test]
+    fn every_other_reads_back_as_itself(tc: TestCase) {
+        let stop = StopReason::Other(tc.draw(gs::text()));
+        assert_eq!(round_trip(&stop), stop);
+    }
 }

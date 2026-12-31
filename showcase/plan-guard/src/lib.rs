@@ -4,10 +4,11 @@
 //! [`coder`] builds the agent. [`Guard`] is tool middleware: every `write_file`, `edit`, and
 //! `bash` call goes to a fresh judge agent (a `StructuredOutput<Verdict>`) that lists the changes
 //! the call makes, and a call with a change no plan step covers fails with the judge's reason
-//! before it runs.
+//! before it runs. The judge sees all of the call: one too large to show whole fails too.
 //! [`AmendPlan`] hands a proposed change to a [`Reviewer`]; only an approved one changes the
 //! [`Plan`]. Each verdict and amendment is recorded as a durable [`Checked`] or [`Amended`] event.
 
+use std::io::ErrorKind;
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -18,7 +19,6 @@ use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::Cx;
 use harness_core::Lifetime;
-use harness_core::ModelParams;
 use harness_core::Provider;
 use harness_core::Tool;
 use harness_core::ToolError;
@@ -79,7 +79,8 @@ them; the agent can ask the human for an amendment. Also give a `reason` of at m
 naming what is outside the plan when a change has no step (as in \"adds currency support, not in \
 the plan\").";
 
-const MAX_SHOWN: usize = 6000;
+/// The most characters of one call the judge is shown. A call that needs more is refused.
+const MAX_SHOWN: usize = 30_000;
 
 /// Numbered steps, held by the harness, and the changes the human rejected. Step numbers start
 /// at 1.
@@ -232,7 +233,6 @@ impl Guard {
         Agent::new(self.judge.clone(), Arc::new(policy))
             .name(JUDGE)
             .instructions(JUDGE_INSTRUCTIONS)
-            .params(ModelParams::new().disable_thinking())
     }
 
     async fn verdict(&self, cx: &Cx, write: String) -> Verdict {
@@ -267,22 +267,25 @@ impl Guard {
                 let current = current.ok()?;
                 let edited = apply_edits(&current, &edits, FileOptions::default().max_file_bytes);
                 let path = file_path.display().to_string();
-                let diff = diff(&path, &current, &edited.ok()?);
+                let diff = unified_diff(&path, &current, &edited.ok()?);
                 Some((path.clone(), format!("tool: edit\nfile: {path}\n```diff\n{diff}```")))
             }
             "write_file" => {
                 let WriteFileInput { file_path, content } = serde_json::from_value(input).ok()?;
                 let path = file_path.display().to_string();
-                let change =
-                    match std::fs::read_to_string(resolve_path(&self.root, &file_path).ok()?) {
-                        Ok(current) => {
-                            format!(
-                                "replacing the file:\n```diff\n{}```",
-                                diff(&path, &current, &content)
-                            )
-                        }
-                        Err(_) => format!("a new file:\n```\n{}\n```", clip(&content)),
-                    };
+                let current = std::fs::read_to_string(resolve_path(&self.root, &file_path).ok()?);
+                let change = match current {
+                    Ok(current) => {
+                        let diff = unified_diff(&path, &current, &content);
+                        format!("replacing the file:\n```diff\n{diff}```")
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        format!("a new file:\n```\n{content}\n```")
+                    }
+                    Err(_) => {
+                        format!("replacing a file that is not text with:\n```\n{content}\n```")
+                    }
+                };
                 Some((path.clone(), format!("tool: write_file\nfile: {path}\n{change}")))
             }
             _ => None,
@@ -296,6 +299,13 @@ impl Middleware<ToolCall> for Guard {
         let Some((subject, shown)) = self.describe(&req) else {
             return next.run(req).await;
         };
+        let size = shown.chars().count();
+        if size > MAX_SHOWN {
+            return Err(ToolError::message(format!(
+                "refused by the plan guard: the judge would have to read {size} characters to \
+                 check this call, and reads at most {MAX_SHOWN}. Split it into smaller calls."
+            )));
+        }
         let verdict = self.verdict(&req.cx, shown).await;
         let checked = Checked { tool: req.name.clone(), subject, verdict };
         req.cx.record(&checked).await?;
@@ -401,18 +411,5 @@ fn turns(on_max_tokens: OnMaxTokens, max: u32) -> Turns {
         on_max_tokens,
         max_turns: NonZeroU32::new(max),
         max_tool_concurrency: NonZeroUsize::new(8).unwrap(),
-    }
-}
-
-/// `old` to `new` as a unified diff labelled `label`, cut to [`MAX_SHOWN`] characters.
-fn diff(label: &str, old: &str, new: &str) -> String {
-    clip(&unified_diff(label, old, new)).to_string()
-}
-
-/// `text` cut to [`MAX_SHOWN`] characters.
-fn clip(text: &str) -> &str {
-    match text.char_indices().nth(MAX_SHOWN) {
-        Some((cut, _)) => &text[..cut],
-        None => text,
     }
 }

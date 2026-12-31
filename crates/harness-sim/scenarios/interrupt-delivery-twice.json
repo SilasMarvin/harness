@@ -1,0 +1,57 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          "IgnoreInterrupts",
+          {
+            "Receive": 0
+          },
+          {
+            "Do": {
+              "InterruptDelivery": {
+                "to": "Me",
+                "back": 1,
+                "note": "None"
+              }
+            }
+          },
+          "Step",
+          {
+            "TryReceive": 1
+          },
+          {
+            "Do": {
+              "InterruptDelivery": {
+                "to": "Me",
+                "back": 1,
+                "note": "None"
+              }
+            }
+          },
+          "Step"
+        ]
+      }
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Send": {
+          "Agent": 0
+        }
+      },
+      {
+        "Send": {
+          "Agent": 0
+        }
+      }
+    ]
+  ]
+}

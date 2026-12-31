@@ -1,0 +1,11 @@
+{
+  "agents": [{"policy": {"Moves": [{"Do": {"Wait": 100}}]}}],
+  "clients": [
+    [
+      {"Reserve": 0},
+      {"Send": {"Slot": 0}},
+      {"Request": {"to": {"Slot": 0}, "wait": 100}}
+    ],
+    [{"Wait": 10}, "Shutdown"]
+  ]
+}

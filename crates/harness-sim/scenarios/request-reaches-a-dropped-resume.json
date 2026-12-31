@@ -1,0 +1,69 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Service": {
+          "batch": false
+        }
+      },
+      "replies": [
+        {
+          "wait": 100
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "OnFinish": {
+          "agent": 0,
+          "wait": 5000,
+          "acts": [
+            {
+              "Resume": {
+                "agent": 0,
+                "give_up": 10,
+                "prompt": true
+              }
+            }
+          ]
+        }
+      }
+    ],
+    [
+      {
+        "Wait": 10
+      },
+      {
+        "Cancel": {
+          "Agent": 0
+        }
+      },
+      {
+        "Request": {
+          "to": {
+            "Agent": 0
+          },
+          "wait": 5000
+        }
+      }
+    ]
+  ],
+  "faults": {
+    "Listed": {
+      "load a0 0": {
+        "Slow": [
+          0,
+          100
+        ]
+      }
+    }
+  }
+}

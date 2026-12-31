@@ -1,0 +1,54 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Do": {
+              "Background": [
+                {
+                  "Wait": 50
+                },
+                {
+                  "Request": {
+                    "to": {
+                      "Agent": 1
+                    },
+                    "wait": 100
+                  }
+                }
+              ]
+            }
+          },
+          "Step"
+        ]
+      }
+    },
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Receive": 100
+          }
+        ]
+      },
+      "seed": "Empty"
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 1,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ]
+}

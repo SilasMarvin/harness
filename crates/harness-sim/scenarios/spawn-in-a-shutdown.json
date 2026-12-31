@@ -1,0 +1,40 @@
+{
+  "append_takes": 100,
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Do": {
+              "Spawn": {
+                "agent": 1,
+                "lifetime": "agent"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "policy": {
+        "Moves": [
+          "Step"
+        ]
+      }
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Wait": 50
+      },
+      "Shutdown"
+    ]
+  ]
+}

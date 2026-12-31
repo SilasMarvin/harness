@@ -1,0 +1,14 @@
+{
+  "agents": [{"policy": {"Service": {"batch": false}}, "seed": "Empty"}],
+  "clients": [
+    [
+      {
+        "Neglect": {
+          "act": {"Hostile": {"act": {"Listen": 5000}, "woken": ["Panic"], "after": 1000}},
+          "after": 0,
+          "then": [{"Spawn": {"agent": 0, "lifetime": "detached"}}, {"Join": {"agent": 0, "wait": 100}}]
+        }
+      }
+    ]
+  ]
+}

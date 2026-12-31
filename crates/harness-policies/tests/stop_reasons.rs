@@ -3,6 +3,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::Error;
 use harness_core::Harness;
@@ -12,6 +13,10 @@ use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::StopReason;
+use harness_core::middleware::ContextUpdate;
+use harness_core::middleware::ContextUpdateReq;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::Next;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
 use harness_policies::Collaborative;
@@ -164,6 +169,41 @@ async fn the_bound_counts_cut_off_replies_in_a_row() {
         assert_eq!(handle.join().await.expect(name).text(), "done", "{name}");
         let last = provider.requests()[3].messages.last().unwrap().clone();
         assert_eq!(last.role, harness_core::Role::Tool, "{name}");
+        harness.shutdown().await;
+    }
+}
+
+/// Ends the history with a system message, as a warning that turns run out does.
+struct Notes;
+
+#[async_trait]
+impl Middleware<ContextUpdate> for Notes {
+    async fn handle(
+        &self,
+        input: ContextUpdateReq,
+        next: Next<ContextUpdate>,
+    ) -> Result<Vec<Arc<Message>>> {
+        let mut history = next.run(input).await?;
+        history.push(Arc::new(Message::system("a note")));
+        Ok(history)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_pass_counts_the_cut_off_replies_before_it_whatever_notes_follow_them() {
+    for (name, policy) in bounded(1) {
+        let harness = Harness::builder(Arc::new(MemoryJournal::new())).build();
+        let agent = |steps: Vec<Step>| {
+            let provider = Arc::new(ScriptedProvider::new(steps));
+            Agent::new(provider, policy.clone()).layer_context(Arc::new(Notes))
+        };
+        let first = agent(vec![cut_off("a"), Step::error("down")]);
+        let first = harness.spawn(first).prompt("go").execute().await.unwrap();
+        assert!(matches!(first.join().await, Err(Error::Provider(_))), "{name}");
+        let second = agent(vec![cut_off("b"), Step::text("done")]);
+        let second = harness.resume(first.id(), second).execute().await.unwrap();
+        let result = second.join().await;
+        assert!(matches!(result, Err(Error::UnexpectedStop(StopReason::MaxTokens))), "{name}");
         harness.shutdown().await;
     }
 }

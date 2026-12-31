@@ -74,7 +74,7 @@ impl Tool for Adder {
     }
 
     async fn call(&self, input: Add, _cx: Cx) -> Result<i64, ToolError> {
-        Ok(input.a + input.b)
+        input.a.checked_add(input.b).ok_or_else(|| ToolError::message("the sum overflows"))
     }
 }
 
@@ -134,17 +134,20 @@ as they stream.
 
 | Crate | What it is |
 |---|---|
-| [`harness-core`](crates/harness-core) | A runtime for LLM agents, extended through traits for providers, policies, tools, middleware and journals. |
+| [`harness-core`](crates/harness-core) | A runtime for LLM agents, extended through traits for providers, policies, tools, middleware and journals. An `Executor` decides what runs its tasks and timers. |
+| [`harness-kernel`](crates/harness-kernel) | One agent's history and ordering rules as a synchronous state machine without IO. Internal to harness-core. |
 | [`harness-policies`](crates/harness-policies) | Reference policies for harness-core: the Chat, StructuredOutput, Service and Collaborative control loops. |
-| [`harness-middleware`](crates/harness-middleware) | Reference middleware for harness-core: Budget, TurnLimit, Retry, Summarize, LowerBlocks and SchemaValidation. |
+| [`harness-middleware`](crates/harness-middleware) | Reference middleware for harness-core: Budget, TurnLimit, TurnWarning, Retry, Summarize, LowerBlocks and SchemaValidation. |
 | [`harness-tools`](crates/harness-tools) | Reference tools for harness-core: reading, writing and editing files, running bash, and delegating to sub-agents. |
 | [`harness-codemode`](crates/harness-codemode) | A tool for harness-core that runs model-written JavaScript over other tools, in QuickJS on WebAssembly. |
 | [`harness-skills`](crates/harness-skills) | Named skills for harness-core agents: descriptions in the system message, bodies loaded on demand. |
 | [`harness-anthropic`](crates/harness-anthropic) | A harness-core provider for the Anthropic Messages API and Anthropic-compatible APIs. |
 | [`harness-openai`](crates/harness-openai) | A harness-core provider for the OpenAI Chat Completions API and compatible APIs. |
+| [`harness-provider-http`](crates/harness-provider-http) | The HTTP half of a harness-core provider: sends a request and reads the reply the server streams back. |
 | [`harness-journal-jsonl`](crates/harness-journal-jsonl) | A durable harness-core journal in one JSONL file, held by one process at a time. |
 | [`harness-journal-sqlite`](crates/harness-journal-sqlite) | A durable harness-core journal in SQLite that several processes can share and consumers can follow. |
 | [`harness-testing`](crates/harness-testing) | Test support for code built on harness-core: a scripted provider, an in-memory journal, test tools and subscription helpers. |
+| [`harness-sim`](crates/harness-sim) | A deterministic simulator that runs harness-core agents under injected faults and checks what they leave behind. |
 
 ## Examples
 
@@ -156,6 +159,7 @@ environment variables they read. After the quickstart, in order:
 - [`service-chat`](examples/service-chat): a long-lived agent, journaled and resumed.
 - [`agent-cli`](examples/agent-cli): a coding agent with a sub-agent, printing every event.
 - [`collaborative-review`](examples/collaborative-review): two peer agents sending to each other.
+- [`acp-agent`](examples/acp-agent): a coding agent for an editor, over the Agent Client Protocol.
 
 The [`showcase`](showcase) harnesses are larger agent architectures, each a few hundred to a thousand
 lines with a terminal UI.

@@ -1,0 +1,67 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Do": {
+              "Background": [
+                {
+                  "Wait": 50
+                },
+                {
+                  "InterruptDelivery": {
+                    "to": "Me",
+                    "back": 0,
+                    "note": "Text"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "Do": {
+              "Wait": 200
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "faults": {
+    "Listed": {
+      "load a0 0": {
+        "Slow": [
+          0,
+          100
+        ]
+      }
+    }
+  },
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached",
+          "elsewhere": true
+        }
+      },
+      {
+        "Resume": {
+          "agent": 0
+        }
+      }
+    ],
+    [
+      {
+        "Wait": 20
+      },
+      {
+        "Send": {
+          "Agent": 0
+        }
+      }
+    ]
+  ]
+}

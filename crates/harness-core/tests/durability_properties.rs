@@ -22,6 +22,7 @@ use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentId;
+use harness_core::Block;
 use harness_core::Cx;
 use harness_core::DynTool;
 use harness_core::Error;
@@ -37,7 +38,6 @@ use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
 use harness_core::StopReason;
-use harness_core::Text;
 use harness_core::ToolError;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
@@ -420,7 +420,7 @@ fn as_json(messages: &[Arc<Message>]) -> Vec<Value> {
 }
 
 fn results_of(message: &Message) -> Vec<&ToolResult> {
-    message.content.iter().filter_map(|b| b.as_any().downcast_ref::<ToolResult>()).collect()
+    message.content.iter().filter_map(Block::as_tool_result).collect()
 }
 
 /// Consecutive tool messages answer their assistant's calls exactly once by ID. A failed
@@ -554,8 +554,7 @@ fn repair(history: &[Arc<Message>]) -> Option<Message> {
     let results = pending
         .into_iter()
         .map(|u| {
-            let text: Box<dyn harness_core::Block> =
-                Box::new(Text { text: common::UNKNOWN_OUTCOME.into() });
+            let text: harness_core::Block = Block::text(common::UNKNOWN_OUTCOME);
             ToolResult { id: u.id.clone(), content: vec![text], is_error: true }
         })
         .collect();

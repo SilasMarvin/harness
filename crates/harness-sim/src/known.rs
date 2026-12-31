@@ -1,0 +1,93 @@
+//! The bugs core has that the simulator finds. A run that breaks any other promise fails the tests,
+//! and so does a bug listed here that no longer shows.
+
+use std::time::Duration;
+
+use crate::isolate::pool;
+use crate::plan::Plan;
+use crate::report::report;
+use crate::sched::Schedule;
+
+pub struct Known {
+    /// Its name, and that of the file in `known` that holds a plan which shows it.
+    pub id: &'static str,
+    pub what: &'static str,
+    /// The kinds of violation it causes.
+    pub kinds: &'static [&'static str],
+    plan: &'static str,
+}
+
+macro_rules! known {
+    ($($id:literal $what:literal [$($kind:literal)*])*) => {
+        &[$(Known {
+            id: $id,
+            what: $what,
+            kinds: &[$($kind),*],
+            plan: include_str!(concat!("../known/", $id, ".json")),
+        }),*]
+    };
+}
+
+/// Every known bug.
+pub const KNOWN: &[Known] = known! {};
+
+impl Known {
+    pub fn plan(&self) -> Plan {
+        serde_json::from_str(self.plan).expect("a known plan is a plan")
+    }
+
+    pub fn explains(&self, kind: &str) -> bool {
+        self.kinds.contains(&kind)
+    }
+
+    /// Whether the bug still shows: in its plan, or, as a change of core moves the scheduling
+    /// choices, in one that schedules the same program otherwise.
+    fn shows(&self) -> bool {
+        let shows = |plan: &Plan| {
+            report(plan, false).violations.iter().any(|violation| self.explains(&violation.kind))
+        };
+        let plan = self.plan();
+        if shows(&plan) {
+            return true;
+        }
+        let with = |schedule| Plan { schedule, ..plan.clone() };
+        if !plan.schedule.at.is_empty() {
+            let mut points: Vec<u64> = (0..report(&plan, false).points).collect();
+            points.sort_by_key(|point| point.abs_diff(plan.schedule.at[0]));
+            let at = |at| with(Schedule { at: vec![at], ..plan.schedule.clone() });
+            return points.into_iter().map(at).any(|plan| shows(&plan));
+        }
+        plan.schedule != Schedule::fifo()
+            && (0..SCHEDULES)
+                .map(|seed| with(Schedule { seed, ..plan.schedule.clone() }))
+                .any(|plan| shows(&plan))
+    }
+}
+
+/// Seeds tried for the schedule of a known bug's plan.
+const SCHEDULES: u64 = 500;
+
+/// The known bug that explains a violation of `kind`.
+pub fn known(kind: &str) -> Option<&'static Known> {
+    KNOWN.iter().find(|known| known.explains(kind))
+}
+
+/// The known bugs that no longer show.
+pub fn fixed(jobs: usize) -> Vec<&'static Known> {
+    let mut fixed = Vec::new();
+    let work = |job: usize, send: &mut dyn FnMut(usize)| {
+        for (number, known) in KNOWN.iter().enumerate().skip(job).step_by(jobs) {
+            if !known.shows() {
+                send(number);
+            }
+        }
+    };
+    pool(jobs, work, |number| {
+        fixed.push(&KNOWN[number]);
+        true
+    });
+    fixed
+}
+
+/// How long to look for a smaller plan that shows a violation.
+pub const SHRINKING: Duration = Duration::from_secs(20);

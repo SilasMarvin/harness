@@ -14,20 +14,23 @@ The types first, then the words the docs use for what they do.
 | `Policy` | The agent's control loop. It decides when to call the model, when to run tools, when to wait for deliveries, and when it is done. |
 | `Session` | What a policy drives: the agent's history, its model and tool chains, and its inbox. |
 | `Cx` | The agent's view of the runtime: its id, lineage, cancel token, messaging, custom events, and spawning of sub-agents. The policy holds the agent's own (`Session::cx`); each tool call, model call and context update gets one of its own. |
-| `Provider` | A model API with one model and one output token limit (Anthropic, OpenAI, or a scripted test provider). A different model or limit is a different provider. |
+| `Provider` | A model API with one model and one output token limit (Anthropic, OpenAI, or a scripted test provider). A different model or limit is a different provider. `harness-provider-http` does the HTTP and streaming for one. |
 | `Tool` | Something the model can call, over Rust types from which its input and output schemas are derived. A call returns a `ToolValue` (JSON, a content block such as an image, or a list of them), or a `ToolError`. |
 | `DynTool` | A tool over JSON values, which agents hold; every `Tool` is one. Implemented directly by tools whose schemas are known only at run time. |
 | Middleware | A layer around one of four operations: spawning an agent, updating its history before a model call, calling the model, or calling a tool. |
 | `Journal` | Durable storage of each agent's durable events, from which agents are resumed. `harness-journal-jsonl` keeps one file that one process holds at a time; `harness-journal-sqlite` keeps a database several processes can share and [consumers](./journal-consumers.md) can follow. |
+| `Executor` | What runs the runtime's tasks and times its waits: `TokioExecutor`, unless `HarnessBuilder::executor` chose another. `harness-sim` has one that decides the order of everything and keeps a clock of its own. |
 | `Delivery`, inbox | A delivery is what `send`, `request` and `reply` put in an agent's inbox. Inboxes are in memory and not journaled; a policy turns a delivery into a history message. |
 | `Endpoint`, `InboxReservation` | An endpoint is an inbox with an id but no agent, for code such as `main`. A reservation holds an inbox and its id for an agent not yet spawned. |
 | `Events` | A subscription to the events emitted after it was made, from `Harness::subscribe`. It never slows an agent; one that falls behind misses events and is told how many. |
+| `Block`, content | One piece of a message or tool result: text, an image, JSON, a tool use, a tool result, or reasoning. The set is closed; an application's own block (`CustomBlock`) and one of a type this build does not know are `Block::Custom`, a tagged JSON object. Content is an ordered list of blocks. |
 | message | A `Message` in an agent's history: a prompt, instructions, a model reply, or tool results. Never an inbox item; that is a delivery. |
 | history | The messages the model sees. "Context" in `ContextUpdate` and `checkpoint_context` means the history. |
 | instructions, prompt | Instructions are a system message (`Agent::instructions`). A prompt is the user message that starts work (`SpawnBuilder::prompt`). |
 | run | One `Policy::run`, from a spawn or resume to the agent's finish. |
 | turn | One model reply appended to the history. `Cx::turn` counts them over the agent's life, and `TurnLimit` caps them. |
 | step | One model call and the tool calls its reply asks for (`Session::step`). |
+| parked | A tool call is parked while it waits, in `Cx::parked`, for something outside its agent, such as a person's approval. An agent with `keep_parked_calls` leaves it unanswered when a shutdown ends the run, and a resumed agent runs it again. |
 | loop | One pass of a reference policy's turn loop (`TurnLoop`), stepping until the model answers. `Turns::max_turns` caps the model calls in one pass. |
 | answer | A reply with no tool uses, which the model stops with `EndTurn`. Reaching it may take many turns. |
 | tool use, tool call | A tool use is the block the model writes to ask for a tool; a tool call is running it. |
@@ -50,11 +53,14 @@ flowchart LR
         spawn["Spawn chain<br/>(middleware)"]
         agents["Running agents<br/>(each: a Policy driving a Session)"]
         chains["Context, model and tool chains<br/>(middleware)"]
+        kernel["harness-kernel<br/>(one state machine per agent)"]
         writer["Per-agent writer"]
         subs["Subscriptions"]
         spawn -- "starts" --> agents
         agents --> chains
-        agents -- "durable events" --> writer
+        agents -- "requests" --> kernel
+        kernel -- "what to run, stop<br/>and answer" --> agents
+        kernel -- "durable events" --> writer
         writer -- "2. emit" --> subs
         agents -. "telemetry" .-> subs
         agents -- "deliveries, by agent id" --> agents
@@ -78,6 +84,12 @@ the history, `step` sends it through the model chain (`call`) and runs the tools
 for through the tool chain (`dispatch`), `push` appends a message, and `recv` takes a delivery from
 the inbox. Tools and the policy reach the rest of the runtime through their `Cx`.
 
+Behind each `Session` and `Cx` is the agent's kernel state, in one mutex. Every operation, tool
+result, delivery, stop and finished write is an input to it, and its effects say what to journal, run,
+stop and answer, in order. Core carries them out and keeps what the kernel does not know: message
+bodies, middleware, IO, inbox contents, requests between agents and the tree of agents. The
+[kernel's README](../crates/harness-kernel/README.md) states the contract between the two.
+
 Every durable event goes through the agent's single writer, one at a time: journaled, then
 emitted. So the journal and every subscription see an agent's events in the same order.
 Deliveries go straight to the recipient's inbox, and telemetry straight to the subscriptions.
@@ -90,18 +102,25 @@ flowchart LR
     subgraph reference["Reference crates (optional; use only core's public API)"]
         direction TB
         providers["harness-anthropic, harness-openai<br/>Providers"]
+        providerhttp["harness-provider-http<br/>The HTTP half of a provider:<br/>requests, streams, errors"]
         policies["harness-policies<br/>Chat, StructuredOutput,<br/>Service, Collaborative"]
         tools["harness-tools<br/>ReadFileTool, WriteFileTool,<br/>EditTool, BashTool, TaskTool"]
         codemode["harness-codemode<br/>CodeTool; embeds guest.wasm,<br/>built from its guest/"]
         skills["harness-skills<br/>Skills: read_skill"]
-        mw["harness-middleware<br/>Budget, TurnLimit, Retry, Summarize,<br/>LowerBlocks, SchemaValidation"]
+        mw["harness-middleware<br/>Budget, TurnLimit, TurnWarning, Retry,<br/>Summarize, LowerBlocks, SchemaValidation"]
         journals["harness-journal-jsonl, harness-journal-sqlite<br/>Journals"]
     end
     testing["harness-testing<br/>scripted provider, memory journal,<br/>test tools and helpers"]
+    sim["harness-sim<br/>simulated executor, journal and<br/>faults; checks the guarantees"]
     core["harness-core<br/>runtime, traits, guarantees"]
+    kernel["harness-kernel<br/>one agent's rules, without IO;<br/>internal to core"]
+    providers --> providerhttp
     examples --> reference
     reference --> core
     testing --> core
+    sim --> policies
+    sim --> core
+    core --> kernel
 ```
 
 ## One prompt, step by step
@@ -152,7 +171,7 @@ runtime and an agent.
 | Chain | Runs when | Terminal does | Reference middleware |
 |---|---|---|---|
 | Spawn | `Harness::spawn` or `Cx::spawn` executes | Journals `AgentSpawned`, starts the policy task | `Budget` (depth and live agents) |
-| Context update | `Session::build_request` | Returns the history unchanged; the session checkpoints a changed result | `Summarize` |
+| Context update | `Session::build_request` | Returns the history unchanged; the session checkpoints a changed result | `Summarize`, `TurnWarning` |
 | Model call | `Session::call`, and so `step` | Streams the request through the provider | `Budget` (tokens), `TurnLimit`, `Retry`, `LowerBlocks` |
 | Tool call | `Session::dispatch`, once per tool use, and `Cx::invoke_tool` | Looks the tool up and calls it | `SchemaValidation` |
 
@@ -181,13 +200,18 @@ cannot await. To hand out an agent's id before it exists, spawn it into an `Inbo
 ## After a crash
 
 The program resumes each agent it wants back with `Harness::resume(id, agent)`, and its policy
-runs again on its journaled history. Both journals' locks die with the process. Then:
+runs again on its journaled history. Both journals' locks die with the process. A resume is
+journaled only if the agent has no record newer than the ones it read; otherwise it fails with
+`StaleResume` and journals nothing, and resuming again reads the newer ones. So of several programs
+sharing a journal that resume one agent from the same records, one does. A resume whose write fails
+otherwise may leave the agent open, and can be made again. Then:
 
 - **A tool call may have run.** A call whose result was not journaled, and that its tool cannot
   recover (`Tool::recover`), is answered on resume with `unknown outcome: the process stopped while
   this call ran; it may or may not have taken effect`. The model may call the tool again, so a tool
   whose effect must not repeat needs its own idempotency key. Shutdown writes the same result for
-  calls it stops; an interrupted call reads `cancelled`.
+  calls it stops; an interrupted call reads `cancelled`. A call that was parked has done nothing it
+  guards, and runs again if the agent keeps parked calls.
 - **Deliveries are lost.** Queued deliveries and pending requests are gone.
 - **Sub-agents are resumed one by one.** To keep a crashed sub-agent's work, resume it first, let
   it finish, then resume the parent; `TaskTool` answers its call from the sub-agent's
