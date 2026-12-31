@@ -56,7 +56,7 @@
 //! An agent with one tool, run to its answer. The policy is the simplest control loop: call the
 //! model, run the tools it asks for, and stop when it asks for none; `harness_policies::Chat` is
 //! the reference version. `scripted` stands in for a provider, replaying the replies it is given so
-//! this runs offline; `harness_anthropic` and `harness_openai` provide real ones.
+//! this runs offline; `harness_anthropic`, `harness_openai` and `harness_gemini` provide real ones.
 //!
 //! ```
 //! use std::borrow::Cow;
@@ -237,6 +237,7 @@ pub use mailbox::InboxReservation;
 pub use policy::Policy;
 pub use provider::AgentUsage;
 pub use provider::Delta;
+pub use provider::Effort;
 pub use provider::ModelParams;
 pub use provider::ModelRequest;
 pub use provider::Provider;

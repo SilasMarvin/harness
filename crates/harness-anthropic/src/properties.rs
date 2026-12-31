@@ -103,13 +103,14 @@ fn draw_block(tc: &TestCase, i: usize) -> (Vec<Value>, Value) {
             (
                 json!({"type": "thinking", "thinking": "", "signature": ""}),
                 deltas,
-                json!({"type": "thinking", "text": whole, "signature": "sig"}),
+                json!({"type": "thinking", "text": whole, "signature": "sig",
+                       "api": "anthropic"}),
             )
         }
         2 => (
             json!({"type": "redacted_thinking", "data": whole}),
             vec![],
-            json!({"type": "redacted_thinking", "data": whole}),
+            json!({"type": "redacted_thinking", "data": whole, "api": "anthropic"}),
         ),
         kind => {
             let kind = if kind == 3 { "tool_use" } else { "server_tool_use" };
@@ -345,9 +346,9 @@ fn draw_marked(tc: &TestCase, mark: &str) -> Block {
     match below(tc, 10) {
         0 => Json { value: json!({"v": mark}) }.into(),
         1 => Image::new(Source::Inline { media_type: "image/png".into(), data: mark }).into(),
-        2 => Thinking { text: mark, signature: None }.into(),
-        3 => Thinking { text: mark, signature: Some("sig".into()) }.into(),
-        4 => RedactedThinking { data: mark }.into(),
+        2 => Thinking { text: mark, ..Default::default() }.into(),
+        3 => Thinking { text: mark, signature: Some("sig".into()), ..Default::default() }.into(),
+        4 => RedactedThinking { data: mark, api: None }.into(),
         5 => ToolUse { id: mark, name: "f".into(), input: json!({}) }.into(),
         6 => Custom::new("odd", json!({"v": mark})).unwrap().into(),
         7 => {
@@ -471,9 +472,12 @@ fn what_came_before_a_thinking_block_is_sent_unchanged(tc: TestCase) {
         let role = pick(&tc, &[Role::System, Role::User, Role::Assistant, Role::Assistant]);
         let content = (0..below(&tc, 4)).map(|b| match below(&tc, 3) {
             0 => Block::text(" "),
-            1 if role == Role::Assistant => {
-                Thinking { text: format!("<{m}.{b}>"), signature: Some("sig".into()) }.into()
+            1 if role == Role::Assistant => Thinking {
+                text: format!("<{m}.{b}>"),
+                signature: Some("sig".into()),
+                ..Default::default()
             }
+            .into(),
             _ => Block::text(format!("<{m}.{b}>")),
         });
         messages.push(Arc::new(Message::new(role, content.collect())));

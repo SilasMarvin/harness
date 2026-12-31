@@ -56,9 +56,9 @@ fn blocks() -> Vec<Block> {
         Json { value: json!(null) }.into(),
         ToolUse { id: "c1".into(), name: "echo".into(), input }.into(),
         ToolUse { id: "c2".into(), name: "raw".into(), input: raw }.into(),
-        Thinking { text: "hmm".into(), signature: Some("sig".into()) }.into(),
-        Thinking { text: "hmm".into(), signature: None }.into(),
-        RedactedThinking { data: "opaque".into() }.into(),
+        Thinking { text: "hmm".into(), signature: Some("sig".into()), ..Default::default() }.into(),
+        Thinking { text: "hmm".into(), ..Default::default() }.into(),
+        RedactedThinking { data: "opaque".into(), api: None }.into(),
         Block::custom(&pin).unwrap(),
         custom("fixture.unit", json!({})),
         custom("fixture.score", json!({"value": 3})),
@@ -101,6 +101,36 @@ fn journaled_events_save_back_byte_for_byte() {
         let event: Event = serde_json::from_str(line).unwrap();
         assert!(!matches!(event, Event::Unknown(_)), "{line}");
         assert_eq!(serde_json::to_string(&event).unwrap(), line);
+    }
+}
+
+#[test]
+fn a_field_added_since_is_written_only_when_it_is_set() {
+    let url = "https://a.b/c";
+    let api = || Some("gemini".to_string());
+    let thinking = Thinking { text: "hm".into(), signature: None, api: api(), unbound: true };
+    let blocks: [(Block, &str); 5] = [
+        (Image::new(Source::url(url)).into(), r#"{"type":"image","url":"https://a.b/c"}"#),
+        (
+            Image::new(Source::typed_url("image/png", url)).into(),
+            r#"{"type":"image","url":"https://a.b/c","media_type":"image/png"}"#,
+        ),
+        (
+            thinking.into(),
+            r#"{"type":"thinking","text":"hm","signature":null,"api":"gemini","unbound":true}"#,
+        ),
+        (
+            Thinking { api: api(), ..Default::default() }.into(),
+            r#"{"type":"thinking","text":"","signature":null,"api":"gemini"}"#,
+        ),
+        (
+            RedactedThinking { data: "x".into(), api: api() }.into(),
+            r#"{"type":"redacted_thinking","data":"x","api":"gemini"}"#,
+        ),
+    ];
+    for (block, json) in blocks {
+        assert_eq!(serde_json::to_string(&block).unwrap(), json);
+        assert_eq!(message(json).unwrap().content, [block]);
     }
 }
 

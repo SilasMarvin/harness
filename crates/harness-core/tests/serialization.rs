@@ -279,14 +279,18 @@ fn arc_message_round_trips_inside_message_appended() {
 
 #[test]
 fn thinking_blocks_round_trip() {
-    let t = Block::Thinking(Thinking { text: "hmm".into(), signature: Some("sig".into()) });
+    let t = Block::Thinking(Thinking {
+        text: "hmm".into(),
+        signature: Some("sig".into()),
+        ..Default::default()
+    });
     let v = serde_json::to_value(&t).unwrap();
     assert_eq!(v, json!({"type": "thinking", "text": "hmm", "signature": "sig"}));
     let back: Block = serde_json::from_value(v).unwrap();
     let back = back.as_thinking().expect("thinking");
     assert_eq!(back.signature.as_deref(), Some("sig"));
 
-    let t = Block::RedactedThinking(RedactedThinking { data: "opaque".into() });
+    let t = Block::RedactedThinking(RedactedThinking { data: "opaque".into(), api: None });
     let v = serde_json::to_value(&t).unwrap();
     assert_eq!(v, json!({"type": "redacted_thinking", "data": "opaque"}));
     let back: Block = serde_json::from_value(v).unwrap();

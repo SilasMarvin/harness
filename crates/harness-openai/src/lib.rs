@@ -21,6 +21,7 @@ mod wire;
 use futures::stream::BoxStream;
 use futures::stream::StreamExt;
 use harness_core::Block;
+use harness_core::Effort;
 use harness_core::Message;
 use harness_core::ModelParams;
 use harness_core::ModelRequest;
@@ -34,6 +35,7 @@ use harness_core::ToolChoice;
 use harness_provider_http::stream_reply;
 use harness_provider_http::tool_input_object;
 use harness_provider_http::unsupported_source;
+use harness_provider_http::without_foreign_reasoning;
 use reqwest::Client;
 use serde_json::Map;
 use serde_json::Value;
@@ -69,9 +71,10 @@ const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 /// Tool results with `is_error` set are sent prefixed `"Error: "`, since the API has no error
 /// flag. Reasoning streamed as `reasoning_content` or `reasoning`, which compatible servers send,
 /// becomes a [`Thinking`](Block::Thinking) block and is sent back as `reasoning_content`, or in the
-/// field that [`reasoning_field`](OpenAIBuilder::reasoning_field) names; signed or redacted
-/// thinking is unsupported. For a server that rejects reasoning in its input, drop `Thinking`
-/// blocks from requests with `harness_middleware::LowerBlocks`.
+/// field that [`reasoning_field`](OpenAIBuilder::reasoning_field) names. Reasoning marked as
+/// [another API's](harness_core::Thinking::api) is left out, and so is a message that held nothing
+/// else; any other signed or redacted thinking is unsupported. For a server that rejects reasoning
+/// in its input, drop `Thinking` blocks from requests with `harness_middleware::LowerBlocks`.
 ///
 /// An assistant message is sent as its reasoning, its other content and its tool calls, in that
 /// order, which is the only order the API has; one with only reasoning is sent with empty content.
@@ -94,9 +97,10 @@ const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 /// no block for, such as audio or citations, fails the call as unsupported.
 ///
 /// Every [`ModelParams`] field is sent (`stop_sequences` as `stop`, `disable_thinking` as
-/// `"reasoning_effort": "none"`, each `extra` entry as a top-level request field), and the
-/// builder's [`max_tokens`](OpenAIBuilder::max_tokens) as `max_completion_tokens`. An `extra` key
-/// naming a field the provider already sets fails the call as unsupported.
+/// `"reasoning_effort": "none"`, `effort` as `reasoning_effort`, each `extra` entry as a top-level
+/// request field), and the builder's [`max_tokens`](OpenAIBuilder::max_tokens) as
+/// `max_completion_tokens`. An `extra` key naming a field the provider already sets fails the call
+/// as unsupported.
 #[derive(Clone)]
 pub struct OpenAI {
     client: Client,
@@ -133,7 +137,8 @@ impl std::fmt::Debug for OpenAI {
 }
 
 impl OpenAI {
-    /// The API of files uploaded to OpenAI, for [`Source::file`].
+    /// The name of the API in [`Source::file`], for files uploaded to it, and in
+    /// [`Thinking::api`](harness_core::Thinking::api).
     pub const FILES: &str = "openai";
 
     /// A builder with nothing set.
@@ -144,7 +149,7 @@ impl OpenAI {
     pub(crate) fn build_wire(&self, req: &ModelRequest) -> Result<wire::Request, ProviderError> {
         check_temperature(&req.params)?;
         let mut messages: Vec<wire::Message> = Vec::with_capacity(req.messages.len());
-        for m in &req.messages {
+        for m in &without_foreign_reasoning(&req.messages, Self::FILES) {
             messages.extend(self.message_to_wire(m)?);
         }
         let tools: Vec<wire::Tool> = req
@@ -262,11 +267,18 @@ fn extra_fields(params: &ModelParams) -> Result<Map<String, Value>, ProviderErro
             "ModelParams::extra key `{key}` names a field the OpenAI provider sets itself"
         )));
     }
-    if params.disable_thinking && extra.insert("reasoning_effort".into(), "none".into()).is_some() {
-        return Err(ProviderError::unsupported(
-            "ModelParams::disable_thinking and the ModelParams::extra key `reasoning_effort` both \
-             set `reasoning_effort`",
-        ));
+    let set = [
+        (params.disable_thinking.then_some("none"), "disable_thinking"),
+        (params.effort.map(Effort::as_str), "effort"),
+    ];
+    for (level, param) in set {
+        if let Some(level) = level
+            && extra.insert("reasoning_effort".into(), level.into()).is_some()
+        {
+            return Err(ProviderError::unsupported(format!(
+                "ModelParams::{param} and another of the ModelParams both set `reasoning_effort`"
+            )));
+        }
     }
     Ok(extra)
 }
@@ -470,7 +482,7 @@ fn content_part(b: &Block, place: &str) -> Result<ContentPart, ProviderError> {
         Block::Image(image) => {
             let url = match &image.source {
                 Source::Inline { media_type, data } => format!("data:{media_type};base64,{data}"),
-                Source::Url { url } => url.clone(),
+                Source::Url { url, .. } => url.clone(),
                 source => return Err(unsupported_source(NAME, b, source)),
             };
             Ok(ContentPart::ImageUrl { image_url: ImageUrlRef { url } })
@@ -536,7 +548,7 @@ impl Provider for OpenAI {
 
 /// Refines an error classified by status with what its `body` says: an exhausted balance or spend
 /// limit is a 429 that cannot be waited out, an overloaded model a 503, and a prompt that is too
-/// long a 400.
+/// long or an image that cannot be read a 400.
 fn classify(error: ProviderError, body: &str) -> ProviderError {
     let body: Value = serde_json::from_str(body).unwrap_or_default();
     let error = with_code(error, &body["error"]);
@@ -544,7 +556,8 @@ fn classify(error: ProviderError, body: &str) -> ProviderError {
         Some(
             kind @ (ProviderErrorKind::Other
             | ProviderErrorKind::Overloaded
-            | ProviderErrorKind::ContextOverflow),
+            | ProviderErrorKind::ContextOverflow
+            | ProviderErrorKind::UnreadableMedia),
         ) => error.with_kind(kind),
         _ => error,
     }

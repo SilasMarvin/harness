@@ -12,6 +12,7 @@ use futures::stream::{self};
 use harness_core::Block;
 use harness_core::Delta;
 use harness_core::Document;
+use harness_core::Effort;
 use harness_core::Image;
 use harness_core::Message;
 use harness_core::ModelParams;
@@ -413,9 +414,13 @@ fn the_name_of_the_model_says_whether_it_takes_system_messages() {
 #[test]
 fn thinking_after_text_that_is_left_out_is_left_out() {
     let thinking = |text: &str| {
-        Block::Thinking(Thinking { text: text.into(), signature: Some(format!("signed {text}")) })
+        Block::Thinking(Thinking {
+            text: text.into(),
+            signature: Some(format!("signed {text}")),
+            ..Default::default()
+        })
     };
-    let redacted = Block::RedactedThinking(RedactedThinking { data: "r".into() });
+    let redacted = Block::RedactedThinking(RedactedThinking { data: "r".into(), api: None });
     let content =
         vec![thinking("1"), Block::text("\n\n"), thinking("2"), redacted, Block::text("a")];
     let messages = messages_sent(vec![Arc::new(Message::user("q")), assistant(content)]);
@@ -498,6 +503,7 @@ fn thinking_block_with_signature_serializes_signature_top_level() {
         vec![Block::Thinking(Thinking {
             text: "considering options".into(),
             signature: Some("sig-abc".into()),
+            ..Default::default()
         })],
     ))]);
     let wire = p.build_wire(&req).unwrap();
@@ -829,7 +835,7 @@ fn empty_assistant_message_is_omitted() {
 fn redacted_thinking_lowers_to_wire_block() {
     let req = request(vec![Arc::new(Message::new(
         Role::Assistant,
-        vec![Block::RedactedThinking(RedactedThinking { data: "opaque".into() })],
+        vec![Block::RedactedThinking(RedactedThinking { data: "opaque".into(), api: None })],
     ))]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     assert_eq!(
@@ -1533,7 +1539,11 @@ fn call(id: &str) -> harness_core::Block {
 }
 
 fn signed_thinking() -> harness_core::Block {
-    Block::Thinking(Thinking { text: "hmm".into(), signature: Some("sig".into()) })
+    Block::Thinking(Thinking {
+        text: "hmm".into(),
+        signature: Some("sig".into()),
+        ..Default::default()
+    })
 }
 
 fn ok() -> harness_core::Content {
@@ -1578,7 +1588,7 @@ fn manual_thinking_is_dropped_for_a_tool_loop_that_began_without_it() {
     ];
     assert_eq!(thinking_sent(manual.clone(), interleaved), manual);
     let redacted: harness_core::Block =
-        Block::RedactedThinking(RedactedThinking { data: "x".into() });
+        Block::RedactedThinking(RedactedThinking { data: "x".into(), api: None });
     let redacted = vec![q(), assistant(vec![redacted, call("a")]), tool_result("a", ok())];
     assert_eq!(thinking_sent(manual.clone(), redacted), manual);
     let after_an_earlier_turn = vec![
@@ -1848,6 +1858,86 @@ fn media_the_api_cannot_read_is_unsupported() {
             tool_result("c1", vec![block]),
         ] {
             assert_unsupported(request(vec![message]), needle);
+        }
+    }
+}
+
+#[test]
+fn reasoning_of_another_api_is_left_out() {
+    let thought = |api: Option<&str>| {
+        let (text, api) = ("hm".into(), api.map(Into::into));
+        Block::Thinking(Thinking { text, api, signature: Some("sig".into()), ..Default::default() })
+    };
+    let redacted = RedactedThinking { data: "x".into(), api: Some("other".into()) };
+    let foreign = vec![thought(Some("other")), Block::RedactedThinking(redacted)];
+    let mut spoke = foreign.clone();
+    spoke.extend([thought(Some("anthropic")), Block::text("a")]);
+    let req = request(vec![
+        Arc::new(Message::user("q")),
+        Arc::new(Message::new(Role::Assistant, foreign)),
+        Arc::new(Message::user("r")),
+        Arc::new(Message::new(Role::Assistant, spoke)),
+        Arc::new(Message::user("s")),
+    ]);
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    let sent = v["messages"].as_array().unwrap();
+    let own = sent.iter().find(|message| message["role"] == "assistant").unwrap();
+    assert_eq!(sent.iter().filter(|message| message["role"] == "assistant").count(), 1, "{v}");
+    assert_eq!(
+        own["content"],
+        json!([
+            {"type": "thinking", "thinking": "hm", "signature": "sig"},
+            {"type": "text", "text": "a"},
+        ])
+    );
+}
+
+#[test]
+fn effort_is_sent_in_the_output_config() {
+    let mut req = request(vec![Arc::new(Message::user("hi"))]);
+    let format = json!({"type": "json_schema"});
+    req.params =
+        ModelParams::new().effort(Effort::XHigh).extra("output_config", json!({"format": format}));
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    assert_eq!(v["output_config"], json!({"format": format, "effort": "xhigh"}));
+
+    req.params = ModelParams::new().effort(Effort::Low);
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    assert_eq!(v["output_config"], json!({"effort": "low"}));
+
+    for (params, needle) in [
+        (ModelParams::new().effort(Effort::Minimal), "`minimal`"),
+        (
+            ModelParams::new().effort(Effort::Low).extra("output_config", json!({"effort": "low"})),
+            "both set `effort`",
+        ),
+        (ModelParams::new().effort(Effort::Low).extra("output_config", json!(1)), "not an object"),
+    ] {
+        req.params = params;
+        assert_unsupported(req.clone(), needle);
+    }
+}
+
+#[tokio::test]
+async fn media_the_api_could_not_read_is_told_from_media_it_could_not_fetch() {
+    let failed = |code: &str| json!({"error_code": code});
+    let locked = "messages.0.content.0.document.source.base64.data: The PDF specified is password \
+                  protected.";
+    for (message, details, kind) in [
+        (
+            "Could not process PDF",
+            failed("media_processing_failed"),
+            ProviderErrorKind::UnreadableMedia,
+        ),
+        (locked, json!(null), ProviderErrorKind::UnreadableMedia),
+        ("Unable to download", failed("media_download_failed"), ProviderErrorKind::InvalidRequest),
+    ] {
+        let error =
+            json!({"type": "invalid_request_error", "message": message, "details": details});
+        let body = json!({"type": "error", "error": error}).to_string();
+        for error in [http_error(400, &body), stream_error(assemble(vec![sse(&body)])).await] {
+            assert_eq!(error.kind, kind, "{body}");
+            assert!(!error.is_retryable());
         }
     }
 }

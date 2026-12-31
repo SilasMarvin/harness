@@ -154,6 +154,12 @@ pub enum ProviderErrorKind {
     InvalidRequest,
     /// The request does not fit the model's context window. A shorter history may.
     ContextOverflow,
+    /// The model cannot read an image or a document in the request: it is damaged, locked, or of a
+    /// type the model does not take. Every request that holds it fails, and one without it may
+    /// succeed. The error does not say which one it is. A file that could not be fetched from its
+    /// URL may be fine, so that is an [`InvalidRequest`](Self::InvalidRequest), as is any failure
+    /// the API does not tell apart from others.
+    UnreadableMedia,
     /// The provider failed internally.
     Server,
     /// The connection failed.
@@ -487,6 +493,38 @@ pub enum ToolChoice {
     Named(String),
 }
 
+/// How much a model thinks before and between what it says. APIs and models each have some of the
+/// levels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Effort {
+    /// `minimal`
+    Minimal,
+    /// `low`
+    Low,
+    /// `medium`
+    Medium,
+    /// `high`
+    High,
+    /// `xhigh`
+    XHigh,
+    /// `max`
+    Max,
+}
+
+impl Effort {
+    /// The name APIs give the level, such as `xhigh`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
 /// Per-agent model settings. `None`, `false` and empty fields, and [`ToolChoice::Auto`], leave the
 /// provider's default. Set fields directly or chain the methods named after them
 /// (`stop_sequence` adds one entry to `stop_sequences`):
@@ -509,6 +547,11 @@ pub struct ModelParams {
     /// and fails the call as unsupported when it cannot, or when `extra` sets that field too. Some
     /// models refuse to have it turned off, and the call then fails.
     pub disable_thinking: bool,
+    /// How much the model thinks. Each provider sends it as its own request field, and fails the
+    /// call as unsupported when its API has no such level, or when `extra` sets that field too. A
+    /// model may refuse a level its API has, and the call then fails: no level is replaced by
+    /// another. A change of it between two calls may lose the prompt cache.
+    pub effort: Option<Effort>,
     /// Provider-specific request fields, merged into the request body. They belong to the agent,
     /// not to a provider: a middleware that sends the request to a different provider (a
     /// fallback, say) sends these fields too, so it should rewrite them for that provider.
@@ -542,6 +585,12 @@ impl ModelParams {
     /// Turn the model's thinking off; see [`disable_thinking`](Self#structfield.disable_thinking).
     pub fn disable_thinking(mut self) -> Self {
         self.disable_thinking = true;
+        self
+    }
+
+    /// Think as much as `effort`; see [`effort`](Self#structfield.effort).
+    pub fn effort(mut self, effort: Effort) -> Self {
+        self.effort = Some(effort);
         self
     }
 
@@ -603,6 +652,10 @@ pub trait Provider: Send + Sync {
     /// Stream the model's reply to `request`, until a [`ProviderEvent::Done`] or a
     /// [`ProviderEvent::Error`]. Core reads nothing after the first of either: it drops the stream,
     /// so one that stays open holds nothing up. Dropping it before then abandons the call.
+    ///
+    /// The provider sets [`Thinking::api`](crate::Thinking::api) of the reasoning it returns, and
+    /// leaves reasoning with another out of its requests, along with a message that held nothing
+    /// else.
     fn complete(&self, request: ModelRequest) -> BoxStream<'static, ProviderEvent>;
 }
 

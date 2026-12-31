@@ -333,7 +333,8 @@ async fn instructions_that_waited_for_a_parked_call_are_applied_once() {
             session.dispatch(ONE).await?;
             assert!(drop_after(20, session.build_request()).await.is_none());
             gate.open();
-            let thinking = Thinking { text: "hm".into(), signature: Some("sig".into()) };
+            let thinking =
+                Thinking { text: "hm".into(), signature: Some("sig".into()), ..Default::default() };
             let content = vec![thinking.into(), Block::text("one")];
             let reply = Arc::new(Message::new(Role::Assistant, content));
             let outcome = Outcome::new(reply.clone(), StopReason::EndTurn, Usage::default());
@@ -492,7 +493,11 @@ async fn instructions_are_applied_once_whichever_operation_is_dropped() {
                 for turn in 0..3 {
                     let request = session.build_request();
                     drop_after(polls(2 * turn), request).await.transpose()?;
-                    let thinking = Thinking { text: "hm".into(), signature: Some("sig".into()) };
+                    let thinking = Thinking {
+                        text: "hm".into(),
+                        signature: Some("sig".into()),
+                        ..Default::default()
+                    };
                     let content = vec![thinking.into(), Block::text("reply")];
                     let reply = Arc::new(Message::new(Role::Assistant, content));
                     let outcome = Outcome::new(reply, StopReason::EndTurn, Usage::default());

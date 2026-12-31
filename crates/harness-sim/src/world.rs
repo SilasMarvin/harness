@@ -1259,7 +1259,7 @@ pub fn message(message: &Message) -> String {
         } else if let Some(text) = block.as_text() {
             parts.push(format!("{:?}", text.text));
         } else if let Block::Thinking(Thinking { signature: Some(signed), .. })
-        | Block::RedactedThinking(RedactedThinking { data: signed }) = block
+        | Block::RedactedThinking(RedactedThinking { data: signed, .. }) = block
         {
             parts.push(format!("reasoning {}", &signed[..signed.len().min(4)]));
         }

@@ -28,6 +28,7 @@ use base64::engine::general_purpose::STANDARD;
 use futures::stream::BoxStream;
 use futures::stream::StreamExt;
 use harness_core::Block;
+use harness_core::Effort;
 use harness_core::Message;
 use harness_core::ModelParams;
 use harness_core::ModelRequest;
@@ -41,6 +42,7 @@ use harness_core::ToolChoice;
 use harness_provider_http::stream_reply;
 use harness_provider_http::tool_input_object;
 use harness_provider_http::unsupported_source;
+use harness_provider_http::without_foreign_reasoning;
 use reqwest::Client;
 use serde_json::Map;
 use serde_json::Value;
@@ -49,6 +51,7 @@ use serde_json::json;
 use crate::streaming::Reply;
 use crate::streaming::is_context_overflow;
 use crate::streaming::is_spend_limit;
+use crate::streaming::is_unreadable_media;
 use crate::wire::ContentBlock;
 use crate::wire::MediaSource;
 use crate::wire::ToolChoice as WireToolChoice;
@@ -60,18 +63,20 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// [`AnthropicBuilder::from_env`].
 ///
 /// Every [`ModelParams`] field is sent:
-/// `disable_thinking` as `"thinking": {"type": "disabled"}`, and each `extra` entry as a top-level
-/// request field. An `extra` key naming a field the provider already sets fails the call as
-/// unsupported.
+/// `disable_thinking` as `"thinking": {"type": "disabled"}`, `effort` as the `effort` of
+/// `output_config`, beside what an `extra` entry of that name holds, and each other `extra` entry
+/// as a top-level request field. The API has no effort `Minimal`, which is unsupported. An `extra`
+/// key naming a field the provider already sets fails the call as unsupported.
 ///
 /// The API answers a setting its model does not take with a 400, which fails the call. Newer models
 /// refuse `disable_thinking`, any `temperature` but 1, and a `tool_choice` that forces a tool
 /// ([`Required`](ToolChoice::Required) or [`Named`](ToolChoice::Named)); Anthropic's documentation
 /// of each setting names them.
 ///
-/// [`Thinking`](Block::Thinking) blocks are sent as given. The Anthropic API rejects one without a
-/// signature with a 400, so for history from another provider, drop or convert unsigned `Thinking`
-/// blocks in requests with `harness_middleware::LowerBlocks`.
+/// Reasoning marked as [another API's](harness_core::Thinking::api) is left out, and so is a
+/// message that held nothing else. Any other [`Thinking`](Block::Thinking) block is sent as given.
+/// The API rejects one without a signature with a 400, so where a history holds some that name no
+/// API, drop or convert them in requests with `harness_middleware::LowerBlocks`.
 ///
 /// With manual extended thinking (an `extra` entry `"thinking": {"type": "enabled", ...}`), the API
 /// requires the assistant turn in progress to begin with a thinking block. A request in that mode
@@ -197,7 +202,8 @@ impl std::fmt::Debug for Credential {
 }
 
 impl Anthropic {
-    /// The API of files uploaded to Anthropic, for [`Source::file`].
+    /// The name of the API in [`Source::file`], for files uploaded to it, and in
+    /// [`Thinking::api`](harness_core::Thinking::api).
     pub const FILES: &str = "anthropic";
 
     /// A builder with nothing set.
@@ -207,7 +213,10 @@ impl Anthropic {
 
     pub(crate) fn build_wire(&self, req: &ModelRequest) -> Result<wire::Request, ProviderError> {
         check_temperature(&req.params)?;
-        let (system, messages) = split_messages(&req.messages, self.system_in_place)?;
+        let (system, messages) = split_messages(
+            &without_foreign_reasoning(&req.messages, Self::FILES),
+            self.system_in_place,
+        )?;
         let tools = req
             .tools
             .iter()
@@ -261,6 +270,27 @@ fn extra_fields(
             "ModelParams::disable_thinking and the ModelParams::extra key `thinking` both set \
              `thinking`",
         ));
+    }
+    match params.effort {
+        None => {}
+        Some(Effort::Minimal) => {
+            return Err(ProviderError::unsupported("Anthropic has no effort `minimal`"));
+        }
+        Some(effort) => {
+            let config = extra.entry("output_config").or_insert_with(|| json!({}));
+            let Some(config) = config.as_object_mut() else {
+                return Err(ProviderError::unsupported(
+                    "ModelParams::effort is sent in `output_config`, and the ModelParams::extra \
+                     key `output_config` is not an object",
+                ));
+            };
+            if config.insert("effort".into(), effort.as_str().into()).is_some() {
+                return Err(ProviderError::unsupported(
+                    "ModelParams::effort and the ModelParams::extra key `output_config` both set \
+                     `effort`",
+                ));
+            }
+        }
     }
     let manual_thinking = extra
         .get("thinking")
@@ -751,7 +781,7 @@ fn document_to_wire(source: &Source, b: &Block) -> Result<MediaSource, ProviderE
 /// A `source` of `b` that is not inline.
 fn source_to_wire(source: &Source, b: &Block) -> Result<MediaSource, ProviderError> {
     match source {
-        Source::Url { url } => Ok(MediaSource::Url { url: url.clone() }),
+        Source::Url { url, .. } => Ok(MediaSource::Url { url: url.clone() }),
         Source::File { api, file_id } if api == Anthropic::FILES => {
             Ok(MediaSource::File { file_id: file_id.clone() })
         }
@@ -804,8 +834,9 @@ impl Provider for Anthropic {
 }
 
 /// Refines an error classified by status with what its `body` says: an `overloaded_error` is
-/// `Overloaded` whatever the status, a spend limit cannot be waited out, and a prompt that is too
-/// long is a `ContextOverflow`.
+/// `Overloaded` whatever the status, a spend limit cannot be waited out, a prompt that is too long
+/// is a `ContextOverflow`, and an image or a document that is damaged or locked is
+/// `UnreadableMedia`.
 fn classify(error: ProviderError, body: &str) -> ProviderError {
     let Ok(wire::ErrorResponse { error: sent, .. }) = serde_json::from_str(body) else {
         return error;
@@ -817,6 +848,8 @@ fn classify(error: ProviderError, body: &str) -> ProviderError {
         error.with_kind(ProviderErrorKind::Other)
     } else if is_context_overflow(&sent) {
         error.with_kind(ProviderErrorKind::ContextOverflow)
+    } else if is_unreadable_media(&sent) {
+        error.with_kind(ProviderErrorKind::UnreadableMedia)
     } else {
         error
     }

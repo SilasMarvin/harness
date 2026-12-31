@@ -12,6 +12,7 @@ use futures::stream::{self};
 use harness_core::Block;
 use harness_core::Delta;
 use harness_core::Document;
+use harness_core::Effort;
 use harness_core::Image;
 use harness_core::Message;
 use harness_core::ModelParams;
@@ -387,8 +388,8 @@ fn assistant_thinking_is_sent_as_reasoning_content() {
     let req = request(vec![message(
         Role::Assistant,
         vec![
-            Block::Thinking(Thinking { text: "First, ".into(), signature: None }),
-            Block::Thinking(Thinking { text: "check the weather.".into(), signature: None }),
+            Block::Thinking(Thinking { text: "First, ".into(), ..Default::default() }),
+            Block::Thinking(Thinking { text: "check the weather.".into(), ..Default::default() }),
             Block::text("Checking."),
             Block::ToolUse(ToolUse { id: "c1".into(), name: "echo".into(), input: json!({}) }),
         ],
@@ -404,7 +405,7 @@ fn assistant_thinking_is_sent_as_reasoning_content() {
 #[test]
 fn reasoning_is_sent_in_the_one_field_that_is_set() {
     let builder = || OpenAI::builder().api_key("test-key").model("test-model");
-    let thinking = Block::Thinking(Thinking { text: "hm".into(), signature: None });
+    let thinking = Block::Thinking(Thinking { text: "hm".into(), ..Default::default() });
     let req = request(vec![message(Role::Assistant, vec![thinking, Block::text("Yes.")])]);
     for (provider, field, other) in [
         (builder(), "reasoning_content", "reasoning"),
@@ -653,7 +654,11 @@ async fn reasoning_is_read_once_under_either_name() {
         else {
             panic!("no reply for {delta}");
         };
-        let thinking = Block::Thinking(Thinking { text: "hm".into(), signature: None });
+        let thinking = Block::Thinking(Thinking {
+            text: "hm".into(),
+            api: Some("openai".into()),
+            ..Default::default()
+        });
         assert_eq!(content, [thinking, Block::text("a")], "{delta}");
     }
 }
@@ -872,12 +877,13 @@ fn request_without_stream_usage_sends_no_stream_options() {
 
 #[test]
 fn signed_and_redacted_thinking_are_unsupported() {
-    let thinking = Thinking { text: "hmm".into(), signature: Some("sig".into()) };
+    let thinking =
+        Thinking { text: "hmm".into(), signature: Some("sig".into()), ..Default::default() };
     assert_unsupported(
         vec![message(Role::Assistant, vec![Block::Thinking(thinking)])],
         "signed `thinking`",
     );
-    let redacted = RedactedThinking { data: "x".into() };
+    let redacted = RedactedThinking { data: "x".into(), api: None };
     assert_unsupported(
         vec![message(Role::Assistant, vec![Block::RedactedThinking(redacted)])],
         "`redacted_thinking`",
@@ -1597,4 +1603,57 @@ fn media_the_api_cannot_read_is_unsupported() {
     let req = request(vec![Arc::new(Message::tool_results(vec![result]))]);
     let error = provider_with_tool_result_images().build_wire(&req).unwrap_err();
     assert!(error.message.contains("`attached_document` block in a tool result"), "{error}");
+}
+
+#[test]
+fn reasoning_of_another_api_is_left_out() {
+    let thought = |api: Option<&str>| {
+        let (text, api) = ("hm".into(), api.map(Into::into));
+        Block::Thinking(Thinking { text, api, ..Default::default() })
+    };
+    let redacted = RedactedThinking { data: "x".into(), api: Some("other".into()) };
+    let foreign = vec![thought(Some("other")), Block::RedactedThinking(redacted)];
+    let mut spoke = foreign.clone();
+    spoke.extend([thought(Some("openai")), Block::text("a")]);
+    let req = request(vec![
+        Arc::new(Message::user("q")),
+        Arc::new(Message::new(Role::Assistant, foreign)),
+        Arc::new(Message::user("r")),
+        Arc::new(Message::new(Role::Assistant, spoke)),
+        Arc::new(Message::user("s")),
+    ]);
+    let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+    let sent = v["messages"].as_array().unwrap();
+    let own = sent.iter().find(|message| message["role"] == "assistant").unwrap();
+    assert_eq!(sent.iter().filter(|message| message["role"] == "assistant").count(), 1, "{v}");
+    assert_eq!(own["reasoning_content"], "hm");
+    assert_eq!(own["content"], json!([{"type": "text", "text": "a"}]));
+}
+
+#[test]
+fn effort_is_sent_as_the_reasoning_effort() {
+    let mut req = request(vec![Arc::new(Message::user("hi"))]);
+    for (effort, sent) in [(Effort::Minimal, "minimal"), (Effort::XHigh, "xhigh")] {
+        req.params = ModelParams::new().effort(effort);
+        let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
+        assert_eq!(v["reasoning_effort"], sent);
+    }
+    let low = ModelParams::new().effort(Effort::Low);
+    for params in [low.clone().disable_thinking(), low.extra("reasoning_effort", json!("low"))] {
+        req.params = params;
+        let err = provider().build_wire(&req).expect_err("request must be rejected");
+        assert_eq!(err.kind, ProviderErrorKind::Unsupported);
+        assert!(err.message.contains("ModelParams::effort"), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn an_image_the_api_could_not_read_is_unreadable_media() {
+    let error = json!({"message": "m", "type": "invalid_request_error", "code": "invalid_image"});
+    let body = json!({ "error": error }).to_string();
+    let response = crate::classify(harness_core::ProviderError::http(400, &body), &body);
+    let in_stream = assemble_result(vec![sse(&body)]).await.unwrap_err();
+    for error in [response, in_stream] {
+        assert_eq!(error.kind, ProviderErrorKind::UnreadableMedia);
+    }
 }

@@ -23,6 +23,7 @@ use serde::Deserialize as _;
 use serde_json::Map;
 use serde_json::Value;
 
+use crate::Anthropic;
 use crate::wire::ContentBlock;
 use crate::wire::ContentDelta;
 use crate::wire::ErrorPayload;
@@ -200,6 +201,7 @@ fn stream_error(error: ErrorPayload) -> ProviderError {
     let kind = match error.kind.as_deref() {
         _ if is_spend_limit(&error) => ProviderErrorKind::Other,
         _ if is_context_overflow(&error) => ProviderErrorKind::ContextOverflow,
+        _ if is_unreadable_media(&error) => ProviderErrorKind::UnreadableMedia,
         Some("overloaded_error") => ProviderErrorKind::Overloaded,
         Some("rate_limit_error") => ProviderErrorKind::RateLimited,
         Some("api_error" | "timeout_error") => ProviderErrorKind::Server,
@@ -225,6 +227,15 @@ pub(crate) fn is_context_overflow(error: &ErrorPayload) -> bool {
 pub(crate) fn is_spend_limit(error: &ErrorPayload) -> bool {
     let code = error.details.as_ref().and_then(|d| d.error_code.as_deref());
     code == Some("enforced_spend_limit_reached")
+}
+
+/// Whether `error` says an image or a document is damaged or locked. The API names the first with a
+/// code and the second only in words.
+pub(crate) fn is_unreadable_media(error: &ErrorPayload) -> bool {
+    let code = error.details.as_ref().and_then(|d| d.error_code.as_deref());
+    code == Some("media_processing_failed")
+        || error.kind.as_deref() == Some("invalid_request_error")
+            && error.message.contains("The PDF specified is password protected")
 }
 
 struct StreamingBlock {
@@ -366,8 +377,14 @@ impl Body {
     fn finish(self) -> Result<Block, ProviderError> {
         Ok(match self {
             Body::Text(text) => Block::text(text),
-            Body::Thinking { text, signature } => Block::Thinking(Thinking { text, signature }),
-            Body::RedactedThinking(data) => Block::RedactedThinking(RedactedThinking { data }),
+            Body::Thinking { text, signature } => {
+                let api = Some(Anthropic::FILES.into());
+                Block::Thinking(Thinking { text, signature, api, ..Default::default() })
+            }
+            Body::RedactedThinking(data) => Block::RedactedThinking(RedactedThinking {
+                data,
+                api: Some(Anthropic::FILES.into()),
+            }),
             // The start event carries a placeholder `input` (usually `{}`); when deltas follow,
             // their concatenated `partial_json` is the real input.
             Body::ToolUse { id, name, input, partial_json } => {

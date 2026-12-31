@@ -942,10 +942,15 @@ async fn completed_summary_uses_final_text_and_excludes_separate_reasoning() {
         Block::Thinking(Thinking {
             text: "PRIVATE_REASONING".repeat(100),
             signature: Some("opaque-signature".into()),
+            ..Default::default()
         })
     };
-    let redacted =
-        || Block::RedactedThinking(RedactedThinking { data: "OPAQUE_REASONING".repeat(100) });
+    let redacted = || {
+        Block::RedactedThinking(RedactedThinking {
+            data: "OPAQUE_REASONING".repeat(100),
+            api: None,
+        })
+    };
     let text = || Block::text("Final summary.");
     let cases: Vec<(Content, StopReason, &str)> = vec![
         (vec![thinking(), text()], StopReason::EndTurn, "Final summary."),
@@ -999,7 +1004,7 @@ async fn completed_summary_uses_final_text_and_excludes_separate_reasoning() {
 #[tokio::test]
 async fn reasoning_does_not_make_invalid_or_incomplete_summaries_valid() {
     let thinking =
-        || Block::Thinking(Thinking { text: "PRIVATE_REASONING".into(), signature: None });
+        || Block::Thinking(Thinking { text: "PRIVATE_REASONING".into(), ..Default::default() });
     let text = || Block::text("Final summary.");
     let cases: Vec<(Content, StopReason, Role)> = vec![
         (vec![thinking()], StopReason::EndTurn, Role::Assistant),

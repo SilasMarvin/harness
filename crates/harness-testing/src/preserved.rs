@@ -149,13 +149,17 @@ impl Read {
     fn sign(mut self, content: Content) -> Content {
         harness_core::Role::Assistant.hash(&mut self.before);
         let signature = Some(self.signature());
-        let mut signed = vec![Block::Thinking(Thinking { text: String::new(), signature })];
+        let mut signed = vec![Block::Thinking(Thinking {
+            text: String::new(),
+            signature,
+            ..Default::default()
+        })];
         for block in content {
             let first_call = matches!(block, Block::ToolUse(_))
                 && !signed.iter().any(|b| matches!(b, Block::ToolUse(_)));
             if first_call && signed.len() > 1 {
                 let data = self.signature();
-                signed.push(Block::RedactedThinking(RedactedThinking { data }));
+                signed.push(Block::RedactedThinking(RedactedThinking { data, api: None }));
             }
             self.block(&block);
             signed.push(block);
@@ -286,7 +290,7 @@ mod tests {
     #[tokio::test]
     async fn reasoning_it_did_not_sign_is_refused() {
         let (provider, mut request) = conversation().await;
-        let unsigned = Thinking { text: "hm".into(), signature: None };
+        let unsigned = Thinking { text: "hm".into(), ..Default::default() };
         change(&mut request, 2, |content| content[0] = unsigned.into());
         let error = reply(&provider, &request).await.unwrap_err();
         assert!(error.contains("Invalid signature"), "{error}");
