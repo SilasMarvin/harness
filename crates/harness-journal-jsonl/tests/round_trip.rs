@@ -1,8 +1,10 @@
+use std::io::Seek;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::StreamExt;
 use futures::TryStreamExt;
 use harness_core::AgentId;
 use harness_core::Error;
@@ -319,4 +321,26 @@ async fn a_new_agent_at_an_id_in_the_file_is_refused_including_after_reopen() {
     journal.append(&[spawned(agent, true)]).await.unwrap();
     let other = AgentId::new();
     journal.append(&[spawned(other, false)]).await.unwrap();
+}
+
+/// Another program overwrites the first of an agent's records, which a read of the last ones does
+/// not come to.
+#[tokio::test]
+async fn the_end_of_an_agent_is_read_without_what_precedes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let agent = AgentId::new();
+    let journal = JsonlJournal::open(&path).await.unwrap();
+    let messages: Vec<_> = (0..300).map(|i| message(agent, &i.to_string())).collect();
+    journal.append(&messages).await.unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let first = text.lines().position(|line| line.contains(&agent.to_string())).unwrap();
+    let at: usize = text.lines().take(first).map(|line| line.len() + 1).sum();
+    let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.seek(std::io::SeekFrom::Start(at as u64)).unwrap();
+    file.write_all(b"#").unwrap();
+    load(&journal, agent).await.unwrap_err();
+    let end: Vec<Record> = journal.load_back(agent, None).take(100).try_collect().await.unwrap();
+    let newest_first: Vec<_> = messages.into_iter().rev().take(100).collect();
+    assert_eq!(end.into_iter().map(|record| record.event).collect::<Vec<_>>(), newest_first);
 }

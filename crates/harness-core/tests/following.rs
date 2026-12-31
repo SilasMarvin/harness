@@ -105,6 +105,22 @@ fn turns(events: &[Arc<Event>]) -> u32 {
     replies.count() as u32
 }
 
+/// The same of the agent's records below `before`, read back only to one that says it.
+async fn turns_from_the_end(journal: &dyn Journal, agent: AgentId, before: Option<u64>) -> u32 {
+    let mut records = journal.load_back(agent, before);
+    let mut after = 0;
+    while let Some(record) = records.try_next().await.unwrap() {
+        match &*record.event {
+            Event::ContextCheckpoint(checkpoint) => return checkpoint.turn + after,
+            Event::ModelCallCompleted(completed) if completed.turn.is_some() => {
+                return completed.turn.unwrap() + after;
+            }
+            _ => after += turns(&[record.event]),
+        }
+    }
+    after
+}
+
 /// Replies, is cut off in a reply, replaces its history, and replies again.
 fn first_run() -> Agent {
     let steps = [
@@ -176,6 +192,12 @@ async fn a_viewer_shows_each_reply_once() {
     let records = journal.load(agent).try_collect::<Vec<_>>().await.unwrap();
     assert!(viewer.draft.is_none());
     assert_eq!(viewer.turns, 4);
+    for held in 0..=records.len() {
+        let before = records.get(held).map(|record| record.seq);
+        let counted = turns_from_the_end(&*journal, agent, before).await;
+        let events: Vec<_> = records[..held].iter().map(|record| record.event.clone()).collect();
+        assert_eq!(counted, turns(&events), "of the first {held} records");
+    }
     assert_eq!(viewer.messages, history(records).unwrap());
 
     // One that receives every event only once all is journaled has each reply from its first read.

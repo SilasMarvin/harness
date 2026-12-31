@@ -69,7 +69,8 @@ pub trait JournalStore: Send + Sync {
 /// - a resume that names the newest record it read is refused once the agent has a newer one, and
 ///   one of several concurrent appends resuming an agent wins;
 /// - an append whose future is dropped keeps all of its events or none;
-/// - `load_from` yields what `load` does from the given sequence on, whatever that is;
+/// - `load_from` yields what `load` does from the given sequence on, whatever that is, and
+///   `load_back` what `load` does below it, newest first and without what is appended meanwhile;
 /// - `load_resume` starts at the newest context checkpoint, and `agents` lists every agent once.
 ///
 /// It does not cut the storage as a crash would, or make it fail; a journal needs tests of its own
@@ -101,7 +102,7 @@ pub async fn check_journal<S: JournalStore>(new_store: impl Fn() -> S) {
     checked("resumed agents", resumed_agents(&new_store())).await;
     checked("concurrent resumes", concurrent_resumes(&new_store())).await;
     checked("a resume while the agent finishes", resume_and_finish(&new_store())).await;
-    checked("load_from", from_a_sequence(&new_store())).await;
+    checked("load_from and load_back", from_a_sequence(&new_store())).await;
     checked("load_resume", resume(&new_store())).await;
     checked("concurrent appends", concurrent(&new_store())).await;
     checked("dropped appends", dropped(&new_store())).await;
@@ -225,6 +226,7 @@ async fn empty<S: JournalStore>(store: &S) {
     assert!(resume.is_empty(), "load_resume of an unknown agent is empty");
     let from: Vec<Record> = journal.load_from(agent, 0).try_collect().await.unwrap();
     assert!(from.is_empty(), "load_from of an unknown agent is empty");
+    assert!(load_back(&*journal, agent, None).await.is_empty(), "nor has load_back any");
 }
 
 /// One of every durable event, and values a storage format can get wrong.
@@ -396,6 +398,11 @@ async fn load_from(journal: &dyn Journal, agent: AgentId, from_seq: u64) -> Vec<
     records.unwrap_or_else(|e| panic!("load_from failed: {e}"))
 }
 
+async fn load_back(journal: &dyn Journal, agent: AgentId, before: Option<u64>) -> Vec<Record> {
+    let records = journal.load_back(agent, before).try_collect().await;
+    records.unwrap_or_else(|e| panic!("load_back failed: {e}"))
+}
+
 async fn from_a_sequence<S: JournalStore>(store: &S) {
     let (a, b) = (AgentId::new(), AgentId::new());
     let journal = store.open().await;
@@ -429,13 +436,34 @@ async fn from_a_sequence<S: JournalStore>(store: &S) {
                 expected.len(),
             );
         }
+        for before in froms.iter().copied().map(Some).chain([None]) {
+            let below = |r: &&Record| before.is_none_or(|before| r.seq < before);
+            let expected: Vec<&Record> = all.iter().filter(below).rev().collect();
+            let loaded = load_back(journal, a, before).await;
+            assert!(
+                loaded.iter().collect::<Vec<_>>() == expected,
+                "{when}: load_back({before:?}) yields what load does below it, newest first: {} \
+                 records, not {}",
+                loaded.len(),
+                expected.len(),
+            );
+        }
     };
     check(&*journal, "after appending").await;
     drop(journal);
     let journal = store.open().await;
     check(&*journal, "after reopening").await;
 
+    let mut back = journal.load_back(a, None);
+    let mut above = journal.load_back(a, Some(u64::MAX));
+    let mut read = vec![back.try_next().await.unwrap().expect("a record")];
+    let newest = above.try_next().await.unwrap().expect("a record");
     append(&*journal, &[note(b, json!(4)), message(a, "three")]).await;
+    read.extend(back.try_collect::<Vec<_>>().await.unwrap());
+    read.reverse();
+    assert!(read == all, "load_back does not yield what is appended while it is read");
+    assert_eq!(newest.seq, last, "nor does it when it starts past the end");
+    assert_eq!(above.try_collect::<Vec<_>>().await.unwrap().len(), all.len() - 1);
     let new = load_from(&*journal, a, last + 1).await;
     assert_eq!(new.len(), 1, "records after the last one read");
     assert_eq!(json_of(&new[0].event), json_of(&message(a, "three")), "the record after it");

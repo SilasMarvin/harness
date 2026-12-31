@@ -216,6 +216,34 @@ async fn a_record_that_does_not_load_is_named_after_the_ones_before_it() {
     assert_eq!(journal.scan(4).try_collect::<Vec<_>>().await.unwrap().len(), 1, "past it");
 }
 
+/// One among the first of an agent's records, which a read of the last ones does not come to.
+#[tokio::test]
+async fn the_end_of_an_agent_is_read_without_what_precedes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let agent = AgentId::new();
+    let journal = open(&path).await;
+    let notes: Vec<_> = (0..300).map(|i| note(agent, json!(i))).collect();
+    journal.append(&notes).await.unwrap();
+    let database = rusqlite::Connection::open(&path).unwrap();
+    database.execute("UPDATE harness_records SET event = '{}' WHERE seq = 3", []).unwrap();
+    let end: Vec<Record> = journal.load_back(agent, None).take(100).try_collect().await.unwrap();
+    assert_eq!((end[0].seq, end[99].seq), (300, 201));
+    let mut start = journal.load_back(agent, Some(6));
+    assert_eq!(start.next().await.unwrap().unwrap().seq, 5);
+    assert_eq!(start.next().await.unwrap().unwrap().seq, 4);
+    let error = start.next().await.unwrap().unwrap_err().to_string();
+    assert!(error.contains("record 3"), "after the ones above it: {error}");
+
+    let plan = "EXPLAIN QUERY PLAN SELECT seq, ts_millis, event FROM harness_records
+        WHERE agent = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT ?3";
+    let mut plan = database.prepare(plan).unwrap();
+    let steps = plan.query_map((agent.to_string(), 300, 64), |row| row.get::<_, String>(3));
+    let steps: Vec<String> = steps.unwrap().map(Result::unwrap).collect();
+    assert_eq!(steps.len(), 1, "it sorts nothing: {steps:?}");
+    assert!(steps[0].contains("harness_records_agent (agent=? AND seq<?)"), "{steps:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn input_as_deep_as_a_provider_can_parse_resumes_and_scans() {
     let dir = tempfile::tempdir().unwrap();

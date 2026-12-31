@@ -23,6 +23,8 @@ What such a UI shows is a fold of the agent's records and, while a model call ru
 5. On a `ModelCallStarted` whose `turn` is larger than the count, start an empty text for its `call`; one whose `turn` is not larger has its reply among the records already read. Deltas name only their `call`, which is unique within one run of the agent. Clear the text at each `ModelAttemptStarted`, since the attempt before it was discarded.
 6. Drop the text once the count reaches its turn, or at the call's `ModelCallFailed` or the agent's `AgentFinished`.
 
+To open a long history at its end, start step 1 with `Journal::load_back(agent, None)`, which yields the newest records first and fetches them as the stream is read. Drop the stream once it has enough to show. The first record it yields has the sequence to read on from in step 2, and `load_back(agent, Some(seq))` goes on below the oldest record held when the reader asks for more. The turn count is that of the newest record that says it, plus one for each `MessageAppended` of an assistant message after that record: a `ContextCheckpoint` says it, and so does a `ModelCallCompleted` with a `turn`, which follows the reply it counts. It is zero before the agent's first record. A checkpoint marks where the model's context was replaced, and the original records before it are still there unless the backend removed them.
+
 After a `Lagged`, the text of the call under way may lack its beginning, or its `ModelCallStarted` may be missing. The records lack nothing.
 
 The subscription shows only runs in its own runtime. For an agent that another process runs, poll `load_from`, or follow `head` where the journal has it. A run whose finish could not be journaled, because the journal kept failing or another runtime took the agent, ends with no `AgentFinished`: the program that runs the agent learns of it from `AgentHandle::join`, and has to tell the UI. An event is published only if its append succeeded, while an append that failed may still have kept its records, so the records can hold more than the subscription announced.
@@ -47,4 +49,4 @@ It can also remove records, on request: an agent's messages, interrupts and chec
 
 ## PostgreSQL
 
-`harness-journal-postgres` implements `Journal` only. One agent's records can be followed with `load_from`. It has no ordered read across agents yet, so a consumer cannot follow all of them: appends for different agents commit in any order, whatever their sequences, and a reader that goes by sequence misses records.
+`harness-journal-postgres` implements `Journal` only. One agent's records can be followed with `load_from`, and read from the end with `load_back`. It has no ordered read across agents yet, so a consumer cannot follow all of them: appends for different agents commit in any order, whatever their sequences, and a reader that goes by sequence misses records.

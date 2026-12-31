@@ -92,10 +92,12 @@ async fn a_stream_holds_no_connection_and_ends_where_the_agent_was() {
     journal.append(&numbers(100..300)).await.unwrap();
     let mut whole = journal.load(agent);
     let mut resume = journal.load_resume(agent);
+    let mut back = journal.load_back(agent, None);
     whole.next().await.unwrap().unwrap();
+    back.next().await.unwrap().unwrap();
     let first = resume.next().await.unwrap().unwrap();
     assert!(matches!(*first.event, Event::ContextCheckpoint(_)));
-    // Neither stream sees these, the checkpoint included.
+    // No stream sees these, the checkpoint included.
     journal.append(&[checkpoint(agent)]).await.unwrap();
     journal.append(&numbers(300..400)).await.unwrap();
     let data = |record: Record| record.event.to_json().unwrap();
@@ -104,12 +106,13 @@ async fn a_stream_holds_no_connection_and_ends_where_the_agent_was() {
         numbers(100..300).iter().map(|event| event.to_json().unwrap()).collect();
     assert_eq!(rest, expected);
     assert_eq!(whole.try_collect::<Vec<_>>().await.unwrap().len(), 300);
+    assert_eq!(back.try_collect::<Vec<_>>().await.unwrap().len(), 300);
     let resume: Vec<Record> = journal.load_resume(agent).try_collect().await.unwrap();
     assert_eq!(resume.len(), 101, "a new one starts at the newest checkpoint");
 }
 
-/// The reads of the newest checkpoint and of the records after it, or of the records from a
-/// sequence on, among many of other agents and many before them.
+/// The reads of the newest checkpoint and of the records after it, of the records from a sequence
+/// on, or of the newest ones, among many of other agents and many before them.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: mise run postgres"]
 async fn the_end_of_an_agent_is_read_without_what_precedes_it() {
@@ -129,18 +132,20 @@ async fn the_end_of_an_agent_is_read_without_what_precedes_it() {
     let read = "SELECT (SELECT sum(seq_tup_read + idx_tup_fetch) FROM pg_stat_user_tables
             WHERE schemaname = '{s}')::bigint
         + (SELECT sum(idx_tup_read) FROM pg_stat_user_indexes WHERE schemaname = '{s}')::bigint";
-    for resume in [true, false] {
+    // The newest ones are read a page of 64 at a time.
+    for (what, most) in [("load_resume", 30), ("load_from", 30), ("load_back", 200)] {
         let before: i64 = db.get(read).await;
         let pool = pool_of(db.options(), 1);
         let journal = PostgresJournal::open(pool.clone(), &db.schema, PATIENT).await.unwrap();
-        let records = match resume {
-            true => journal.load_resume(agent),
-            false => journal.load_from(agent, checkpoint),
+        let records = match what {
+            "load_resume" => journal.load_resume(agent),
+            "load_from" => journal.load_from(agent, checkpoint),
+            _ => journal.load_back(agent, None).take(3).boxed(),
         };
         assert_eq!(records.try_collect::<Vec<Record>>().await.unwrap().len(), 3);
         db.close(pool).await;
         let read = db.get::<i64>(read).await - before;
-        assert!(read < 30, "it read {read}; a resume: {resume}");
+        assert!(read < most, "{what} read {read}");
     }
 }
 

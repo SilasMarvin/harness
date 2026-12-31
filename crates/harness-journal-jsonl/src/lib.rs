@@ -23,10 +23,9 @@
 //! # Opening
 //!
 //! Opening reads the file once to recover the next sequence number and an index of each agent's
-//! records, so [`Journal::load`] reads only that agent's lines, and
-//! [`Journal::load_from`] only those it yields. It never changes a file that
-//! exists. What an append that never returned left at the end is ignored, and the next append
-//! removes it.
+//! records, so [`Journal::load`] reads only that agent's lines, and [`Journal::load_from`] and
+//! [`Journal::load_back`] only those they yield. It never changes a file that exists. What an
+//! append that never returned left at the end is ignored, and the next append removes it.
 //!
 //! Only damage a crash can leave is ignored: a last append cut short, or holding a hole that reads
 //! as zeros. A file that is not a journal, a line that is not a record, and damage that a later
@@ -204,6 +203,33 @@ impl Journal for JsonlJournal {
         agent: AgentId,
         from_seq: u64,
     ) -> BoxStream<'static, Result<Record, Error>> {
+        self.records(agent, move |lines| {
+            let first = lines.partition_point(|line| line.seq < from_seq);
+            lines[first..].to_vec()
+        })
+    }
+
+    fn load_back(
+        &self,
+        agent: AgentId,
+        before: Option<u64>,
+    ) -> BoxStream<'static, Result<Record, Error>> {
+        self.records(agent, move |lines| {
+            let below = |line: &Line| before.is_none_or(|before| line.seq < before);
+            let end = lines.partition_point(below);
+            lines[..end].iter().rev().copied().collect()
+        })
+    }
+}
+
+impl JsonlJournal {
+    /// The records of the lines `choose` returns, given those of `agent` when the stream is first
+    /// read.
+    fn records(
+        &self,
+        agent: AgentId,
+        choose: impl FnOnce(&[Line]) -> Vec<Line> + Send + 'static,
+    ) -> BoxStream<'static, Result<Record, Error>> {
         let path = self.path.clone();
         let state = Arc::downgrade(&self.state);
         Box::pin(async_stream::try_stream! {
@@ -211,8 +237,7 @@ impl Journal for JsonlJournal {
                 let state = open_state(&state, &path)?;
                 let state = state.lock().await;
                 let lines = state.lines.get(&agent).map_or(&[][..], Vec::as_slice);
-                let first = lines.partition_point(|line| line.seq < from_seq);
-                (state.storage.clone(), lines[first..].to_vec())
+                (state.storage.clone(), choose(lines))
             };
             for page in pages(&lines) {
                 let (storage, page, file) = (storage.clone(), page.to_vec(), path.clone());
