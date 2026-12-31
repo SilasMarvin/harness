@@ -67,7 +67,7 @@ pub trait Journal: Send + Sync {
     /// durable events only (see [`Event::is_durable`]); an implementation may fail with
     /// [`Error::Journal`] for any other. Every event it accepts must load again:
     /// [`Event::to_json`] refuses the ones that would not. Once it returns `Ok`, `load`,
-    /// `load_from` and `load_resume` include the events.
+    /// `load_from`, `load_back` and `load_resume` include the events.
     ///
     /// The events are kept together or not at all: whatever stops an append, a failure, a crash
     /// or its future being dropped, the journal then holds all of `events` or none of them. An
@@ -96,8 +96,8 @@ pub trait Journal: Send + Sync {
     /// Every record of `agent`, in sequence order.
     fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>>;
 
-    /// The records [`load`](Self::load) yields that have a sequence of at least `from_seq`: those
-    /// of `agent` committed when the stream is first read, in sequence order.
+    /// The records [`load`](Self::load) yields that have a sequence of at least `from_seq`, in
+    /// sequence order, from one committed state of the journal, no older than the call.
     ///
     /// It is for a reader that follows one agent. An agent's records are committed in the order of
     /// their sequences, so a reader that goes on from one past the last it read misses none, but
@@ -111,6 +111,31 @@ pub trait Journal: Send + Sync {
         use futures::TryStreamExt;
         let records = self.load(agent);
         Box::pin(records.try_filter(move |record| std::future::ready(record.seq >= from_seq)))
+    }
+
+    /// The records [`load`](Self::load) yields that have a sequence below `before`, or all of them
+    /// for `None`, newest first, from one committed state of the journal, no older than the call:
+    /// an append made while the stream is read does not show up in it.
+    ///
+    /// It is for a reader that shows the end of an agent's history, and earlier parts on request:
+    /// it drops the stream when it has enough, and goes on below the last sequence it read. The
+    /// default reads every record of `agent` before it yields one; a backend that can start at the
+    /// end should override it, and fetch records as the stream is read.
+    fn load_back(
+        &self,
+        agent: AgentId,
+        before: Option<u64>,
+    ) -> BoxStream<'static, Result<Record, Error>> {
+        use futures::TryStreamExt;
+        let records = self.load(agent);
+        Box::pin(async_stream::try_stream! {
+            let mut records: Vec<Record> = records.try_collect().await?;
+            while let Some(record) = records.pop() {
+                if before.is_none_or(|before| record.seq < before) {
+                    yield record;
+                }
+            }
+        })
     }
 
     /// The records a resume of `agent` reads: its newest context checkpoint, whatever its

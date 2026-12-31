@@ -38,6 +38,7 @@ pub(crate) struct Reader {
 struct Sql {
     span: Arc<str>,
     records: Arc<str>,
+    back: Arc<str>,
     agents: Arc<str>,
 }
 
@@ -61,9 +62,18 @@ impl Sql {
                 FROM {agents} WHERE agent = $1"
             )
             .into(),
+            // With `agent = $1` the planner may walk the primary key past the records of every
+            // other agent. Only the index on (agent, seq) has this order.
             records: format!(
                 "SELECT seq, ts_millis, event FROM {records}
-                WHERE agent = $1 AND seq >= $2 AND seq <= $3 ORDER BY seq LIMIT $4"
+                WHERE (agent, seq) >= ($1, $2) AND (agent, seq) <= ($1, $3)
+                ORDER BY agent, seq LIMIT $4"
+            )
+            .into(),
+            back: format!(
+                "SELECT seq, ts_millis, event FROM {records}
+                WHERE (agent, seq) <= ($1, $2) AND agent >= $1
+                ORDER BY agent DESC, seq DESC LIMIT $3"
             )
             .into(),
             agents: format!(
@@ -119,6 +129,40 @@ impl Reader {
                 for record in decode(page).await? {
                     yield record?;
                 }
+            }
+        })
+    }
+
+    /// The records of `agent` below `before`, or all, newest first.
+    ///
+    /// The first page holds its newest when the stream is first read, so the pages after it hold
+    /// one committed state with it, as those of [`records`](Self::records) do.
+    pub(crate) fn back(
+        self,
+        agent: AgentId,
+        before: Option<u64>,
+    ) -> BoxStream<'static, Result<Record, Error>> {
+        Box::pin(async_stream::try_stream! {
+            let agent = uuid(agent);
+            // No record has a sequence past the column's largest.
+            let before = before.and_then(|before| i64::try_from(before).ok());
+            let mut last = before.map_or(i64::MAX, |before| before - 1);
+            loop {
+                let page: Vec<(i64, i64, String)> = self
+                    .fetch(|| {
+                        sqlx::query_as(AssertSqlSafe(self.sql.back.clone()))
+                            .bind(agent)
+                            .bind(last)
+                            .bind(RECORDS as i64)
+                    })
+                    .await?;
+                // Fewer than a page are the first ones.
+                let next = page.get(RECORDS - 1).map(|(seq, ..)| seq - 1);
+                for record in decode(page).await? {
+                    yield record?;
+                }
+                let Some(next) = next else { break };
+                last = next;
             }
         })
     }

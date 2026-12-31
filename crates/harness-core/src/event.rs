@@ -341,8 +341,9 @@ pub struct ModelCallCompleted {
     /// The model call, numbered from 1 in each run of the agent, so journaled calls of different
     /// runs can share a number.
     pub call: u64,
-    /// For a [`Session::call`](crate::Session::call), the turn it attempts: one more than
-    /// [`Cx::turn`](crate::Cx::turn). `None` for a [`Session::sample`](crate::Session::sample).
+    /// For a [`Session::call`](crate::Session::call), the turn its reply made: the assistant
+    /// messages appended over the agent's life, that reply included. `None` for a
+    /// [`Session::sample`](crate::Session::sample).
     pub turn: Option<u32>,
     /// The attempt that made the reply, as in [`ModelAttemptStarted`]. `None` if none of the
     /// call's did, as when a middleware answered from a cache, and in journals written before it

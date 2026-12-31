@@ -92,10 +92,12 @@ async fn a_stream_holds_no_connection_and_ends_where_the_agent_was() {
     journal.append(&numbers(100..300)).await.unwrap();
     let mut whole = journal.load(agent);
     let mut resume = journal.load_resume(agent);
+    let mut back = journal.load_back(agent, None);
     whole.next().await.unwrap().unwrap();
+    back.next().await.unwrap().unwrap();
     let first = resume.next().await.unwrap().unwrap();
     assert!(matches!(*first.event, Event::ContextCheckpoint(_)));
-    // Neither stream sees these, the checkpoint included.
+    // No stream sees these, the checkpoint included.
     journal.append(&[checkpoint(agent)]).await.unwrap();
     journal.append(&numbers(300..400)).await.unwrap();
     let data = |record: Record| record.event.to_json().unwrap();
@@ -104,43 +106,51 @@ async fn a_stream_holds_no_connection_and_ends_where_the_agent_was() {
         numbers(100..300).iter().map(|event| event.to_json().unwrap()).collect();
     assert_eq!(rest, expected);
     assert_eq!(whole.try_collect::<Vec<_>>().await.unwrap().len(), 300);
+    assert_eq!(back.try_collect::<Vec<_>>().await.unwrap().len(), 300);
     let resume: Vec<Record> = journal.load_resume(agent).try_collect().await.unwrap();
     assert_eq!(resume.len(), 101, "a new one starts at the newest checkpoint");
 }
 
-/// The reads of the newest checkpoint and of the records after it, or of the records from a
-/// sequence on, among many of other agents and many before them.
+/// A read of a few of an agent's records among many, whether those of other agents were appended
+/// before the agent's or after.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: mise run postgres"]
-async fn the_end_of_an_agent_is_read_without_what_precedes_it() {
+async fn an_agent_is_read_without_the_records_around_what_is_read() {
     let db = Db::new().await;
     let pool = pool_of(db.options(), 1);
     let journal = PostgresJournal::open(pool.clone(), &db.schema, PATIENT).await.unwrap();
-    let agent = AgentId::new();
-    for agent in [agent, AgentId::new(), AgentId::new()] {
+    let (first, last) = (AgentId::new(), AgentId::new());
+    for agent in [first, AgentId::new(), last] {
         journal.append(&[checkpoint(agent)]).await.unwrap();
         journal.append(&(0..3000).map(|n| note(agent, n)).collect::<Vec<_>>()).await.unwrap();
         journal.append(&[checkpoint(agent), note(agent, 1), note(agent, 2)]).await.unwrap();
     }
     db.run("ANALYZE {s}.harness_records").await;
-    let checkpoint = journal.load_resume(agent).try_next().await.unwrap().unwrap().seq;
+    let checkpoint = journal.load_resume(first).try_next().await.unwrap().unwrap().seq;
     db.close(pool).await;
     // Rows and index entries read, which a server process counts by the time it ends.
     let read = "SELECT (SELECT sum(seq_tup_read + idx_tup_fetch) FROM pg_stat_user_tables
             WHERE schemaname = '{s}')::bigint
         + (SELECT sum(idx_tup_read) FROM pg_stat_user_indexes WHERE schemaname = '{s}')::bigint";
-    for resume in [true, false] {
+    let reads = ["load_resume", "load_from", "load", "load_back"];
+    for (what, agent) in reads.iter().flat_map(|what| [(*what, first), (*what, last)]) {
         let before: i64 = db.get(read).await;
         let pool = pool_of(db.options(), 1);
         let journal = PostgresJournal::open(pool.clone(), &db.schema, PATIENT).await.unwrap();
-        let records = match resume {
-            true => journal.load_resume(agent),
-            false => journal.load_from(agent, checkpoint),
+        let records = match what {
+            "load_resume" => journal.load_resume(agent),
+            "load_from" if agent == first => journal.load_from(agent, checkpoint),
+            "load_from" => journal.load_from(agent, checkpoint).take(3).boxed(),
+            "load" => journal.load(agent).take(3).boxed(),
+            _ => journal.load_back(agent, None).take(3).boxed(),
         };
         assert_eq!(records.try_collect::<Vec<Record>>().await.unwrap().len(), 3);
         db.close(pool).await;
         let read = db.get::<i64>(read).await - before;
-        assert!(read < 30, "it read {read}; a resume: {resume}");
+        // The last three records, or a page of 64.
+        let most = if what == "load_resume" { 30 } else { 200 };
+        let which = if agent == first { "first" } else { "last" };
+        assert!(read < most, "{what} of the {which} agent read {read}");
     }
 }
 

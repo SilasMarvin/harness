@@ -900,6 +900,38 @@ impl Journal for SqliteJournal {
         self.records(from_seq, Some(agent))
     }
 
+    fn load_back(
+        &self,
+        agent: AgentId,
+        before: Option<u64>,
+    ) -> BoxStream<'static, Result<Record, Error>> {
+        let (inner, path) = (self.inner.clone(), self.owners.path.clone());
+        Box::pin(async_stream::try_stream! {
+            // No record has a sequence past the column's largest.
+            let before = before.and_then(|before| i64::try_from(before).ok());
+            let mut last = before.map_or(i64::MAX, |before| before - 1);
+            loop {
+                // An append made after the first page is above every page that follows.
+                let page = run(inner.clone(), move |_, db| {
+                    rows(
+                        db,
+                        "SELECT seq, ts_millis, event FROM harness_records
+                        WHERE agent = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT ?3",
+                        params![agent.to_string(), last, PAGE],
+                    )
+                })
+                .await?;
+                // Fewer than a page are the first ones.
+                let next = page.get(PAGE - 1).map(|row| row.seq as i64 - 1);
+                for record in decode(page, &path).await? {
+                    yield record?;
+                }
+                let Some(next) = next else { break };
+                last = next;
+            }
+        })
+    }
+
     fn load_resume(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>> {
         let (inner, path) = (self.inner.clone(), self.owners.path.clone());
         Box::pin(async_stream::try_stream! {
