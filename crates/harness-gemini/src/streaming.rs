@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use crate::Gemini;
 use crate::error::ApiError;
+use crate::error::ended;
 use crate::error::in_stream;
 
 #[derive(Default)]
@@ -82,6 +83,8 @@ struct Metadata {
 struct Interaction {
     status: String,
     usage: Option<Usage>,
+    /// Why it ended as it did.
+    errors: Option<Vec<Value>>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -134,7 +137,9 @@ impl harness_provider_http::Reply for Reply {
             }
             Event::Completed { interaction } => {
                 self.usage = interaction.usage.or(self.usage);
-                return self.finish(interaction.status).map(Some);
+                return self
+                    .finish(interaction.status, &interaction.errors.unwrap_or_default())
+                    .map(Some);
             }
             Event::Error { error } if ApiError::new(&error).is_blocked() => {
                 return Ok(Some(self.cut_short(StopReason::Refusal)));
@@ -181,15 +186,18 @@ impl Reply {
         }
     }
 
-    /// The reply of an interaction that ended with `status`.
-    fn finish(&mut self, status: String) -> Result<ProviderEvent, ProviderError> {
+    /// The reply of an interaction that ended with `status`, for the reasons in `errors`.
+    fn finish(&mut self, status: String, errors: &[Value]) -> Result<ProviderEvent, ProviderError> {
         let calls = self.steps.iter().any(|step| matches!(step.body, Body::Call { .. }));
         let stop = match status.as_str() {
             "completed" if !calls => StopReason::EndTurn,
             "completed" | "requires_action" => StopReason::ToolUse,
             "incomplete" => return Ok(self.cut_short(StopReason::MaxTokens)),
             "failed" | "cancelled" => {
-                return Err(ProviderError::stream(format!("the interaction ended as `{status}`")));
+                if errors.iter().any(|error| ApiError::new(error).is_blocked()) {
+                    return Ok(self.cut_short(StopReason::Refusal));
+                }
+                return Err(ended(&status, errors));
             }
             "budget_exceeded" => {
                 return Err(ProviderError::new(

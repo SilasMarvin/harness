@@ -109,8 +109,9 @@ const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 /// with [`Refusal`](StopReason::Refusal), holding the text until then. A reply that hit a stop
 /// sequence reports [`EndTurn`](StopReason::EndTurn), since the API does not tell the two apart. A
 /// response that ends before the API's `interaction.completed` event fails the call with a
-/// retryable error, and output the provider has no block for, such as images or citations, as
-/// unsupported.
+/// retryable error, and so does an interaction that the API gives up on, as when the model writes a
+/// call that cannot be parsed. Output the provider has no block for, such as images or citations,
+/// fails the call as unsupported.
 ///
 /// [`Usage`] counts thoughts as output. The API does not report the tokens it writes to its cache.
 ///

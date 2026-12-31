@@ -17,7 +17,8 @@ impl ApiError {
         Self { code: field("code"), message: field("message") }
     }
 
-    /// `None` for a code the API's documentation does not list.
+    /// `None` for a code that the API's documentation does not list, and that is not the name of an
+    /// HTTP status it uses in place of one.
     pub(crate) fn kind(&self) -> Option<ProviderErrorKind> {
         // The API gives neither of these a code of its own.
         if self.message.starts_with("The input token count exceeds the maximum") {
@@ -34,13 +35,17 @@ impl ApiError {
             // Each lasts until a day has passed or someone pays.
             "quota_exceeded" | "payment_required" => ProviderErrorKind::Other,
             "service_unavailable" => ProviderErrorKind::Overloaded,
-            "api_error" | "aborted" | "deadline_exceeded" | "gateway_timeout" => {
-                ProviderErrorKind::Server
-            }
-            // The model wrote a call that cannot be read. It may not the next time.
+            "api_error"
+            | "aborted"
+            | "deadline_exceeded"
+            | "internal_server_error"
+            | "bad_gateway"
+            | "gateway_timeout" => ProviderErrorKind::Server,
+            // The model wrote what the API cannot read or take. It may not the next time.
             "malformed_function_call"
             | "malformed_tool_call"
             | "unexpected_tool_call"
+            | "missing_thought_signature"
             | "too_many_tool_calls" => ProviderErrorKind::Server,
             "authentication" | "permission_denied" => ProviderErrorKind::Auth,
             "invalid_request"
@@ -49,7 +54,6 @@ impl ApiError {
             | "parameter_unknown"
             | "not_found"
             | "model_not_found"
-            | "missing_thought_signature"
             | "unimplemented" => ProviderErrorKind::InvalidRequest,
             _ => return None,
         })
@@ -97,4 +101,22 @@ pub(crate) fn in_stream(error: &Value) -> ProviderError {
     let sent = ApiError::new(error);
     let kind = sent.kind().unwrap_or(ProviderErrorKind::Stream);
     sent.name(ProviderError::new(kind, "in-stream error")).with_detail(&error.to_string())
+}
+
+/// The error of an interaction that ended with `status`, `failed` or `cancelled`, for the reasons
+/// in `errors`, of which the first that has a known meaning counts.
+pub(crate) fn ended(status: &str, errors: &[Value]) -> ProviderError {
+    let sent: Vec<_> = errors.iter().map(ApiError::new).collect();
+    let known = sent.iter().find(|error| error.kind().is_some());
+    let kind = known.and_then(ApiError::kind).unwrap_or(match status {
+        // The server gave up on a request it had taken, and its documentation says to retry.
+        "failed" => ProviderErrorKind::Server,
+        // Someone stopped it, who does not want it to start again.
+        _ => ProviderErrorKind::Stream,
+    });
+    let error = ProviderError::new(kind, format!("the interaction ended as `{status}`"));
+    match known.or(sent.first()) {
+        Some(sent) => sent.name(error).with_detail(&Value::from(errors).to_string()),
+        None => error,
+    }
 }
