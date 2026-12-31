@@ -23,7 +23,8 @@ mise run prove    # translate harness-kernel to Lean and check the proofs about 
 
 ## Gates
 
-CI runs `mise run ci`; run it before you push. Its code mode tests need `tsc` on the `PATH`.
+CI runs `mise run ci` on every pull request; run it before you push. Its code mode tests need `tsc`
+on the `PATH`.
 
 Every behaviour change comes with a test that fails without it. Tests run offline: use
 `harness-testing`'s scripted provider or a local mock server, never a real API. Doctests are the
@@ -69,7 +70,8 @@ reason for each.
 `crates/harness-codemode/guest.wasm` is built from [`guest`](crates/harness-codemode/guest), a
 workspace of its own. After changing the guest, rebuild it with `mise run build-guest`, which
 fetches the Clang it needs. The checked-in build comes from x86_64 Linux; other hosts produce
-different bytes, so CI's `guest` job rebuilds it and commits the result when it changes.
+different bytes, so CI's `guest` job rebuilds it and fails if the result differs. Dispatched by hand
+on a branch, it commits the result there instead.
 
 ## License
 
