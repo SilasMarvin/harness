@@ -184,6 +184,13 @@ impl<'de> Deserialize<'de> for Block {
     }
 }
 
+/// Take field `name` out of `data`. The others keep their order, if serde_json keeps one.
+pub(crate) fn take_field(data: &mut Map<String, Value>, name: &str) -> Option<Value> {
+    let value = data.get_mut(name)?.take();
+    data.retain(|key, _| key != name);
+    Some(value)
+}
+
 /// The `type` tag of a block and its other fields.
 fn tagged<'de, D: Deserializer<'de>>(de: D) -> Result<(String, Map<String, Value>), D::Error> {
     let mut data = match Value::deserialize(de)? {
@@ -192,7 +199,7 @@ fn tagged<'de, D: Deserializer<'de>>(de: D) -> Result<(String, Map<String, Value
             return Err(D::Error::custom(format!("a block must be a JSON object, got: {other}")));
         }
     };
-    match data.shift_remove("type") {
+    match take_field(&mut data, "type") {
         Some(Value::String(tag)) => Ok((tag, data)),
         Some(other) => Err(D::Error::custom(format!("block tag must be a string, got: {other}"))),
         None => Err(D::Error::custom("block has no `type` tag")),

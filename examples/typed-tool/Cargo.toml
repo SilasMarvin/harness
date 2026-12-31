@@ -12,7 +12,7 @@ name = "typed-tool"
 path = "src/main.rs"
 
 [dependencies]
-harness-core        = { workspace = true }
+harness-core        = { workspace = true, features = ["preserve_order"] }
 harness-middleware  = { workspace = true }
 harness-policies    = { workspace = true }
 harness-anthropic   = { workspace = true }

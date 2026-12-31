@@ -488,6 +488,7 @@ fn last_tool_result(provider: &ScriptedProvider) -> (String, bool) {
 }
 
 #[test]
+#[cfg(feature = "preserve_order")]
 fn unknown_event_fallback() {
     // A journal line whose event tag is not registered loads as `UnknownEvent { tag, data }`.
     let agent = AgentId::new();

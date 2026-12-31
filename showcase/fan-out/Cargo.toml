@@ -8,7 +8,7 @@ publish = false
 description = "A lead agent fans every message out to N sub-agents and answers from their replies."
 
 [dependencies]
-harness-core       = { workspace = true }
+harness-core       = { workspace = true, features = ["preserve_order"] }
 harness-middleware = { workspace = true }
 harness-policies   = { workspace = true }
 harness-tools      = { workspace = true }

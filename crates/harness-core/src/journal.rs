@@ -434,6 +434,7 @@ mod tests {
     use crate::event::MessageAppended;
 
     #[test]
+    #[cfg(feature = "preserve_order")]
     fn unregistered_tag_loads_as_unknown_and_saves_back_unchanged() {
         let agent = AgentId::new();
         let event = json!({"event": "gone_event", "agent": agent, "x": {"nested": [1, 2]}});

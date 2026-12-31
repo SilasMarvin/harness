@@ -8,7 +8,7 @@ publish = false
 description = "A coding agent whose every write is checked against a plan by a judge; changes outside the plan need a human-approved amendment."
 
 [dependencies]
-harness-core       = { workspace = true }
+harness-core       = { workspace = true, features = ["preserve_order"] }
 harness-middleware = { workspace = true }
 harness-policies   = { workspace = true }
 harness-tools      = { workspace = true }

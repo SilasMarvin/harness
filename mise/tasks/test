@@ -12,4 +12,18 @@ cargo test --workspace --all-targets
 echo "==> cargo test --workspace --doc" >&2
 cargo test --workspace --doc
 
+echo "==> cargo test -p harness-core --no-default-features --all-targets" >&2
+cargo test -p harness-core --no-default-features --all-targets
+
+# A program that leaves out the default features of harness-core has them left out in every crate.
+echo "==> no library crate turns on serde_json's preserve_order" >&2
+crates=()
+for manifest in crates/*/Cargo.toml; do
+  crates+=(-p "$(basename "$(dirname "${manifest}")")")
+done
+features="$(cargo tree -e normal,features --no-default-features "${crates[@]}" -i serde_json)"
+if grep preserve_order <<<"${features}"; then
+  exit 1
+fi
+
 echo "==> all tests passed" >&2

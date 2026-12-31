@@ -25,6 +25,7 @@ use serde_json::Map;
 use serde_json::Value;
 
 use crate::after::After;
+use crate::content::take_field;
 use crate::error::Error;
 use crate::error::Result;
 use crate::event::AgentFinished;
@@ -208,7 +209,7 @@ impl<'de> Deserialize<'de> for Event {
                 )));
             }
         };
-        let tag = match data.shift_remove("event") {
+        let tag = match take_field(&mut data, "event") {
             Some(Value::String(tag)) => tag,
             Some(other) => {
                 return Err(D::Error::custom(format!("event tag must be a string, got: {other}")));

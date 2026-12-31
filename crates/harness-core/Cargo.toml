@@ -10,6 +10,14 @@ readme = "README.md"
 keywords = ["llm", "agent", "ai", "runtime", "async"]
 categories = ["asynchronous", "development-tools"]
 
+[features]
+default = ["preserve_order"]
+# Keep the keys of JSON objects in the order they were written in: a tool's schema lists its fields
+# as its Rust struct does, and a model sees its own calls as it wrote them. Without it they are in
+# alphabetical order. It holds for every `serde_json::Map` of the program that is built, which may
+# not want that; nothing in this library but those orders depends on it.
+preserve_order = ["serde_json/preserve_order"]
+
 [dependencies]
 harness-kernel = { workspace = true }
 tokio        = { workspace = true, features = ["macros", "rt", "sync", "time"] }
@@ -19,7 +27,7 @@ async-trait  = { workspace = true }
 async-stream = { workspace = true }
 base64       = { workspace = true }
 serde        = { workspace = true }
-serde_json   = { workspace = true, features = ["float_roundtrip", "preserve_order", "unbounded_depth"] }
+serde_json   = { workspace = true, features = ["float_roundtrip", "unbounded_depth"] }
 schemars     = { workspace = true }
 thiserror    = { workspace = true }
 uuid         = { workspace = true }

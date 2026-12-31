@@ -1,6 +1,7 @@
 //! The JSON of messages and events is a journal's format: what an earlier build wrote loads and
 //! saves back byte for byte. The fixtures hold every built-in block, custom blocks, unknown tags,
 //! and all of them nested in tool results.
+#![cfg(feature = "preserve_order")]
 
 use harness_core::Block;
 use harness_core::Custom;
