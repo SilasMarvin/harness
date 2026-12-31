@@ -170,8 +170,10 @@ async fn schema_validation_checks_an_image_as_its_json() {
             _input: Value,
             _cx: Cx,
         ) -> harness_core::Result<ToolValue, ToolError> {
-            let image =
-                harness_core::Image { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() };
+            let image = harness_core::Image::new(harness_core::Source::Inline {
+                media_type: "image/png".into(),
+                data: "iVBORw0KGgo=".into(),
+            });
             Ok(image.into())
         }
     }

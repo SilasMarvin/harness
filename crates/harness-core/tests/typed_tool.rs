@@ -207,7 +207,8 @@ async fn outputs_become_values_and_values_content() {
     assert!(matches!(&value, ToolValue::Json(number) if number == &json!(42)));
     assert_eq!(value.into_content()[0].as_json().unwrap().value, json!(42));
 
-    let image = Image { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() };
+    let image =
+        Image::new(Source::Inline { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() });
     let value = value_of(image.clone()).await.unwrap();
     let ToolValue::Block(block) = &value else { panic!("an image is a block") };
     assert_eq!(block.as_image(), Some(&image));
@@ -282,7 +283,10 @@ impl Tool for Shows {
         "Fail, showing what went wrong."
     }
     async fn call(&self, _input: Nothing, _cx: Cx) -> Result<String, ToolError> {
-        let image = Image { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() };
+        let image = Image::new(Source::Inline {
+            media_type: "image/png".into(),
+            data: "iVBORw0KGgo=".into(),
+        });
         Err(ToolError::Failed(ToolValue::Parts(vec![Part::text("it broke"), image.into()])))
     }
 }
@@ -398,7 +402,8 @@ fn a_block_is_shown_as_itself_and_given_to_programs_serialized() {
     assert_eq!(value.to_string(), "hi");
     let json = ToolValue::Block(Block::Json(Json { value: json!({"a": 1}) }));
     assert_eq!(json.to_string(), ToolValue::Json(json!({"a": 1})).to_string());
-    let png = Image { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() };
+    let png =
+        Image::new(Source::Inline { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() });
     let image = ToolValue::from(png.clone());
     assert_eq!(
         image.to_json(),

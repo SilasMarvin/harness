@@ -35,12 +35,12 @@
 //! Several journals, in this process or others, may append to one file, as long as each agent
 //! runs in one runtime at a time. A journal that appends an agent's `AgentSpawned` holds that
 //! agent until it appends the agent's `AgentFinished` or is dropped, so a second runtime spawning,
-//! resuming or finishing the agent meanwhile fails. An `AgentFinished` is the last thing a runtime
-//! writes for an agent, so a journal no longer holds the agent after an append with one that
-//! failed either: this journal can spawn, resume or finish the agent at once, and others can once
-//! this one has committed anything. An `AgentFinished` for an agent whose last
-//! record is already its `AgentFinished` fails too, so an agent finishes once however many runtimes
-//! close it out.
+//! resuming or finishing the agent meanwhile fails with [`Error::HeldElsewhere`]. An
+//! `AgentFinished` is the last thing a runtime writes for an agent, so a journal no longer holds
+//! the agent after an append with one that failed either: this journal can spawn, resume or finish
+//! the agent at once, and others can once this one has committed anything. An `AgentFinished` for
+//! an agent whose last record is already its `AgentFinished` fails too, so an agent finishes once
+//! however many runtimes close it out.
 //!
 //! A new agent's `AgentSpawned` fails with [`Error::AlreadyJournaled`] when the database already
 //! holds a record of that agent. A resume's fails with [`Error::StaleResume`] when the agent has a
@@ -342,10 +342,7 @@ impl Owners {
                         .map_err(error)?;
                 }
                 Some(owner) if self.alive(&owner)? => {
-                    return Err(error(format!(
-                        "{}: agent {agent} is running in another runtime",
-                        self.path.display()
-                    )));
+                    return Err(Error::HeldElsewhere(*agent));
                 }
                 _ => match last_event(tx, *agent)?.as_deref() {
                     None => {
@@ -383,11 +380,14 @@ impl Owners {
             .optional()
             .map_err(error)?;
         let Some(owner) = owner else { return Ok(()) };
-        if self.held().as_deref() == Some(owner.as_str()) || self.alive(&owner)? {
+        if self.held().as_deref() == Some(owner.as_str()) {
             return Err(error(format!(
-                "{}: agent {agent} is still running, in this process or another",
+                "{}: agent {agent} is still running through this journal",
                 self.path.display()
             )));
+        }
+        if self.alive(&owner)? {
+            return Err(Error::HeldElsewhere(agent));
         }
         tx.execute("DELETE FROM harness_running WHERE owner = ?1", [owner]).map_err(error)?;
         Ok(())
@@ -640,10 +640,10 @@ impl SqliteJournal {
     /// `load` is empty, `agents` omits it, and resuming or abandoning it fails with
     /// [`Error::NotJournaled`]. Its sub-agents are separate agents and are not removed.
     ///
-    /// Fails with [`Error::NotJournaled`] when the journal holds nothing for `agent`, and with
-    /// [`Error::Journal`] while a live journal, this one included, holds the agent (it is running)
-    /// or while it is open (its last record is not its `AgentFinished`; abandon an orphan with
-    /// `Harness::abandon` first).
+    /// Fails with [`Error::NotJournaled`] when the journal holds nothing for `agent`, with
+    /// [`Error::HeldElsewhere`] while another live journal holds the agent (it is running), and
+    /// with [`Error::Journal`] while this one does or while it is open (its last record is not
+    /// its `AgentFinished`; abandon an orphan with `Harness::abandon` first).
     pub async fn remove_agent(&self, agent: AgentId) -> Result<u64, Error> {
         let owners = self.owners.clone();
         run(self.inner.clone(), move |_, db| {
@@ -866,9 +866,8 @@ impl Journal for SqliteJournal {
     /// See the [crate docs](crate#what-an-append-guarantees) for what this guarantees.
     ///
     /// Fails with [`Error::Journal`], appending nothing, for an event that is not durable, that
-    /// belongs to no agent, or that [`Event::to_json`] refuses, for an `AgentSpawned` or
-    /// `AgentFinished` of an agent another journal holds, and once the largest sequence number is
-    /// taken.
+    /// belongs to no agent, or that [`Event::to_json`] refuses, and once the largest sequence
+    /// number is taken.
     async fn append(&self, events: &[Arc<Event>]) -> Result<(), Error> {
         if events.is_empty() {
             return Ok(());

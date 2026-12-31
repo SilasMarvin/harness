@@ -595,8 +595,10 @@ async fn an_agent_does_not_finish_as_shut_down_when_another_harness_was() {
 }
 
 /// The errors with which an agent learns that it was stopped, or that it cannot go on.
-fn endings() -> [Error; 4] {
-    [Error::ShutDown, Error::Cancelled, Error::Interrupted, Error::Journal("another's".into())]
+fn endings() -> [Error; 5] {
+    let journal = Error::Journal("another's".into());
+    let held = Error::HeldElsewhere(AgentId::new());
+    [Error::ShutDown, Error::Cancelled, Error::Interrupted, journal, held]
 }
 
 /// The agent and its harness run on, so whoever such an error came from, it was not this agent.

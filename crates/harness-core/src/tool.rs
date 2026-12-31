@@ -13,8 +13,10 @@ use serde_json::Value;
 
 use crate::content::Block;
 use crate::content::Content;
+use crate::content::Document;
 use crate::content::Image;
 use crate::content::Json;
+use crate::content::Source;
 use crate::content::ToolUse;
 use crate::content::render_text;
 use crate::cx::Cx;
@@ -218,8 +220,8 @@ pub enum ToolValue {
     /// becomes a JSON block, which providers send to the model as compact JSON text. A program
     /// receives the value unchanged.
     Json(Value),
-    /// A content block, such as an [`Image`], shown to the model as it is. A program receives
-    /// its serialized form, such as `{"type": "image", "media_type", "data"}`.
+    /// A content block, such as an [`Image`] or a [`Document`], shown to the model as it is. A
+    /// program receives its serialized form, such as `{"type": "image", "media_type", "data"}`.
     Block(Block),
     /// Several parts, shown to the model in order. A program receives them as an array.
     Parts(Vec<Part>),
@@ -308,6 +310,18 @@ impl From<Image> for ToolValue {
     }
 }
 
+impl From<Document> for ToolValue {
+    fn from(document: Document) -> Self {
+        ToolValue::Block(document.into())
+    }
+}
+
+impl From<Document> for Part {
+    fn from(document: Document) -> Self {
+        Part::Block(document.into())
+    }
+}
+
 impl From<Image> for Part {
     fn from(image: Image) -> Self {
         Part::Block(image.into())
@@ -317,7 +331,7 @@ impl From<Image> for Part {
 /// What a [`Tool`] returns: its JSON Schema, and how it becomes a [`ToolValue`].
 ///
 /// Any `Serialize + JsonSchema` type is an output, becoming [`ToolValue::Json`]; a string is
-/// shown to the model as text, and anything else as JSON. An [`Image`] becomes a
+/// shown to the model as text, and anything else as JSON. An [`Image`] or a [`Document`] becomes a
 /// [`ToolValue::Block`], and a [`ToolValue`] itself, for a tool that decides its shape as it
 /// runs, such as one returning [`ToolValue::Parts`]. A type of your own implements it by hand, for
 /// a schema none of these give, and so must not implement both `Serialize` and `JsonSchema`.
@@ -345,15 +359,16 @@ impl<T: Serialize + JsonSchema + Send + 'static> ToolOutput for T {
 
 impl ToolOutput for Image {
     fn schema() -> Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "type": {"const": "image"},
-                "media_type": {"type": "string"},
-                "data": {"type": "string", "contentEncoding": "base64"},
-            },
-            "required": ["type", "media_type", "data"],
-        })
+        Source::schema("image", serde_json::json!({}))
+    }
+    fn into_value(self) -> Result<ToolValue, ToolError> {
+        Ok(self.into())
+    }
+}
+
+impl ToolOutput for Document {
+    fn schema() -> Value {
+        Source::schema("attached_document", serde_json::json!({"title": {"type": "string"}}))
     }
     fn into_value(self) -> Result<ToolValue, ToolError> {
         Ok(self.into())

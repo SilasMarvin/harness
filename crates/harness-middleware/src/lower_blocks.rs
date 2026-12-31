@@ -65,6 +65,7 @@ impl LowerBlocks {
                 }),
                 Block::Text(_)
                 | Block::Image(_)
+                | Block::Document(_)
                 | Block::Json(_)
                 | Block::ToolUse(_)
                 | Block::Thinking(_)

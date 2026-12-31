@@ -778,14 +778,13 @@ async fn an_agent_runs_in_one_runtime_at_a_time() {
     let running = first.spawn(agent()).execute().await.unwrap();
     let id = running.id();
     let err = second.resume(id, agent()).execute().await.err().unwrap();
-    let still_running = format!("agent {id} is still running, in this process or another");
-    assert!(matches!(&err, Error::Journal(e) if e.contains(&still_running)), "got: {err:?}");
+    assert!(matches!(err, Error::HeldElsewhere(held) if held == id), "got: {err:?}");
 
     first.endpoint().close_inbox(id).unwrap();
     running.join().await.unwrap();
     let resumed = second.resume(id, agent()).execute().await.unwrap();
     let err = first.resume(id, agent()).execute().await.err().unwrap();
-    assert!(matches!(&err, Error::Journal(e) if e.contains(&still_running)), "got: {err:?}");
+    assert!(matches!(err, Error::HeldElsewhere(held) if held == id), "got: {err:?}");
 
     second.endpoint().close_inbox(id).unwrap();
     resumed.join().await.unwrap();
@@ -849,8 +848,7 @@ async fn abandoning_an_agent_another_runtime_runs_fails() {
     let running = first.spawn(agent()).execute().await.unwrap();
     let id = running.id();
     let err = second.abandon(id).await.unwrap_err();
-    let elsewhere = format!("agent {id} is running in another runtime");
-    assert!(matches!(&err, Error::Journal(e) if e.contains(&elsewhere)), "got: {err:?}");
+    assert!(matches!(err, Error::HeldElsewhere(held) if held == id), "got: {err:?}");
 
     first.endpoint().close_inbox(id).unwrap();
     running.join().await.unwrap();
@@ -1122,11 +1120,11 @@ async fn remove_agent_refuses_running_open_and_unknown() {
     db.append(&[spawned(mine)]).await.unwrap();
     other.append(&[spawned(theirs)]).await.unwrap();
 
-    for agent in [mine, theirs] {
-        let err = db.remove_agent(agent).await.unwrap_err();
-        let running = format!("agent {agent} is still running, in this process or another");
-        assert!(matches!(&err, Error::Journal(m) if m.contains(&running)), "got: {err:?}");
-    }
+    let err = db.remove_agent(mine).await.unwrap_err();
+    let running = format!("agent {mine} is still running through this journal");
+    assert!(matches!(&err, Error::Journal(m) if m.contains(&running)), "got: {err:?}");
+    let err = db.remove_agent(theirs).await.unwrap_err();
+    assert!(matches!(err, Error::HeldElsewhere(held) if held == theirs), "got: {err:?}");
     drop(other);
     let err = db.remove_agent(theirs).await.unwrap_err();
     let open_message = format!("agent {theirs} is open; abandon it before removing it");

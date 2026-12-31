@@ -15,7 +15,7 @@ The types first, then the words the docs use for what they do.
 | `Session` | What a policy drives: the agent's history, its model and tool chains, and its inbox. |
 | `Cx` | The agent's view of the runtime: its id, lineage, cancel token, messaging, custom events, and spawning of sub-agents. The policy holds the agent's own (`Session::cx`); each tool call, model call and context update gets one of its own. |
 | `Provider` | A model API with one model and one output token limit (Anthropic, OpenAI, or a scripted test provider). A different model or limit is a different provider. `harness-provider-http` does the HTTP and streaming for one. |
-| `Tool` | Something the model can call, over Rust types from which its input and output schemas are derived. A call returns a `ToolValue` (JSON, a content block such as an image, or a list of them), or a `ToolError`. |
+| `Tool` | Something the model can call, over Rust types from which its input and output schemas are derived. A call returns a `ToolValue` (JSON, a content block such as an image or a document, or a list of them), or a `ToolError`. |
 | `DynTool` | A tool over JSON values, which agents hold; every `Tool` is one. Implemented directly by tools whose schemas are known only at run time. |
 | Middleware | A layer around one of four operations: spawning an agent, updating its history before a model call, calling the model, or calling a tool. |
 | `Journal` | Durable storage of each agent's durable events, from which agents are resumed. `harness-journal-jsonl` keeps one file that one process holds at a time; `harness-journal-sqlite` keeps a database several processes can share and [consumers](./journal-consumers.md) can follow; `harness-journal-postgres` keeps its tables in a PostgreSQL database that processes on several machines can share. |
@@ -23,7 +23,8 @@ The types first, then the words the docs use for what they do.
 | `Delivery`, inbox | A delivery is what `send`, `request` and `reply` put in an agent's inbox. Inboxes are in memory and not journaled; a policy turns a delivery into a history message. |
 | `Endpoint`, `InboxReservation` | An endpoint is an inbox with an id but no agent, for code such as `main`. A reservation holds an inbox and its id for an agent not yet spawned. |
 | `Events` | A subscription to the events emitted after it was made, from `Harness::subscribe`. It never slows an agent; one that falls behind misses events and is told how many. |
-| `Block`, content | One piece of a message or tool result: text, an image, JSON, a tool use, a tool result, or reasoning. The set is closed; an application's own block (`CustomBlock`) and one of a type this build does not know are `Block::Custom`, a tagged JSON object. Content is an ordered list of blocks. |
+| `Block`, content | One piece of a message or tool result: text, an image, a document, JSON, a tool use, a tool result, or reasoning. The set is closed; an application's own block (`CustomBlock`) and one of a type this build does not know are `Block::Custom`, a tagged JSON object. Content is an ordered list of blocks. |
+| `Source` | Where the bytes of an image or a document are: in the block, at a URL, in a file uploaded to a model API, or wherever a reference of the application says. `ResolveMedia` puts one of the others in the place of a reference in each request; the history and the journal keep the reference. |
 | message | A `Message` in an agent's history: a prompt, instructions, a model reply, or tool results. Never an inbox item; that is a delivery. |
 | history | The messages the model sees. "Context" in `ContextUpdate` and `checkpoint_context` means the history. |
 | instructions, prompt | Instructions are a system message (`Agent::instructions`). A prompt is the user message that starts work (`SpawnBuilder::prompt`). |
@@ -107,7 +108,7 @@ flowchart LR
         tools["harness-tools<br/>ReadFileTool, WriteFileTool,<br/>EditTool, BashTool, TaskTool"]
         codemode["harness-codemode<br/>CodeTool; embeds guest.wasm,<br/>built from its guest/"]
         skills["harness-skills<br/>Skills: read_skill"]
-        mw["harness-middleware<br/>Budget, TurnLimit, TurnWarning, Retry,<br/>Summarize, LowerBlocks, SchemaValidation"]
+        mw["harness-middleware<br/>Budget, TurnLimit, TurnWarning, Retry,<br/>Summarize, LowerBlocks, ResolveMedia,<br/>SchemaValidation"]
         journals["harness-journal-jsonl, harness-journal-sqlite,<br/>harness-journal-postgres<br/>Journals"]
     end
     testing["harness-testing<br/>scripted provider, memory journal,<br/>test tools and helpers"]
@@ -172,7 +173,7 @@ runtime and an agent.
 |---|---|---|---|
 | Spawn | `Harness::spawn` or `Cx::spawn` executes | Journals `AgentSpawned`, starts the policy task | `Budget` (depth and live agents) |
 | Context update | `Session::build_request` | Returns the history unchanged; the session checkpoints a changed result | `Summarize`, `TurnWarning` |
-| Model call | `Session::call`, and so `step` | Streams the request through the provider | `Budget` (tokens), `TurnLimit`, `Retry`, `LowerBlocks` |
+| Model call | `Session::call`, and so `step` | Streams the request through the provider | `Budget` (tokens), `TurnLimit`, `Retry`, `LowerBlocks`, `ResolveMedia` |
 | Tool call | `Session::dispatch`, once per tool use, and `Cx::invoke_tool` | Looks the tool up and calls it | `SchemaValidation` |
 
 Middleware sits in front of the journal. The session journals the reply and tool results a chain

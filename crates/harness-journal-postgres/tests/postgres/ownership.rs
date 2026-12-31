@@ -15,8 +15,10 @@ use harness_core::is_open;
 use harness_testing::ScriptedProvider;
 use serde_json::Value;
 
+use crate::failures::proxied;
 use crate::support::Db;
 use crate::support::Stop;
+use crate::support::assert_taken;
 use crate::support::events;
 use crate::support::finished;
 use crate::support::load;
@@ -27,11 +29,6 @@ use crate::support::resumed;
 use crate::support::spawned;
 use crate::support::within;
 
-fn assert_taken(result: Result<(), Error>) {
-    let why = refusal(result);
-    assert!(why.contains("taken over by another journal"), "{why}");
-}
-
 #[tokio::test]
 #[ignore = "needs PostgreSQL: mise run postgres"]
 async fn a_resume_takes_the_agent_from_the_journal_that_ran_it() {
@@ -41,10 +38,10 @@ async fn a_resume_takes_the_agent_from_the_journal_that_ran_it() {
     old.append(&[spawned(agent), note(agent, 1)]).await.unwrap();
     new.append(&[resumed(agent, newest(&new, agent).await)]).await.unwrap();
 
-    assert_taken(old.append(&[note(agent, 2)]).await);
-    assert_taken(old.append(&[note(other, 2), note(agent, 2)]).await);
-    assert_taken(old.append(&[finished(agent)]).await);
-    assert_taken(old.append(&[note(agent, 3)]).await);
+    assert_taken(old.append(&[note(agent, 2)]).await, agent);
+    assert_taken(old.append(&[note(other, 2), note(agent, 2)]).await, agent);
+    assert_taken(old.append(&[finished(agent)]).await, agent);
+    assert_taken(old.append(&[note(agent, 3)]).await, agent);
     new.append(&[note(agent, 4)]).await.unwrap();
     let expected: [Value; 4] = ["agent_spawned".into(), 1.into(), "agent_spawned".into(), 4.into()];
     assert_eq!(events(&new, agent).await, expected);
@@ -53,7 +50,7 @@ async fn a_resume_takes_the_agent_from_the_journal_that_ran_it() {
     // Resuming takes it back.
     old.append(&[resumed(agent, newest(&old, agent).await)]).await.unwrap();
     old.append(&[note(agent, 5)]).await.unwrap();
-    assert_taken(new.append(&[note(agent, 6)]).await);
+    assert_taken(new.append(&[note(agent, 6)]).await, agent);
     let owned: (i64, i64) = (
         db.get("SELECT epoch FROM {s}.harness_agents").await,
         db.get("SELECT count(*) FROM {s}.harness_agents").await,
@@ -79,7 +76,7 @@ async fn an_append_that_waits_for_the_takeover_is_refused() {
     db.waiting("transactionid", 1).await;
     gate.open().await;
     taking.await.unwrap().unwrap();
-    assert_taken(late.await.unwrap());
+    assert_taken(late.await.unwrap(), agent);
     assert_eq!(events(&old, agent).await, ["agent_spawned", "agent_spawned"]);
 }
 
@@ -107,7 +104,7 @@ async fn after_a_takeover_that_raced_appends_nothing_of_the_old_owner_follows() 
             assert!(matches!(e, Error::StaleResume(_)), "{e:?}");
         }
         let (appended, e) = within("the old owner is refused", running).await.unwrap();
-        assert_taken(Err(e));
+        assert_taken(Err(e), agent);
         let mut expected = vec!["agent_spawned".into()];
         expected.extend((0..appended).map(Value::from));
         expected.push("agent_spawned".into());
@@ -125,7 +122,7 @@ async fn finishing_an_agent_gives_it_up() {
     second.append(&[resumed(agent, newest(&second, agent).await)]).await.unwrap();
     // As when the second's process died, and this one abandons the agent.
     first.append(&[finished(agent)]).await.unwrap();
-    assert_taken(second.append(&[note(agent, 1)]).await);
+    assert_taken(second.append(&[note(agent, 1)]).await, agent);
 }
 
 #[tokio::test]
@@ -180,6 +177,33 @@ fn listener() -> Agent {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL: mise run postgres"]
+async fn an_agent_resumed_elsewhere_ends_unlike_one_whose_database_is_gone() {
+    let db = Db::new().await;
+    let running = Harness::builder(Arc::new(db.journal().await)).build();
+    let other = Harness::builder(Arc::new(db.journal().await)).build();
+    let handle = running.spawn(listener()).prompt("hi").execute().await.unwrap();
+    let agent = handle.id();
+    let taken = other.resume(agent, listener()).execute().await.unwrap();
+    running.endpoint().close_inbox(agent).unwrap();
+    let ended = within("the agent ends", handle.join()).await;
+    assert!(matches!(ended, Err(Error::HeldElsewhere(held)) if held == agent), "{ended:?}");
+    other.endpoint().close_inbox(agent).unwrap();
+    assert_eq!(taken.join().await.unwrap().text(), "done", "the one that took it goes on");
+    running.shutdown().await;
+    other.shutdown().await;
+
+    let (journal, proxy) = proxied(&db, Duration::from_secs(1)).await;
+    let harness = Harness::builder(Arc::new(journal)).build();
+    let handle = harness.spawn(listener()).prompt("hi").execute().await.unwrap();
+    proxy.set_up(false);
+    harness.endpoint().close_inbox(handle.id()).unwrap();
+    let ended = within("the agent ends", handle.join()).await;
+    assert!(matches!(ended, Err(Error::Journal(_))), "{ended:?}");
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: mise run postgres"]
 async fn abandoning_from_another_process_ends_a_live_agent() {
     let db = Db::new().await;
     let journal = db.journal().await;
@@ -194,7 +218,7 @@ async fn abandoning_from_another_process_ends_a_live_agent() {
     let main = running.endpoint();
     main.close_inbox(agent).unwrap();
     let ended = within("the agent ends", handle.join()).await;
-    assert!(matches!(ended, Err(Error::Journal(_))), "{ended:?}");
+    assert!(matches!(ended, Err(Error::HeldElsewhere(held)) if held == agent), "{ended:?}");
     assert_eq!(load(&journal, agent).await, kept, "the old process adds nothing");
 
     // The process that abandoned it, or any other, can resume it.

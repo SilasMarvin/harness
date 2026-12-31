@@ -531,7 +531,9 @@ impl<'a> ResumeBuilder<'a> {
     /// for tools, params and a seed that [`SpawnBuilder::execute`] refuses, the seed judged as what
     /// follows the restored history. Also fails with [`Error::StaleResume`], journaling nothing,
     /// when another runtime sharing the journal wrote to the agent or removed it after this resume
-    /// read it; resuming again reads its current records.
+    /// read it; resuming again reads its current records. It fails with [`Error::HeldElsewhere`],
+    /// journaling nothing, when the journal refuses it because another runtime runs the agent, as
+    /// the SQLite journal does.
     ///
     /// Fails with [`Error::Journal`] when reading the agent's records fails, which journals
     /// nothing, and when writing its start fails, which may have journaled it. All a resume appends

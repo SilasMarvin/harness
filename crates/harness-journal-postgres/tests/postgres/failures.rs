@@ -12,6 +12,7 @@ use crate::proxy::Proxy;
 use crate::support::Db;
 use crate::support::PATIENT;
 use crate::support::Stop;
+use crate::support::assert_taken;
 use crate::support::events;
 use crate::support::finished;
 use crate::support::load;
@@ -24,7 +25,7 @@ use crate::support::spawned;
 use crate::support::within;
 
 /// A journal behind a proxy, with one connection, so that one it lost and kept would stop it.
-async fn proxied(db: &Db, timeout: Duration) -> (PostgresJournal, Proxy) {
+pub async fn proxied(db: &Db, timeout: Duration) -> (PostgresJournal, Proxy) {
     let proxy = Proxy::start(&db.options()).await;
     let pool = pool_of(proxy.options(db.options()), 1);
     (PostgresJournal::open(pool, &db.schema, timeout).await.unwrap(), proxy)
@@ -114,8 +115,7 @@ async fn a_commit_is_found_though_another_journal_appended_since() {
     appending.await.unwrap().unwrap();
     let expected: [Value; 3] = [0.into(), 1.into(), "agent_spawned".into()];
     assert_eq!(events(&other, agent).await, expected);
-    let why = refusal(journal.append(&[note(agent, 2)]).await);
-    assert!(why.contains("taken over"), "{why}");
+    assert_taken(journal.append(&[note(agent, 2)]).await, agent);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -180,8 +180,7 @@ async fn an_append_whose_commit_is_not_answered_says_it_may_have_kept_its_events
         within("another journal takes it", next.append(&[note(agent, 2)])).await.unwrap();
     }
     // This journal lost the agent it did take, and may still take the one it did not.
-    let why = refusal(journal.append(&[finished(kept)]).await);
-    assert!(why.contains("taken over"), "{why}");
+    assert_taken(journal.append(&[finished(kept)]).await, kept);
     journal.append(&[finished(lost)]).await.unwrap();
     assert_eq!(events(&other, kept).await, [0, 1, 2]);
     let expected: [Value; 3] = [0.into(), 2.into(), "agent_finished".into()];
@@ -209,8 +208,7 @@ async fn a_journal_remembers_an_agent_it_took_without_an_answer() {
     proxy.set_up(true);
     let other = db.journal().await;
     other.append(&[note(agent, 2)]).await.unwrap();
-    let why = refusal(journal.append(&[note(agent, 3)]).await);
-    assert!(why.contains("taken over"), "{why}");
+    assert_taken(journal.append(&[note(agent, 3)]).await, agent);
     assert_eq!(events(&other, agent).await, [0, 2]);
 }
 

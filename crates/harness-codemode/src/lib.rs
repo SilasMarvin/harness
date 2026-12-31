@@ -149,7 +149,10 @@
 //!
 //! A tool's result reaches the program as the value its output schema describes
 //! ([`ToolValue::to_json`](harness_core::ToolValue::to_json)): JSON as itself, an image as
-//! `{type: "image", media_type, data}`, and a list as an array. An integer beyond ±(2^53 − 1),
+//! `{type: "image", media_type, data}`, and a list as an array. An image whose bytes are elsewhere
+//! has the fields of its [`Source`](harness_core::Source) in place of the last two, though the
+//! program is told that a tool's image has bytes, and `image()` refuses it: give programs tools
+//! that return images inline. An integer beyond ±(2^53 − 1),
 //! which a JavaScript number would round, such as a 64-bit id, is a `BigInt`, and the types of
 //! integers of 64 bits or more say so. `===` tells it from the number it equals, and mixing the two
 //! in arithmetic throws. In arguments, output and the program's own `JSON.stringify`, a `BigInt` is

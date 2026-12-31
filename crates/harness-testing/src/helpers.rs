@@ -49,6 +49,7 @@ pub fn check_tool_pairing(messages: &[Arc<Message>]) -> Result<(), String> {
                 }
                 Block::Text(_)
                 | Block::Image(_)
+                | Block::Document(_)
                 | Block::Json(_)
                 | Block::Thinking(_)
                 | Block::RedactedThinking(_)

@@ -409,11 +409,14 @@ impl Inner {
             None => Err(self.failure.clone().unwrap_or_else(ended_without_result)),
         };
         // After a failed write the agent's journal is incomplete, so it cannot finish successfully.
-        // A journal error the policy returns follows from that failure.
+        // An error of a write that the policy returns follows from that failure.
         let result = match (&self.failure, result) {
             (Some(failure), result) => {
                 let failed = match &result {
-                    Err(agent) if !matches!(*agent.error, Error::Journal(_)) => {
+                    Err(agent)
+                        if !matches!(*agent.error, Error::Journal(_))
+                            && !self.is_held_elsewhere(failure) =>
+                    {
                         let both =
                             format!("{} (the agent had failed: {})", failure.text, agent.text);
                         Failure::of_core(Error::Journal(both))
@@ -499,6 +502,11 @@ impl Inner {
         self.ids.keep(messages);
     }
 
+    /// Whether `failure` says that this agent belongs to another runtime.
+    fn is_held_elsewhere(&self, failure: &Failure) -> bool {
+        matches!(*failure.error, Error::HeldElsewhere(agent) if agent == self.id)
+    }
+
     /// The write in progress failed with `error`.
     pub(super) fn lose_changes(&mut self, error: Failure, after: &mut After) {
         // Until the start is journaled, `start` holds the policy.
@@ -511,6 +519,8 @@ impl Inner {
         if self.finishing {
             let result = self.result.take();
             let lost = match (&result, &*error.error) {
+                // Whatever became of the finish, the agent is another runtime's.
+                (Some(Err(agent)), _) if self.is_held_elsewhere(agent) => agent.clone(),
                 (Some(Err(agent)), Error::Journal(journal)) => {
                     let both = format!("{journal} (the agent had failed: {})", agent.text);
                     Failure::of_core(Error::Journal(both))

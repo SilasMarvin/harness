@@ -260,6 +260,12 @@ pub async fn events(journal: &dyn Journal, agent: AgentId) -> Vec<Value> {
     load(journal, agent).await.iter().map(event).collect()
 }
 
+/// Panics unless `result` says that `agent` is another journal's.
+#[track_caller]
+pub fn assert_taken(result: Result<(), Error>, agent: AgentId) {
+    assert!(matches!(result, Err(Error::HeldElsewhere(held)) if held == agent), "{result:?}");
+}
+
 /// The text of the [`Error::Journal`] that `result` must be.
 pub fn refusal(result: Result<(), Error>) -> String {
     match result {

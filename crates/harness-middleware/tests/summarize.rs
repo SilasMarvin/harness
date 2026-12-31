@@ -12,6 +12,7 @@ use harness_core::*;
 use harness_middleware::SUMMARY_INSTRUCTIONS;
 use harness_middleware::Summarize;
 use harness_middleware::SummarizeOptions;
+use harness_policies::Collaborative;
 use harness_policies::OnMaxTokens;
 use harness_policies::Turns;
 use harness_testing::MemoryJournal;
@@ -643,17 +644,57 @@ impl Policy for PreserveImages {
         assert_eq!(request.messages[0].text(), "trusted");
         assert!(request.messages.iter().any(|m| m.text() == "later system"));
         let latest = &request.messages[request.messages.len() - 2];
-        assert_eq!(latest.content[1].as_image().unwrap().data, "RECENT_NATIVE_PAYLOAD");
+        let image = &latest.content[1].as_image().unwrap().source;
+        assert!(matches!(image, Source::Inline { data, .. } if data == "RECENT_NATIVE_PAYLOAD"));
         Ok(Arc::new(Message::assistant("preserved")))
     }
 }
 #[tokio::test]
+async fn a_summary_is_told_which_documents_and_images_kept_elsewhere_it_was_not_given() {
+    let lease = Document::new(Source::inline("application/pdf", b"PAYLOAD")).with_title("Lease");
+    let content = vec![
+        lease.into(),
+        Document::new(Source::reference("PAYLOAD")).into(),
+        Image::new(Source::url("https://example.com/PAYLOAD")).into(),
+    ];
+    let seed = vec![
+        Arc::new(Message::new(Role::User, content)),
+        Arc::new(Message::assistant("read")),
+        Arc::new(Message::user("and now?")),
+    ];
+    let estimate = harness_middleware::estimate_tokens(&seed);
+    assert!((3 * 1_200..3 * 1_200 + 100).contains(&estimate), "{estimate}");
+    let summarizer = Arc::new(ScriptedProvider::new([Step::text("A lease was read.")]));
+    let h = Harness::builder(Arc::new(NoopJournal)).build();
+    let summarize =
+        Summarize::new(SummarizeOptions { keep_recent_tokens: 1, ..config(summarizer.clone(), 0) });
+    let agent = Agent::new(
+        Arc::new(ScriptedProvider::new([Step::text("done")])),
+        Arc::new(Collaborative::new(turns())),
+    )
+    .layer_context(Arc::new(summarize));
+    h.spawn(agent).seed(seed).execute().await.unwrap().join().await.unwrap();
+    let source = summarizer.requests()[0].messages.last().unwrap().text();
+    let encoded = Source::inline("", b"PAYLOAD");
+    let Source::Inline { data, .. } = encoded else { unreachable!() };
+    assert!(!source.contains("PAYLOAD") && !source.contains(&data), "{source}");
+    for marker in [
+        r#"[Document \"Lease\" omitted from summary source at message[0].content[0];"#,
+        "[Document omitted from summary source at message[0].content[1];",
+        "[Image omitted from summary source at message[0].content[2];",
+    ] {
+        assert!(source.contains(marker), "{marker}: {source}");
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn aged_images_and_nested_tool_images_are_omitted_but_recent_native_images_are_verbatim() {
     let image = || {
-        Block::Image(Image {
+        Block::Image(Image::new(Source::Inline {
             media_type: "image/png".into(),
             data: "OLD_NATIVE_PAYLOAD".repeat(10000),
-        })
+        }))
     };
     let seed = vec![
         Arc::new(Message::new(
@@ -685,10 +726,10 @@ async fn aged_images_and_nested_tool_images_are_omitted_but_recent_native_images
             Role::User,
             vec![
                 Block::text("current picture"),
-                Block::Image(Image {
+                Block::Image(Image::new(Source::Inline {
                     media_type: "image/png".into(),
                     data: "RECENT_NATIVE_PAYLOAD".into(),
-                }),
+                })),
             ],
         )),
         Arc::new(Message::assistant("current answer")),
@@ -983,7 +1024,10 @@ async fn reasoning_does_not_make_invalid_or_incomplete_summaries_valid() {
             vec![
                 thinking(),
                 text(),
-                Block::Image(Image { media_type: "image/png".into(), data: "AAAA".into() }),
+                Block::Image(Image::new(Source::Inline {
+                    media_type: "image/png".into(),
+                    data: "AAAA".into(),
+                })),
             ],
             StopReason::EndTurn,
             Role::Assistant,
