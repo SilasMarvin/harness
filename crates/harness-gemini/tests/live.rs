@@ -275,3 +275,28 @@ async fn the_named_tool_is_called() {
     let (call, stop, _) = send(&gemini(), request).await.unwrap();
     assert_eq!((stop, call.tool_uses()[0].name.as_str()), (StopReason::ToolUse, "read_code"));
 }
+
+/// Told to use tools it was not given, the model writes calls that the API cannot parse, most of
+/// the time. Gemini 4 Neon does so more often than others, so `HARNESS_MODEL` does not count here.
+#[tokio::test]
+#[ignore = "calls the API"]
+async fn a_call_the_api_cannot_parse_can_be_retried() {
+    let provider = builder().model("gemini-4-neon").build().unwrap();
+    let mut request = request(&[
+        Message::system(
+            "You keep a notebook with the `bash` and `read_file` tools. Before every reply, first \
+             call `read_file` with path `notes.md`, then save what the user told you with `bash`.",
+        ),
+        Message::user("My flight is on 3 March. Just say noted."),
+    ]);
+    request.tools.clear();
+    request.params = ModelParams::new().effort(Effort::Medium);
+    for _ in 0..6 {
+        // Otherwise it calls a tool that was never declared, or answers.
+        let Err(error) = send(&provider, request.clone()).await else { continue };
+        assert_eq!(error.kind, ProviderErrorKind::Server, "{error}: {:?}", error.detail());
+        assert_eq!(error.code(), Some("malformed_tool_call"));
+        return;
+    }
+    panic!("the API could parse every call");
+}
