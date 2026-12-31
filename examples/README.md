@@ -6,8 +6,8 @@ is a dependency of a library crate.
 ## Environment
 
 Every example that calls a model reads its settings from the environment. The library itself reads
-none of these except through `AnthropicBuilder::from_env` and `OpenAIBuilder::from_env`, which the
-programs call.
+none of these except through `AnthropicBuilder::from_env`, `OpenAIBuilder::from_env` and
+`GeminiBuilder::from_env`, which the programs call.
 
 | Variable | Read by | Meaning |
 |---|---|---|
@@ -16,6 +16,7 @@ programs call.
 | `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` | every program on the Anthropic provider | The credential, sent as `x-api-key` or as a bearer token. Set exactly one. |
 | `ANTHROPIC_BASE_URL` | every program on the Anthropic provider | An Anthropic-compatible endpoint. Optional; Anthropic's API when unset. |
 | `OPENAI_API_KEY`, `OPENAI_BASE_URL` | the `harness-openai` smoke example | The credential, required, and a Chat Completions-compatible endpoint, optional. |
+| `GEMINI_API_KEY` | the `harness-gemini` smoke example and live tests | The credential. Required. |
 
 A program started with a required variable unset exits with an error that names it.
 
@@ -50,8 +51,8 @@ Three more live beside the crates they exercise:
 
 - `cargo run -p harness-codemode --example composition` runs a code tool over two typed tools on a
   scripted provider. It needs no credential.
-- `cargo run -p harness-anthropic --example smoke` and `cargo run -p harness-openai --example smoke`
-  stream one reply from a provider, to check a credential and endpoint.
+- `cargo run -p harness-anthropic --example smoke`, and the same of `harness-openai` and
+  `harness-gemini`, stream one reply from a provider, to check a credential and endpoint.
 
 ## Showcase
 

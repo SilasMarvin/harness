@@ -17,6 +17,7 @@ harness-core        = { path = "crates/harness-core", version = "0.1.0", default
 harness-testing     = { path = "crates/harness-testing" }
 harness-anthropic   = { path = "crates/harness-anthropic", version = "0.1.0" }
 harness-openai      = { path = "crates/harness-openai", version = "0.1.0" }
+harness-gemini      = { path = "crates/harness-gemini", version = "0.1.0" }
 harness-provider-http = { path = "crates/harness-provider-http", version = "0.1.0" }
 harness-middleware  = { path = "crates/harness-middleware", version = "0.1.0" }
 harness-policies    = { path = "crates/harness-policies", version = "0.1.0" }

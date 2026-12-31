@@ -1295,6 +1295,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-gemini"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "harness-anthropic",
+ "harness-core",
+ "harness-journal-jsonl",
+ "harness-middleware",
+ "harness-policies",
+ "harness-provider-http",
+ "harness-testing",
+ "hegeltest",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "harness-journal-jsonl"
 version = "0.1.0"
 dependencies = [

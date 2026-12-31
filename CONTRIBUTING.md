@@ -29,7 +29,9 @@ on the `PATH`.
 Every behaviour change comes with a test that fails without it. Tests run offline: use
 `harness-testing`'s scripted provider or a local mock server, never a real API. Doctests are the
 exception: `harness-testing` is not published, so a doctest that needs a provider defines its own
-or takes one as a parameter.
+or takes one as a parameter. The tests of `crates/harness-gemini/tests/live.rs` call the real API and
+are ignored; run them with `GEMINI_API_KEY` set after a change to what that crate sends or reads:
+`cargo test -p harness-gemini --test live -- --ignored`.
 
 After a change to how a journal opens, writes or syncs its files, also run `mise run power-loss`. It
 works out what a power loss could leave of the files after each system call and opens that. It needs

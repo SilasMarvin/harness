@@ -14,7 +14,7 @@ The types first, then the words the docs use for what they do.
 | `Policy` | The agent's control loop. It decides when to call the model, when to run tools, when to wait for deliveries, and when it is done. |
 | `Session` | What a policy drives: the agent's history, its model and tool chains, and its inbox. |
 | `Cx` | The agent's view of the runtime: its id, lineage, cancel token, messaging, custom events, and spawning of sub-agents. The policy holds the agent's own (`Session::cx`); each tool call, model call and context update gets one of its own. |
-| `Provider` | A model API with one model and one output token limit (Anthropic, OpenAI, or a scripted test provider). A different model or limit is a different provider. `harness-provider-http` does the HTTP and streaming for one. |
+| `Provider` | A model API with one model and one output token limit (Anthropic, OpenAI, Gemini, or a scripted test provider). A different model or limit is a different provider. `harness-provider-http` does the HTTP and streaming for one. |
 | `Tool` | Something the model can call, over Rust types from which its input and output schemas are derived. A call returns a `ToolValue` (JSON, a content block such as an image or a document, or a list of them), or a `ToolError`. |
 | `DynTool` | A tool over JSON values, which agents hold; every `Tool` is one. Implemented directly by tools whose schemas are known only at run time. |
 | Middleware | A layer around one of four operations: spawning an agent, updating its history before a model call, calling the model, or calling a tool. |
@@ -66,7 +66,7 @@ flowchart LR
         agents -. "telemetry" .-> subs
         agents -- "deliveries, by agent id" --> agents
     end
-    provider["Model APIs<br/>harness-anthropic, harness-openai"]
+    provider["Model APIs<br/>harness-anthropic, harness-openai,<br/>harness-gemini"]
     tools["Tools<br/>harness-tools or your own"]
     journal[("Journal<br/>harness-journal-jsonl,<br/>harness-journal-sqlite,<br/>harness-journal-postgres, or your own")]
     subscribers["Subscribers<br/>logs, UI, metrics"]
@@ -102,7 +102,7 @@ flowchart LR
     examples["examples/*, showcase/*,<br/>each crate's examples/"]
     subgraph reference["Reference crates (optional; use only core's public API)"]
         direction TB
-        providers["harness-anthropic, harness-openai<br/>Providers"]
+        providers["harness-anthropic, harness-openai,<br/>harness-gemini<br/>Providers"]
         providerhttp["harness-provider-http<br/>The HTTP half of a provider:<br/>requests, streams, errors"]
         policies["harness-policies<br/>Chat, StructuredOutput,<br/>Service, Collaborative"]
         tools["harness-tools<br/>ReadFileTool, WriteFileTool,<br/>EditTool, BashTool, TaskTool"]
