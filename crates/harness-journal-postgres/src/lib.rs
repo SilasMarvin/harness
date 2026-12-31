@@ -59,17 +59,18 @@
 //! - An append with an agent's `AgentSpawned`, new or resumed, takes the agent.
 //! - An append for an agent this journal has not taken before takes it too. That is how
 //!   [`Harness::abandon`](harness_core::Harness::abandon) finishes an agent whose process died.
-//! - Once another journal has taken an agent from this one, every append for it here fails and
-//!   appends nothing, until this journal resumes it.
+//! - Once another journal has taken an agent from this one, every append for it here fails with
+//!   [`Error::HeldElsewhere`] and appends nothing, until this journal resumes it.
 //! - A journal that has appended an agent's `AgentFinished` has given the agent up. An
 //!   `AgentFinished` for an agent whose last record is already one fails.
 //!
 //! **The newest owner wins, even over a live process.** There are no leases, and nothing here knows
 //! whether an agent's process still runs. Resuming an agent that runs in another process ends it
-//! there: its next append fails, and so the agent does. Abandoning it from another process does the
-//! same, and leaves it finished. A process learns that it has lost an agent only from that failed
-//! append, so until then its model and tool calls go on. Resume or abandon only what the program
-//! knows to be stopped.
+//! there: its next append fails, and so the agent does, with [`Error::HeldElsewhere`]. Abandoning
+//! it from another process does the same, and leaves it finished. A process that resumes the agent
+//! on that error takes it back, and the two then take it from each other for as long as both do. A
+//! process learns that it has lost an agent only from that failed append, so until then its model
+//! and tool calls go on. Resume or abandon only what the program knows to be stopped.
 //!
 //! A new agent's `AgentSpawned` fails with [`Error::AlreadyJournaled`] when the journal holds a
 //! record of the agent, and a resume's with [`Error::StaleResume`] when the agent has a newer

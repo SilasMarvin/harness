@@ -361,7 +361,7 @@ impl Writer {
                     *taken = Taken::Committed;
                 }
             } else if !part.spawns && self.took(db, agent).await? {
-                return refuse(format!("agent {agent} has been taken over by another journal"));
+                return Err(Failure::Refused(Error::HeldElsewhere(agent)));
             }
             if part.finishes_first && row.finished {
                 return refuse(format!("agent {agent} has already finished"));

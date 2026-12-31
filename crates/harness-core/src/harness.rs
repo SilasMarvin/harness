@@ -291,11 +291,11 @@ impl Harness {
     ///
     /// Fails with [`Error::Journal`] when reading the agent's records fails, which journals
     /// nothing, and when writing its `AgentFinished` fails, which may have journaled it. After
-    /// either, abandon it again: `AlreadyFinished` then means that the write was kept. With a
-    /// journal several runtimes share, the write also fails when the journal refuses to finish
-    /// an agent another runtime holds, or has finished since this read the agent's records, as
-    /// the SQLite journal does. Dropping the future once the write was asked for does not stop
-    /// it, and `id` stays registered until it ends.
+    /// either, abandon it again: `AlreadyFinished` then means that the write was kept, or that
+    /// another runtime sharing the journal finished the agent first. Fails with
+    /// [`Error::HeldElsewhere`], journaling nothing, when the journal refuses the write because
+    /// another runtime runs the agent, as the SQLite journal does. Dropping the future once the
+    /// write was asked for does not stop it, and `id` stays registered until it ends.
     pub async fn abandon(&self, id: AgentId) -> Result<()> {
         crate::spawn::abandon(&self.shared, id).await
     }

@@ -110,7 +110,9 @@ impl ServeEnd {
         let (mut stop, mut limit) = (None, None);
         match error {
             Error::Interrupted => return Some(Self::Interrupted),
-            Error::Cancelled | Error::ShutDown | Error::Journal(_) => return None,
+            Error::Cancelled | Error::ShutDown | Error::Journal(_) | Error::HeldElsewhere(_) => {
+                return None;
+            }
             Error::UnexpectedStop(reason) => stop = Some(reason.clone()),
             Error::BudgetExceeded { limit: exceeded, .. } => limit = Some(exceeded.clone()),
             _ => {}

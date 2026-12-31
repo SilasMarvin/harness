@@ -63,9 +63,9 @@ pub enum Error {
 
     /// The harness has been shut down: it accepts no new agents, and an agent it stopped
     /// finishes with this error. A middleware chain that fails with the shutdown of another
-    /// harness, or with the [`Cancelled`](Self::Cancelled), [`Interrupted`](Self::Interrupted) or
-    /// [`Journal`](Self::Journal) of another agent, fails its call or spawn with
-    /// [`Failed`](Self::Failed).
+    /// harness, or with the [`Cancelled`](Self::Cancelled), [`Interrupted`](Self::Interrupted),
+    /// [`Journal`](Self::Journal) or [`HeldElsewhere`](Self::HeldElsewhere) of another agent, fails
+    /// its call or spawn with [`Failed`](Self::Failed).
     #[error("the harness is shut down")]
     ShutDown,
 
@@ -89,6 +89,17 @@ pub enum Error {
     /// A journal read or write failed.
     #[error("journal error: {0}")]
     Journal(String),
+
+    /// The journal refused a write for this agent, and appended nothing, because the agent belongs
+    /// to another runtime that shares the journal. An agent that was running here and finishes with
+    /// this about itself has been resumed or abandoned there; a resume or an abandon that fails
+    /// with it found the agent running there. Unlike after a [`Journal`](Self::Journal) error,
+    /// resuming the agent here would at best take it from that runtime.
+    ///
+    /// Which of the two a journal does is its own to say. One that no other runtime can share never
+    /// returns it.
+    #[error("agent {0} belongs to another runtime that shares the journal")]
+    HeldElsewhere(AgentId),
 
     /// The agent's task panicked or could not be joined.
     #[error("agent task failed: {0}")]
@@ -202,16 +213,23 @@ impl Error {
             Error::ShutDown => ErrorKind::ShutDown,
             Error::BudgetExceeded { .. } => ErrorKind::BudgetExceeded,
             Error::UnexpectedStop(_) => ErrorKind::UnexpectedStop,
-            Error::Journal(_) => ErrorKind::Journal,
+            Error::Journal(_) | Error::HeldElsewhere(_) => ErrorKind::Journal,
             _ => ErrorKind::Other,
         }
     }
 
-    /// Whether it says that an agent was stopped or interrupted, or that its journal failed. Core
-    /// learns that of an agent from the agent itself, so where a middleware chain fails with one
-    /// that is not so, it is another agent's or harness's.
+    /// Whether it says that an agent was stopped or interrupted, or that a write for it failed.
+    /// Core learns that of an agent from the agent itself, so where a middleware chain fails
+    /// with one that is not so, it is another agent's or harness's.
     pub(crate) fn ends_agent(&self) -> bool {
-        matches!(self, Error::Cancelled | Error::Interrupted | Error::ShutDown | Error::Journal(_))
+        matches!(
+            self,
+            Error::Cancelled
+                | Error::Interrupted
+                | Error::ShutDown
+                | Error::Journal(_)
+                | Error::HeldElsewhere(_)
+        )
     }
 
     /// The error of a middleware chain that failed with this. Such an error of another agent or
@@ -243,7 +261,7 @@ pub enum ErrorKind {
     BudgetExceeded,
     /// An [`Error::UnexpectedStop`].
     UnexpectedStop,
-    /// An [`Error::Journal`].
+    /// An [`Error::Journal`] or an [`Error::HeldElsewhere`].
     Journal,
     /// Any other error, or a kind that a later build journaled.
     #[serde(other)]

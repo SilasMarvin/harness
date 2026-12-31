@@ -4,8 +4,10 @@
 
 mod common;
 
+use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -217,6 +219,96 @@ async fn a_failed_write_that_starts_no_agent_is_a_journal_error_whatever_it_fail
         let abandoned = harness.abandon(open).await;
         assert!(matches!(abandoned, Err(Error::Journal(_))), "{abandoned:?}");
     }
+}
+
+/// A journal that takes an agent's start, and then answers each of its appends with the next error.
+struct Refuses(MemoryJournal, Mutex<VecDeque<Answer>>);
+
+/// How [`Refuses`] answers an append.
+#[derive(Clone, Copy, Debug)]
+enum Answer {
+    Taken,
+    /// The storage cannot be reached.
+    Down,
+    /// The agent is another runtime's.
+    Held,
+}
+
+#[async_trait]
+impl Journal for Refuses {
+    async fn append(&self, events: &[Arc<Event>]) -> Result<()> {
+        if matches!(&*events[0], Event::AgentSpawned(spawned) if !spawned.resumed) {
+            return self.0.append(events).await;
+        }
+        let answer = self.1.lock().unwrap().pop_front().expect("an append too many");
+        match answer {
+            Answer::Taken => self.0.append(events).await,
+            Answer::Down => Err(Error::Journal("down".into())),
+            Answer::Held => Err(Error::HeldElsewhere(events[0].agent().unwrap())),
+        }
+    }
+    fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record>> {
+        self.0.load(agent)
+    }
+    fn agents(&self) -> BoxStream<'static, Result<AgentId>> {
+        self.0.agents()
+    }
+}
+
+/// An agent whose push fails still writes its finish, and either may be what finds the agent taken.
+#[tokio::test]
+async fn an_agent_another_runtime_took_says_so_and_a_failed_storage_does_not() {
+    use Answer::*;
+    for (answers, held) in [
+        (vec![Held, Held], true),
+        (vec![Held, Down], true),
+        (vec![Down, Held], true),
+        (vec![Taken, Held], true),
+        (vec![Down, Down], false),
+        (vec![Taken, Down], false),
+    ] {
+        // Whether the policy goes on to fail with the push's error or one of its own.
+        for passes_on in [true, false] {
+            let journal = Refuses(MemoryJournal::new(), Mutex::new(answers.clone().into()));
+            let harness = Harness::builder(Arc::new(journal)).build();
+            let pushes = common::policy(move |session| {
+                async move {
+                    let pushed = session.push(Message::user("more")).await;
+                    match pushed {
+                        Err(error) if passes_on => Err(error),
+                        Err(_) => Err(Error::Failed("could not push".into())),
+                        Ok(()) if passes_on => Ok(Arc::new(Message::assistant("done"))),
+                        Ok(()) => Err(Error::Failed("something else".into())),
+                    }
+                }
+                .boxed()
+            });
+            let agent = Agent::new(common::provider([]), pushes);
+            let handle = harness.spawn(agent).execute().await.unwrap();
+            let id = handle.id();
+            let joined = handle.join().await;
+            let as_expected = match &joined {
+                Err(Error::HeldElsewhere(agent)) => held && *agent == id,
+                Err(Error::Journal(_)) => !held,
+                _ => false,
+            };
+            assert!(as_expected, "{answers:?}, {passes_on}: {joined:?}");
+            harness.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_resume_or_an_abandon_of_an_agent_another_runtime_runs_says_so() {
+    let memory = MemoryJournal::new();
+    let open = crashed_run(&memory, vec![Message::user("go")]).await;
+    let answers = Mutex::new([Answer::Held, Answer::Held].into());
+    let harness = Harness::builder(Arc::new(Refuses(memory, answers))).build();
+    let resumed = harness.resume(open, tool_agent(common::provider([]))).execute().await.err();
+    assert!(matches!(resumed, Some(Error::HeldElsewhere(id)) if id == open), "{resumed:?}");
+    let abandoned = harness.abandon(open).await;
+    assert!(matches!(abandoned, Err(Error::HeldElsewhere(id)) if id == open), "{abandoned:?}");
+    harness.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

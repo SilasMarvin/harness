@@ -84,6 +84,10 @@ pub trait Journal: Send + Sync {
     /// with no records has no newest one. A resume without `after` is not checked, for a journal
     /// written by hand.
     ///
+    /// A journal that several runtimes share may give each agent to one of them. An append it then
+    /// refuses because the agent belongs to another fails with [`Error::HeldElsewhere`], and
+    /// appends nothing.
+    ///
     /// Each check and the append are one step with respect to every other append to the journal:
     /// of two appends starting the same agent, or resuming it after the same record, at most one
     /// succeeds. A journal several processes share must make that hold across them.
@@ -366,8 +370,8 @@ pub(crate) fn replay(records: &[Record], agent: Option<AgentId>) -> Result<Repla
 }
 
 /// Append `events`, which are durable, to `journal`. Whatever stops it is an [`Error::Journal`],
-/// but for the error with which the journal refuses the [`AgentSpawned`](Event::AgentSpawned) among
-/// them.
+/// but for an [`Error::HeldElsewhere`] and the error with which the journal refuses the
+/// [`AgentSpawned`](Event::AgentSpawned) among them.
 pub(crate) async fn append(
     journal: Arc<dyn Journal>,
     events: Vec<Arc<Event>>,
@@ -377,6 +381,7 @@ pub(crate) async fn append(
     match appended {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e @ (Error::AlreadyJournaled(_) | Error::StaleResume(_)))) if starts => Err(e),
+        Ok(Err(e @ Error::HeldElsewhere(_))) => Err(e),
         Ok(Err(e)) => Err(journal_error(e)),
         Err(panic) => Err(Error::Journal(format!("journal write panicked: {panic}"))),
     }
