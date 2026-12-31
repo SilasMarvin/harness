@@ -44,6 +44,13 @@ pub trait JournalStore: Send + Sync {
     fn shared(&self) -> bool {
         false
     }
+
+    /// Whether, of the journals open on this storage at once, a resume through one takes an agent
+    /// from the one that runs it, which can then no longer finish it. `false` by default: a journal
+    /// refuses to resume an agent that another one runs.
+    fn resume_takes_over(&self) -> bool {
+        false
+    }
 }
 
 /// Checks that a journal does what [`Journal`] documents, panicking with the first promise it
@@ -467,7 +474,9 @@ async fn resume_and_finish<S: JournalStore>(store: &S) {
             (Ok(()), Err(Error::StaleResume(_) | Error::Journal(_))) => vec![finished(agent)],
             // One where the resume takes the agent from the journal that ran it refuses that
             // journal's finish.
-            (Err(Error::Journal(_)), Ok(())) if store.shared() => vec![resumed(agent, read)],
+            (Err(Error::Journal(_)), Ok(())) if store.resume_takes_over() => {
+                vec![resumed(agent, read)]
+            }
             other => panic!("an agent that finishes while it is resumed: {other:?}"),
         };
         let expected: Vec<_> = started.into_iter().chain(end).collect();

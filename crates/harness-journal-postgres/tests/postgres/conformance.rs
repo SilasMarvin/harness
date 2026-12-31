@@ -20,6 +20,9 @@ impl JournalStore for Store {
     fn shared(&self) -> bool {
         true
     }
+    fn resume_takes_over(&self) -> bool {
+        true
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

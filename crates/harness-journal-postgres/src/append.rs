@@ -85,7 +85,6 @@ enum Needs {
 struct Row {
     agent: Uuid,
     owner: Uuid,
-    append_id: Uuid,
     /// `None` for a row this transaction added.
     last_seq: Option<i64>,
     finished: bool,
@@ -163,14 +162,14 @@ impl Writer {
         let (agents, records) = (schema.table("harness_agents"), schema.table("harness_records"));
         let sql = Sql {
             add_agents: format!(
-                "INSERT INTO {agents} (agent, owner, epoch, append_id, finished)
-                SELECT agent, $2, 0, $3, false FROM unnest($1::uuid[]) AS added (agent)
+                "INSERT INTO {agents} (agent, owner, epoch, finished)
+                SELECT agent, $2, 0, false FROM unnest($1::uuid[]) AS added (agent)
                 ORDER BY agent
                 ON CONFLICT (agent) DO NOTHING"
             )
             .into(),
             lock_agents: format!(
-                "SELECT agent, owner, append_id, last_seq, finished FROM {agents}
+                "SELECT agent, owner, last_seq, finished FROM {agents}
                 WHERE agent = ANY($1) ORDER BY agent FOR UPDATE"
             )
             .into(),
@@ -188,11 +187,10 @@ impl Writer {
                 )
                 UPDATE {agents} AS agents SET
                     owner = $5,
-                    epoch = agents.epoch + CASE WHEN agents.agent = ANY($7) THEN 1 ELSE 0 END,
-                    append_id = $6,
+                    epoch = agents.epoch + CASE WHEN agents.agent = ANY($6) THEN 1 ELSE 0 END,
                     first_seq = coalesce(agents.first_seq, ends.first_seq),
                     last_seq = ends.last_seq,
-                    finished = agents.agent = ANY($8)
+                    finished = agents.agent = ANY($7)
                 FROM ends WHERE agents.agent = ends.agent
                 RETURNING ends.last_seq, pg_current_xact_id()::text"
             )
@@ -215,9 +213,8 @@ impl Writer {
     /// Appends `batch`, trying again until `deadline`. No other append of its agents may run in
     /// this writer meanwhile.
     pub(crate) async fn append(&self, batch: Batch, deadline: Instant) -> Result<(), Error> {
-        let id = Uuid::new_v4();
         let unanswered = Mutex::new(None);
-        let appended = until(deadline, || self.attempt(&batch, id, deadline, &unanswered)).await;
+        let appended = until(deadline, || self.attempt(&batch, deadline, &unanswered)).await;
         let unanswered = unanswered.into_inner();
         self.remember(&batch, appended.is_ok(), unanswered.as_ref());
         let why = match appended {
@@ -259,19 +256,16 @@ impl Writer {
     async fn attempt(
         &self,
         batch: &Batch,
-        id: Uuid,
         deadline: Instant,
         unanswered: &Mutex<Option<Written>>,
     ) -> Result<(), Failure> {
         let mut checkout = Checkout { db: self.pool.acquire().await?, settled: false };
         let mut tx = checkout.db.begin_with(AssertSqlSafe(self.begin(deadline))).await?;
-        let rows = self.lock(&mut tx, batch, id).await?;
+        let rows = self.lock(&mut tx, batch).await?;
         // With the rows locked, every transaction that wrote to these agents has ended.
         let written = unanswered.lock().clone();
         if let Some(written) = written {
-            let last = |row: &Row| row.append_id == id && row.last_seq.is_some();
-            // Another owner may have appended since.
-            let committed = rows.iter().any(last) || self.find(&mut tx, &written).await?;
+            let committed = self.find(&mut tx, &written).await?;
             *unanswered.lock() = None;
             if committed {
                 return Ok(());
@@ -285,7 +279,7 @@ impl Writer {
                 return Err(refused);
             }
         };
-        let written = self.write(&mut tx, batch, id, &taking).await?;
+        let written = self.write(&mut tx, batch, &taking).await?;
         *unanswered.lock() = Some(written);
         tx.commit().await?;
         *unanswered.lock() = None;
@@ -316,12 +310,7 @@ impl Writer {
     /// Adding waits only for a transaction that is adding the same agent, and locking only for one
     /// that holds a row this one saw committed. Both go in the order of the ids, so no two appends
     /// wait for each other.
-    async fn lock(
-        &self,
-        db: &mut PgConnection,
-        batch: &Batch,
-        id: Uuid,
-    ) -> Result<Vec<Row>, sqlx::Error> {
+    async fn lock(&self, db: &mut PgConnection, batch: &Batch) -> Result<Vec<Row>, sqlx::Error> {
         let known = {
             let taken = self.taken.lock();
             batch.agents.keys().all(|agent| matches!(taken.get(agent), Some(Taken::Committed)))
@@ -331,22 +320,15 @@ impl Writer {
             sqlx::query(AssertSqlSafe(self.sql.add_agents.clone()))
                 .bind(&agents)
                 .bind(self.owner)
-                .bind(id)
                 .execute(&mut *db)
                 .await?;
         }
-        let rows: Vec<(Uuid, Uuid, Uuid, Option<i64>, bool)> =
+        let rows: Vec<(Uuid, Uuid, Option<i64>, bool)> =
             sqlx::query_as(AssertSqlSafe(self.sql.lock_agents.clone()))
                 .bind(&agents)
                 .fetch_all(db)
                 .await?;
-        let row = |(agent, owner, append_id, last_seq, finished)| Row {
-            agent,
-            owner,
-            append_id,
-            last_seq,
-            finished,
-        };
+        let row = |(agent, owner, last_seq, finished)| Row { agent, owner, last_seq, finished };
         Ok(rows.into_iter().map(row).collect())
     }
 
@@ -414,7 +396,6 @@ impl Writer {
         &self,
         db: &mut PgConnection,
         batch: &Batch,
-        id: Uuid,
         taking: &[Uuid],
     ) -> Result<Written, sqlx::Error> {
         let (seq, xid) = sqlx::query_as(AssertSqlSafe(self.sql.write.clone()))
@@ -423,7 +404,6 @@ impl Writer {
             .bind(&batch.events)
             .bind(now_millis() as i64)
             .bind(self.owner)
-            .bind(id)
             .bind(taking)
             .bind(batch.agents_where(|part| part.finished))
             .fetch_one(db)

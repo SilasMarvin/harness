@@ -61,7 +61,6 @@ CREATE TABLE IF NOT EXISTS {schema}.harness_agents (
     agent uuid PRIMARY KEY,
     owner uuid NOT NULL,
     epoch bigint NOT NULL,
-    append_id uuid NOT NULL,
     first_seq bigint,
     last_seq bigint,
     finished boolean NOT NULL
