@@ -1,0 +1,13 @@
+{
+  "agents": [
+    {"policy": "Chat", "tools_at_once": 3, "must_finish": {"act": true},
+     "replies": [{"calls": [{"acts": [{"Wait": 20}, "Record"]}, {"acts": [{"Wait": 100}]},
+                            {"tool": "Finish", "acts": [{"Spawn": {"agent": 1, "lifetime": "call", "join": 100}}]}]}]},
+    {"policy": "Chat", "must_finish": {"act": true},
+     "replies": [{"calls": [{"acts": [{"Wait": 30}]}]}]}
+  ],
+  "clients": [
+    [{"Spawn": {"agent": 0, "lifetime": "detached"}}, {"Wait": 10},
+     {"ShutdownWithGrace": {"grace": 50}}]
+  ]
+}

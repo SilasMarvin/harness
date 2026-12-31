@@ -1,0 +1,12 @@
+{
+  "agents": [
+    {"policy": {"Moves": ["IgnoreInterrupts", "Step", {"StepFor": 25}, "Step"]}, "tools_at_once": 2,
+     "keeps_parked": true, "must_finish": {"act": true},
+     "replies": [{"calls": [{"acts": [{"Wait": 20}, "Record"]}, {"tool": "Finish", "acts": [{"Wait": 50}]}]},
+                 {"calls": [{"acts": [{"Park": {"acts": [{"Wait": 10}]}}, {"Wait": 20}]}]}]}
+  ],
+  "clients": [
+    [{"Spawn": {"agent": 0, "lifetime": "detached"}}, {"Wait": 10},
+     {"Interrupt": {"to": {"Agent": 0}, "note": "Text"}}]
+  ]
+}

@@ -410,7 +410,7 @@ impl Checker<'_> {
                 self.w.seen[i].phase == message.phase
                     && matches!(
                         what,
-                        What::Stopping { stop: Stopping::Shutdown | Stopping::DropHarness, .. }
+                        What::Stopping { stop: Stopping::Shutdown(_) | Stopping::DropHarness, .. }
                     )
             });
             if up || is_endpoint && !down {
@@ -544,7 +544,7 @@ impl Checker<'_> {
     /// Where `runtime` was first told to shut down in `phase`.
     pub(super) fn shutting_down(&self, runtime: usize, phase: usize) -> Option<usize> {
         let stops = |(i, what): &(usize, &What)| {
-            matches!(what, What::Stopping { runtime: r, stop: Stopping::Shutdown | Stopping::DropHarness }
+            matches!(what, What::Stopping { runtime: r, stop: Stopping::Shutdown(_) | Stopping::DropHarness }
                 if *r == runtime)
                 && self.w.seen[*i].phase == phase
         };
@@ -554,7 +554,7 @@ impl Checker<'_> {
     /// Where the first shutdown of `runtime` in `phase` returned.
     pub(super) fn shut_down(&self, runtime: usize, phase: usize) -> Option<usize> {
         let stops = self.between(0, self.w.seen.len()).filter(|(i, what)| {
-            matches!(what, What::Stopping { runtime: r, stop: Stopping::Shutdown } if *r == runtime)
+            matches!(what, What::Stopping { runtime: r, stop: Stopping::Shutdown(_) } if *r == runtime)
                 && self.w.seen[*i].phase == phase
         });
         stops.filter_map(|(i, _)| self.stopped_at(i)).min()

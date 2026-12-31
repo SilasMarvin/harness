@@ -3,6 +3,10 @@
 //! The agent has a root scope, and each middleware chain and tool call has one inside it. A scope
 //! holds the sub-agents spawned under it and the tool calls invoked from it. Stopping one stops the
 //! scopes inside it too, and it is closed once all it holds has ended.
+//!
+//! A tool call that must finish ([`Tool::must_finish`](crate::Tool::must_finish)) puts off a stop
+//! of its scope, and of those around it but the root, until it has ended. A forced stop, which a
+//! cancel and a shutdown are, waits for none.
 
 use std::collections::BTreeMap;
 use std::future::poll_fn;
@@ -40,6 +44,14 @@ struct Scope {
     parent: Option<ScopeId>,
     stop: Arc<Stop>,
     stopped: Option<Cause>,
+    /// Its stop was forced.
+    forced: bool,
+    /// What it is to be stopped for once `finishing` is 0.
+    put_off: Option<Cause>,
+    /// It is the scope of a call that must finish.
+    must_finish: bool,
+    /// The scopes of such calls, itself and those inside it. Not counted for the root.
+    finishing: usize,
     /// What it holds that has not ended, that of the scopes inside it included.
     held: usize,
     /// The scopes directly inside it.
@@ -58,6 +70,10 @@ impl Scope {
             parent,
             stop,
             stopped,
+            forced: false,
+            put_off: None,
+            must_finish: false,
+            finishing: 0,
             held: 0,
             inside: 0,
             agents: Vec::new(),
@@ -105,8 +121,9 @@ impl Scopes {
     }
 
     /// Stop scope `id`, the scopes inside it, and the sub-agents of each, for `cause`. A scope
-    /// already stopped keeps its cause, and so do its sub-agents.
-    pub(super) fn stop(&mut self, id: ScopeId, cause: Cause, after: &mut After) {
+    /// already stopped keeps its cause, and so do its sub-agents. Unless `force`, one with a call
+    /// that must finish is left, with all inside it, to stop once that has ended.
+    pub(super) fn stop(&mut self, id: ScopeId, cause: Cause, force: bool, after: &mut After) {
         // In order, as the scopes are.
         let mut stopped = Vec::new();
         for (inner, scope) in self.open.range_mut(id..) {
@@ -114,15 +131,81 @@ impl Scopes {
             if *inner != id && !scope.parent.is_some_and(inside) {
                 continue;
             }
+            if scope.finishing > 0 && !force {
+                scope.put_off.get_or_insert(cause);
+                continue;
+            }
             stopped.push(*inner);
-            if scope.stopped.is_none() {
-                scope.stopped = Some(cause);
+            let first = scope.stopped.is_none();
+            if first {
+                scope.stopped = scope.put_off.or(Some(cause));
                 scope.stop.fire(after);
+            }
+            if first || force && !scope.forced {
+                scope.forced = force;
                 for agent in &scope.agents {
-                    agent.told.tell(cause);
+                    agent.told.tell(scope.stopped.unwrap_or(cause), force);
                     after.hear(agent.clone());
                 }
             }
+        }
+    }
+
+    /// If the root is stopped, stop by force what that left running.
+    pub(super) fn force(&mut self, after: &mut After) {
+        let root = self.get(ROOT);
+        if let Some(cause) = root.stopped.filter(|_| !root.forced) {
+            self.stop(ROOT, cause, true, after);
+        }
+    }
+
+    /// Whether the call of scope `id`, which is not stopped, may finish whatever stops it but
+    /// force. Once a stop is put off no other call may, except as part of one that does.
+    fn must_finish(&mut self, id: ScopeId) -> bool {
+        let mut at = Some(id);
+        while let Some(id) = at {
+            let scope = self.get(id);
+            if scope.must_finish {
+                break;
+            }
+            if scope.put_off.is_some() {
+                return false;
+            }
+            at = scope.parent;
+        }
+        if !std::mem::replace(&mut self.get(id).must_finish, true) {
+            self.around(id, |_, scope| scope.finishing += 1);
+        }
+        true
+    }
+
+    /// The call of scope `id` has ended, or may be stopped again. Returns whether it had to finish.
+    fn finished(&mut self, id: ScopeId, after: &mut After) -> bool {
+        let Some(scope) = self.open.get_mut(&id) else { return false };
+        if !std::mem::take(&mut scope.must_finish) {
+            return false;
+        }
+        let mut due = None;
+        self.around(id, |id, scope| {
+            scope.finishing -= 1;
+            if scope.finishing == 0 && scope.stopped.is_none() {
+                // The outermost comes last, and its stop reaches those inside it.
+                due = scope.put_off.map(|cause| (id, cause)).or(due);
+            }
+        });
+        if let Some((id, cause)) = due {
+            self.stop(id, cause, false, after);
+        }
+        true
+    }
+
+    /// Do `each` to scope `id` and those around it but the root, the innermost first.
+    fn around(&mut self, id: ScopeId, mut each: impl FnMut(ScopeId, &mut Scope)) {
+        let mut at = id;
+        while at != ROOT {
+            let scope = self.get(at);
+            each(at, scope);
+            at = scope.parent.unwrap_or(ROOT);
         }
     }
 
@@ -160,7 +243,8 @@ impl Scopes {
 
     /// See [`Inner::leave`].
     fn leave(&mut self, id: ScopeId, after: &mut After) {
-        self.stop(id, Cause::Cancelled, after);
+        self.finished(id, after);
+        self.stop(id, Cause::Cancelled, false, after);
         self.get(id).left = true;
         self.forget(id);
     }
@@ -272,7 +356,8 @@ impl CallScope {
         self.driver.with(|inner, after| {
             // First, since what stopped the agent is what stops the scope then.
             inner.hear(after);
-            inner.scopes.stop(self.id, Cause::Cancelled, after);
+            inner.scopes.finished(self.id, after);
+            inner.scopes.stop(self.id, Cause::Cancelled, false, after);
         });
         poll_fn(|cx| {
             let waker = cx.waker().clone();
@@ -346,6 +431,22 @@ impl Driver {
             inner.check_open(scope, after)?;
             inner.scopes.hold(scope);
             Ok(Held(Some(Hold { driver: self.clone(), scope, agent: None })))
+        })
+    }
+
+    /// The call of `scope` must finish. Fails with what stopped it if it is stopped, or is to be.
+    pub(crate) fn must_finish(&self, scope: ScopeId) -> Result<(), Cause> {
+        self.with(|inner, after| {
+            inner.check_open(scope, after)?;
+            inner.scopes.must_finish(scope).then_some(()).ok_or(Cause::Cancelled)
+        })
+    }
+
+    /// The call of `scope` may be stopped again. Returns whether it had to finish.
+    pub(crate) fn may_stop(&self, scope: ScopeId) -> bool {
+        self.with(|inner, after| {
+            inner.hear(after);
+            inner.scopes.finished(scope, after)
         })
     }
 
@@ -513,7 +614,7 @@ mod tests {
         let harness = Harness::builder(Arc::new(NoopJournal)).build();
         let cx = Cx::for_test(&harness);
         let held = cx.driver().hold(ROOT).unwrap_or_else(|_| panic!("it runs"));
-        cx.driver().told.tell(Cause::ParentFinished);
+        cx.driver().told.tell(Cause::ParentFinished, false);
         drop(held);
         assert_eq!(cx.driver().inner.lock().state.stop(), Some(Cause::ParentFinished));
     }

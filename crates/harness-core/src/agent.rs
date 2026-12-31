@@ -203,6 +203,10 @@ impl AgentHandle {
     /// Sub-agents that belong to an interrupted call are cancelled when it ends, and the call
     /// waits for them; ones that belong to the agent or are detached keep running.
     ///
+    /// A call that must finish ([`Tool::must_finish`](crate::Tool::must_finish)) is not stopped,
+    /// nor is one in a sub-agent that is cancelled so. The interrupt is journaled and reported once
+    /// it has returned, after its result.
+    ///
     /// Does nothing while the agent rests, or once it is cancelled or has finished, and its note is
     /// dropped then, as it is for an interrupt no session call reports, or whose write fails. The
     /// agent rests from when it waits for input until it takes a delivery or begins a session call.

@@ -50,6 +50,7 @@ mod calls;
 mod errors;
 mod interrupts;
 mod messages;
+mod must_finish;
 mod parks;
 mod reports;
 mod starts;
@@ -1181,7 +1182,7 @@ impl Checker<'_> {
             let covers = *runtime == life.runtime
                 && match stop {
                     Stopping::Cancel(agent) => over.iter().any(|life| life.agent == *agent),
-                    Stopping::Shutdown | Stopping::DropHarness => true,
+                    Stopping::Shutdown(_) | Stopping::DropHarness => true,
                     Stopping::Interrupt(..) | Stopping::CloseInbox(_) => false,
                 };
             if covers {
@@ -1298,9 +1299,12 @@ impl Checker<'_> {
                             let of = |life: &&Life| life.agent == *a && *begun > life.from;
                             over.iter().any(of) && done.is_some_and(|done| done < ended)
                         }
-                        Stopping::Shutdown => self.at(*begun) < self.at(ended),
+                        Stopping::Shutdown(_) => self.at(*begun) < self.at(ended),
                         _ => false,
                     });
+                    // A call that must finish keeps the sub-agents that belong to it.
+                    let kept = over.iter().position(|life| self.is_kept_by_call(life));
+                    let told = &over[1..kept.map_or(over.len(), |kept| kept + 1)];
                     let finished = |life: &&&Life| {
                         life.ended.is_some_and(|parent| self.at(parent) < self.at(ended))
                     };
@@ -1308,7 +1312,7 @@ impl Checker<'_> {
                         let detail =
                             format!("{stop:?} at #{begun} came before its policy returned");
                         wrong("none", detail);
-                    } else if let Some(parent) = over[1..].iter().find(finished) {
+                    } else if let Some(parent) = told.iter().find(finished) {
                         let detail = format!("{} finished before it", self.name(parent.agent));
                         wrong("none-of-parent", detail);
                     }

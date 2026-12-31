@@ -22,6 +22,7 @@ use crate::foreign::discard;
 use crate::id::AgentId;
 use crate::mailbox::Delivery;
 use crate::router::Router;
+use crate::watched::Stop;
 
 /// One request, shared by the call that made it and the delivery that carries it. It is answered or
 /// withdrawn, once and never both: an answer its sender was told arrived is the one the request
@@ -137,8 +138,9 @@ impl Drop for Withdraw {
 /// Who makes a request.
 pub(crate) enum Requester<'a> {
     /// An agent, whose stop ends the wait with [`Error::Cancelled`] and whose finish ends it with
-    /// [`Error::Closed`]. Its wait counts toward a cycle if `blocks`.
-    Agent { driver: &'a Driver, blocks: bool },
+    /// [`Error::Closed`], once `scope`, which the request is made in, has stopped too. Its wait
+    /// counts toward a cycle if `blocks`.
+    Agent { driver: &'a Driver, scope: &'a Stop, blocks: bool },
     /// An endpoint.
     Endpoint(AgentId),
 }
@@ -153,13 +155,13 @@ pub(crate) async fn request(
 ) -> Result<Delivery> {
     let content = checked_content(content, "the content")?;
     let (me, agent, blocks) = match requester {
-        Requester::Agent { driver, blocks } => (driver.id, Some(driver), blocks),
+        Requester::Agent { driver, scope, blocks } => (driver.id, Some((driver, scope)), blocks),
         Requester::Endpoint(id) => (id, None, false),
     };
     if agent.is_some() && me == to {
         return Err(Error::RequestToSelf);
     }
-    if agent.is_some_and(|agent| agent.over.is_fired()) {
+    if agent.is_some_and(|(agent, _)| agent.over.is_fired()) {
         return Err(Error::Closed);
     }
     let route = router.route(to)?;
@@ -168,9 +170,10 @@ pub(crate) async fn request(
     let _withdraw = Withdraw(ask.clone());
     route.deliver(Delivery::request(me, content, Question { ask: ask.clone(), to }))?;
     let ended = async {
-        let Some(agent) = agent else { return std::future::pending().await };
-        // The agent's finish stops it too.
+        let Some((agent, scope)) = agent else { return std::future::pending().await };
+        // The agent's finish stops it too. A call that must finish outlives either.
         agent.stopped.signal().wait().await;
+        scope.signal().wait().await;
         agent.stop_cause().map_or(Error::Closed, |_| Error::Cancelled)
     };
     let failure = tokio::select! {

@@ -439,9 +439,11 @@ impl Actor {
                 }
                 Act::Invoke(acts) => {
                     let Some(cx) = &self.cx else { return Ok(()) };
-                    let tool = Arc::new(
-                        SimTool::new(self.world.clone(), self.runtime, "act").apart(self.apart),
-                    );
+                    let entry = self.entry(cx.agent_id());
+                    let plan = entry.and_then(|entry| self.world.plan.agents.get(entry));
+                    let tool = SimTool::new(self.world.clone(), self.runtime, "act");
+                    let must_finish = plan.is_some_and(|plan| plan.must_finish.invoked);
+                    let tool = Arc::new(tool.apart(self.apart).must_finish(must_finish));
                     let tools = Arc::new(ToolSet::new(vec![tool]).expect("one tool"));
                     let call = Call { acts: acts.clone(), ..Call::default() };
                     let input = serde_json::to_value(call).expect("a call is JSON");
@@ -494,7 +496,11 @@ impl Actor {
                 }
                 Act::Shutdown if self.cx.is_none() => {
                     let world = self.world.clone();
-                    self.world.until(None, world.shutdown(self.runtime)).await;
+                    self.world.until(None, world.shutdown(self.runtime, 0)).await;
+                }
+                Act::ShutdownWithGrace { grace, give_up } if self.cx.is_none() => {
+                    let world = self.world.clone();
+                    self.world.until(*give_up, world.shutdown(self.runtime, *grace)).await;
                 }
                 Act::DropHarness if self.cx.is_none() => {
                     drop(self.world.with(|w| w.runtimes[self.runtime].harness.take()));
@@ -505,7 +511,10 @@ impl Actor {
                         harness.outside.store(true, Ordering::SeqCst);
                     }
                 }
-                Act::Shutdown | Act::DropHarness | Act::DropHarnessOutside => {}
+                Act::Shutdown
+                | Act::ShutdownWithGrace { .. }
+                | Act::DropHarness
+                | Act::DropHarnessOutside => {}
                 Act::Together { each, give_up } => {
                     let each = each.iter().map(|acts| self.all(acts));
                     self.world.until(*give_up, futures::future::join_all(each)).await;

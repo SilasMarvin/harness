@@ -89,6 +89,20 @@ pub struct AgentPlan {
     /// What dropping each of its tools does.
     #[serde(default)]
     pub tools_dropped: Vec<Act>,
+    #[serde(default)]
+    pub must_finish: MustFinish,
+}
+
+/// Whose calls must finish.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MustFinish {
+    /// Those of its tool `act`.
+    pub act: bool,
+    /// Those of its tool `finish`.
+    pub finish: bool,
+    /// Those that its code makes with [`Act::Invoke`].
+    pub invoked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -305,6 +319,12 @@ pub enum Act {
         agent: usize,
     },
     Shutdown,
+    /// The same, giving the calls that must finish this long, dropped after `give_up`.
+    ShutdownWithGrace {
+        grace: Micros,
+        #[serde(default)]
+        give_up: Option<Micros>,
+    },
     DropHarness,
     /// Drops it where the executor cannot spawn.
     DropHarnessOutside,
@@ -934,7 +954,13 @@ impl Generator {
             spawn_fails: self.maybe(60, Self::ending),
             dropped: self.maybe(20, Self::callback).unwrap_or_default(),
             tools_dropped: self.maybe(30, Self::callback).unwrap_or_default(),
+            must_finish: self.maybe(3, Self::must_finish).unwrap_or_default(),
         }
+    }
+
+    fn must_finish(&mut self) -> MustFinish {
+        let mut one_in_two = || self.rng.one_in(2);
+        MustFinish { act: one_in_two(), finish: one_in_two(), invoked: one_in_two() }
     }
 
     fn in_model(&mut self) -> Vec<Act> {
@@ -1255,7 +1281,8 @@ impl Generator {
             30 | 31 => Act::Join { agent, wait: 5_000 },
             32..=35 => self.resume(agent),
             36 => Act::Abandon { agent },
-            37 | 38 => Act::Shutdown,
+            37 => Act::Shutdown,
+            38 => Act::ShutdownWithGrace { grace: self.time(), give_up: self.maybe(4, Self::time) },
             _ => Act::DropHarness,
         }
     }

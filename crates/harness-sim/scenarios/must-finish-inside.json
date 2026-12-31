@@ -1,0 +1,16 @@
+{
+  "agents": [
+    {"policy": {"Moves": ["IgnoreInterrupts", "Step", "Step"]}, "must_finish": {"invoked": true},
+     "replies": [{"calls": [{"acts": [{"Together": {"each": [[{"Invoke": [{"Wait": 20}]}],
+                                                            [{"Wait": 15}, {"Invoke": [{"Wait": 20}]}]]}},
+                                      {"Wait": 50}]}]},
+                 {"calls": [{"acts": [{"Spawn": {"agent": 1, "lifetime": "call", "join": 100}}]}]}]},
+    {"policy": "Chat", "must_finish": {"act": true},
+     "replies": [{"calls": [{"acts": [{"Wait": 20}]}]}]}
+  ],
+  "clients": [
+    [{"Spawn": {"agent": 0, "lifetime": "detached"}}, {"Wait": 10},
+     {"Interrupt": {"to": {"Agent": 0}, "note": "Text"}}, {"Wait": 20},
+     {"Interrupt": {"to": {"Agent": 0}, "note": "None"}}]
+  ]
+}

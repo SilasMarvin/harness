@@ -175,7 +175,7 @@ async fn process(world: Arc<World>, phase: usize) {
     let grace = hash(&[world.plan.schedule.seed, 77, phase as u64]) % 4;
     world.wait([0, 10, 200, 20_000][grace as usize]).await;
     for runtime in 0..runtimes {
-        world.shutdown(runtime).await;
+        world.shutdown(runtime, 0).await;
         if world.harness(runtime).is_none() {
             // Dropping it does not wait for its agents.
             sim.wait(PATIENCE).await;
@@ -285,7 +285,7 @@ fn probe(world: &Arc<World>, now: Micros) -> Vec<Probe> {
             }
         }
         drop(harness);
-        probed.shutdown(0).await;
+        probed.shutdown(0, 0).await;
     });
     leave(world, &end);
     world.with(|w| {

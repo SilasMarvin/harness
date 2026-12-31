@@ -14,6 +14,7 @@ use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use futures::FutureExt;
 use futures::channel::oneshot;
@@ -184,6 +185,7 @@ pub enum What {
         call: u64,
         tool_use: Option<String>,
         invoked: bool,
+        must_finish: bool,
         input: Arc<Value>,
     },
     /// `None` when the tool was dropped before it returned.
@@ -548,7 +550,8 @@ pub enum Stopping {
     /// With its note, and the delivery whose work it is for if it names one.
     Interrupt(AgentId, Option<Arc<Message>>, Option<DeliveryId>),
     CloseInbox(AgentId),
-    Shutdown,
+    /// It gives the calls that must finish this long.
+    Shutdown(Micros),
     /// The last handle on the `Harness` is dropped.
     DropHarness,
 }
@@ -914,7 +917,7 @@ impl World {
             }
             (Fault::Shutdown(at), _) if at == now => {
                 let world = self.clone();
-                self.sim().spawn_task(async move { world.shutdown(runtime).await });
+                self.sim().spawn_task(async move { world.shutdown(runtime, 0).await });
             }
             (Fault::Abandoned(at), _) if at == now => {
                 let wait = self.with(|w| w.waits.pop());
@@ -1028,23 +1031,30 @@ impl World {
         }
     }
 
-    pub async fn shutdown(self: &Arc<Self>, runtime: usize) {
+    /// Shut `runtime` down, giving the calls that must finish `grace`.
+    pub async fn shutdown(self: &Arc<Self>, runtime: usize, grace: Micros) {
         if let Some(harness) = self.harness(runtime) {
-            self.shut_down(runtime, harness).await;
+            self.shut_down(runtime, grace, harness).await;
         }
     }
 
     /// Shut down a harness that the clients dropped and something they began still uses.
     pub async fn shutdown_used(self: &Arc<Self>, runtime: usize) {
         if let Some(harness) = self.with(|w| w.runtimes[runtime].used.upgrade()) {
-            self.shut_down(runtime, harness).await;
+            self.shut_down(runtime, 0, harness).await;
         }
     }
 
-    async fn shut_down(self: &Arc<Self>, runtime: usize, harness: Arc<Owned>) {
-        let stop = self.saw(What::Stopping { runtime, stop: Stopping::Shutdown });
+    async fn shut_down(self: &Arc<Self>, runtime: usize, grace: Micros, harness: Arc<Owned>) {
+        let stop = self.saw(What::Stopping { runtime, stop: Stopping::Shutdown(grace) });
+        let shutdown = async {
+            match grace {
+                0 => harness.shutdown().await,
+                _ => harness.shutdown_with_grace(Duration::from_micros(grace)).await,
+            }
+        };
         // A waker or a destructor of the simulator's own may panic in it.
-        let _ = AssertUnwindSafe(self.sim().hot_async(harness.shutdown())).catch_unwind().await;
+        let _ = AssertUnwindSafe(self.sim().hot_async(shutdown)).catch_unwind().await;
         self.saw(What::Stopped { stop, ok: true });
     }
 
@@ -1385,9 +1395,10 @@ impl What {
             What::ModelCall { agent, messages, .. } => {
                 format!("model   {} called with {}", name(agent), brief(messages))
             }
-            What::ToolStarted { agent, call, tool_use, invoked, .. } => {
+            What::ToolStarted { agent, call, tool_use, invoked, must_finish, .. } => {
                 let how = if *invoked { "invoked" } else { "called" };
-                format!("tool    {} {how}, tool use {tool_use:?}, call {call}", name(agent))
+                let must = if *must_finish { ", which must finish" } else { "" };
+                format!("tool    {} {how}, tool use {tool_use:?}, call {call}{must}", name(agent))
             }
             What::LayerEnded { call, returned } => {
                 format!("layer   call {call} {}", if *returned { "returned" } else { "dropped" })
@@ -1457,7 +1468,10 @@ impl What {
                     format!("interrupt {}{of} with note {note:?}", name(agent))
                 }
                 Stopping::CloseInbox(agent) => format!("close the inbox of {}", name(agent)),
-                Stopping::Shutdown => format!("shutdown of runtime {runtime}"),
+                Stopping::Shutdown(0) => format!("shutdown of runtime {runtime}"),
+                Stopping::Shutdown(grace) => {
+                    format!("shutdown of runtime {runtime}, with a grace of {grace}µs")
+                }
                 Stopping::DropHarness => format!("runtime {runtime} is dropped"),
             },
             What::Stopped { stop, ok } => {

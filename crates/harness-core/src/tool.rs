@@ -102,6 +102,28 @@ pub trait Tool: Send + Sync + 'static {
         input: Self::Input,
         cx: Cx,
     ) -> impl Future<Output = Result<Self::Output, ToolError>> + Send;
+    /// Whether a call to this tool that has started must finish, as one that writes something no
+    /// reader may see half of. Read before each call. The default is false.
+    ///
+    /// Only a cancel of the agent, or of one it belongs to, and a shutdown of the harness stop such
+    /// a call; [`Harness::shutdown_with_grace`](crate::Harness::shutdown_with_grace) gives it time
+    /// to finish first. An interrupt, a dropped [`dispatch`](crate::Session::dispatch), a failed
+    /// journal write, and the end of the policy, the agent or the call that a sub-agent belongs to
+    /// wait for it instead, in the agent and in the sub-agents they stop. So the result of a call
+    /// that answers the model is journaled before the interrupt is reported, unless the journal
+    /// has failed.
+    ///
+    /// - A call that waits in tool middleware has not started, and is stopped as any other. One
+    ///   that has started keeps the middleware around it until that returns.
+    /// - One made with [`Cx::invoke_tool`] keeps the call that made it too, but dropping its future
+    ///   ends it. While a stop waits for it, another such call made beside it is `cancelled`.
+    /// - While it is [`parked`](Cx::parked) it is stopped as any other.
+    /// - The call must end by itself: nothing but a cancel or a shutdown ends one that hangs.
+    /// - A process that is killed stops it anywhere. What must hold then too, such as a file that
+    ///   is never half written, the tool ensures itself, as by renaming a finished file into place.
+    fn must_finish(&self) -> bool {
+        false
+    }
     /// The result of a call to this tool that a resumed agent's journal left unanswered, read
     /// before the agent runs. `None` answers it with an `unknown outcome` error result, and so does
     /// a [`ToolError::Cancelled`]. It runs while the agent is being resumed, so it must only read
@@ -517,6 +539,10 @@ pub trait DynTool: Send + Sync {
     /// Run the tool. A [`ToolError::Failed`] is the error result its caller sees: the model, or
     /// a tool that called it with [`Cx::invoke_tool`].
     async fn invoke(&self, input: Value, cx: Cx) -> Result<ToolValue, ToolError>;
+    /// See [`Tool::must_finish`]. The default is false.
+    fn must_finish(&self) -> bool {
+        false
+    }
     /// See [`Tool::recover`]. The default returns `None`.
     async fn recover(&self, call: UnansweredCall) -> Option<Result<ToolValue, ToolError>> {
         drop(call);
@@ -540,6 +566,9 @@ impl<T: Tool> DynTool for T {
         let input = serde_json::from_value(input)
             .map_err(|e| ToolError::message(format!("invalid arguments: {e}")))?;
         self.call(input, cx).await?.into_value()
+    }
+    fn must_finish(&self) -> bool {
+        Tool::must_finish(self)
     }
     async fn recover(&self, call: UnansweredCall) -> Option<Result<ToolValue, ToolError>> {
         Tool::recover(self, call).await.map(|r| r.and_then(ToolOutput::into_value))
