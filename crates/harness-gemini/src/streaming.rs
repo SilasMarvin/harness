@@ -375,7 +375,7 @@ impl Body {
                     Block::Thinking(Thinking {
                         text: summary,
                         signature,
-                        api: Some(Gemini::FILES.into()),
+                        api: Some(Gemini::API.into()),
                         unbound: true,
                     })
                 }),

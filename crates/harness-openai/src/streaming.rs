@@ -120,7 +120,7 @@ impl Reply {
             let text = std::mem::take(&mut self.thinking);
             content.push(Block::Thinking(Thinking {
                 text,
-                api: Some(OpenAI::FILES.into()),
+                api: Some(OpenAI::API.into()),
                 ..Default::default()
             }));
         }

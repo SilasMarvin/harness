@@ -180,7 +180,7 @@ async fn every_source_is_sent_from_both_places_and_the_same_after_a_resume() {
     let (image, document) = (inline("image/png", PNG), inline("application/pdf", PDF));
     let url = |url| json!({"type": "url", "url": url});
     let file = |id| json!({"type": "file", "file_id": id});
-    let anthropic = |id: &str| Source::file(Anthropic::FILES, id);
+    let anthropic = |id: &str| Source::file(Anthropic::API, id);
     let cases = [
         (
             media(Source::inline("image/png", PNG), Source::inline("application/pdf", PDF)),

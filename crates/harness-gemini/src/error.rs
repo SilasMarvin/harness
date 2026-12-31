@@ -23,7 +23,7 @@ impl ApiError {
         if self.message.starts_with("The input token count exceeds the maximum") {
             return Some(ProviderErrorKind::ContextOverflow);
         }
-        if ["Unable to process input", "Unsupported MIME type"]
+        if ["Unable to process input", "Unsupported MIME type", "Unsupported mime_type"]
             .iter()
             .any(|start| self.message.starts_with(start))
         {
@@ -70,6 +70,7 @@ pub(crate) fn is_blocked(code: &str) -> bool {
     matches!(
         code,
         "safety"
+            | "jailbreak"
             | "recitation"
             | "language"
             | "prohibited_content"

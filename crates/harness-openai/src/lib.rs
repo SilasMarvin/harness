@@ -86,7 +86,7 @@ const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 ///
 /// An [`Image`](Block::Image) is sent inline or as its URL. A [`Document`](Block::Document) is a
 /// PDF, sent inline, under its title or as `document.pdf`, or as a file uploaded to the API
-/// ([`OpenAI::FILES`]). Other sources are unsupported.
+/// ([`OpenAI::API`]). Other sources are unsupported.
 ///
 /// A reply has [`ToolUse`](Block::ToolUse) blocks only if the model finished it: one that stopped
 /// for any reason but `EndTurn` or `ToolUse`, such as the output token limit, has none, since its
@@ -139,7 +139,7 @@ impl std::fmt::Debug for OpenAI {
 impl OpenAI {
     /// The name of the API in [`Source::file`], for files uploaded to it, and in
     /// [`Thinking::api`](harness_core::Thinking::api).
-    pub const FILES: &str = "openai";
+    pub const API: &str = "openai";
 
     /// A builder with nothing set.
     pub fn builder() -> OpenAIBuilder {
@@ -149,7 +149,7 @@ impl OpenAI {
     pub(crate) fn build_wire(&self, req: &ModelRequest) -> Result<wire::Request, ProviderError> {
         check_temperature(&req.params)?;
         let mut messages: Vec<wire::Message> = Vec::with_capacity(req.messages.len());
-        for m in &without_foreign_reasoning(&req.messages, Self::FILES) {
+        for m in &without_foreign_reasoning(&req.messages, Self::API) {
             messages.extend(self.message_to_wire(m)?);
         }
         let tools: Vec<wire::Tool> = req
@@ -495,7 +495,7 @@ fn content_part(b: &Block, place: &str) -> Result<ContentPart, ProviderError> {
                         file_data: format!("data:{media_type};base64,{data}"),
                     }
                 }
-                Source::File { api, file_id } if api == OpenAI::FILES => {
+                Source::File { api, file_id } if api == OpenAI::API => {
                     FileRef::Id { file_id: file_id.clone() }
                 }
                 source => return Err(unsupported_source(NAME, b, source)),

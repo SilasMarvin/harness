@@ -378,13 +378,12 @@ impl Body {
         Ok(match self {
             Body::Text(text) => Block::text(text),
             Body::Thinking { text, signature } => {
-                let api = Some(Anthropic::FILES.into());
+                let api = Some(Anthropic::API.into());
                 Block::Thinking(Thinking { text, signature, api, ..Default::default() })
             }
-            Body::RedactedThinking(data) => Block::RedactedThinking(RedactedThinking {
-                data,
-                api: Some(Anthropic::FILES.into()),
-            }),
+            Body::RedactedThinking(data) => {
+                Block::RedactedThinking(RedactedThinking { data, api: Some(Anthropic::API.into()) })
+            }
             // The start event carries a placeholder `input` (usually `{}`); when deltas follow,
             // their concatenated `partial_json` is the real input.
             Body::ToolUse { id, name, input, partial_json } => {

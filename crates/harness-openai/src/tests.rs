@@ -1567,7 +1567,7 @@ fn an_image_and_a_pdf_are_sent_from_where_the_api_can_read_them() {
         Image::new(Source::url("https://example.com/a.png")).into(),
         Document::new(pdf.clone()).into(),
         Document::new(pdf).with_title("lease.pdf").into(),
-        Document::new(Source::file(OpenAI::FILES, "file-1")).with_title("lease.pdf").into(),
+        Document::new(Source::file(OpenAI::API, "file-1")).with_title("lease.pdf").into(),
     ];
     let wire = provider().build_wire(&request(vec![message(Role::User, content)])).unwrap();
     let data = "data:application/pdf;base64,cGRm";
@@ -1588,7 +1588,7 @@ fn media_the_api_cannot_read_is_unsupported() {
     let user = |block: Block| vec![message(Role::User, vec![block])];
     let file = Source::file("other", "file-1");
     for (block, needle) in [
-        (Image::new(Source::file(OpenAI::FILES, "file-1")).into(), "`image` block in a file of"),
+        (Image::new(Source::file(OpenAI::API, "file-1")).into(), "`image` block in a file of"),
         (Image::new(Source::reference("r")).into(), "a reference that nothing resolved"),
         (Document::new(url()).into(), "`attached_document` block at a URL"),
         (Document::new(file).into(), "`attached_document` block in a file of `other`"),

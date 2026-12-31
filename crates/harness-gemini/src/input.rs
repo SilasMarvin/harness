@@ -131,7 +131,7 @@ fn output(message: &Message) -> Result<Vec<Step>, ProviderError> {
     for block in &message.content {
         steps.push(match block {
             Block::Thinking(Thinking { text, signature, api, .. }) => {
-                if api.as_deref() != Some(Gemini::FILES) {
+                if api.as_deref() != Some(Gemini::API) {
                     continue;
                 }
                 let summary = if text.is_empty() { vec![] } else { vec![Content::text(text)] };
@@ -213,7 +213,7 @@ fn media(source: &Source, block: &Block) -> Result<Media, ProviderError> {
         Source::Url { url, media_type } => {
             Ok(Media { uri: Some(url.clone()), mime_type: media_type.clone(), ..Media::default() })
         }
-        Source::File { api, file_id } if api == Gemini::FILES => {
+        Source::File { api, file_id } if api == Gemini::API => {
             Ok(Media { uri: Some(file_id.clone()), ..Media::default() })
         }
         Source::File { .. } | Source::Reference { .. } => {

@@ -63,7 +63,7 @@ const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 ///
 /// # Reasoning
 ///
-/// A thought becomes a [`Thinking`](harness_core::Thinking) block of the API [`Gemini::FILES`],
+/// A thought becomes a [`Thinking`](harness_core::Thinking) block of the API [`Gemini::API`],
 /// with what `thinking_summaries` asks for as its text. The API requires the ones of the turn in
 /// progress, the messages after the last user message, to be sent back. Its signatures cover
 /// nothing that came before a thought, so
@@ -88,7 +88,7 @@ const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 ///
 /// A user message and a tool result, failed or not, take an [`Image`](harness_core::Image) and a
 /// [`Document`](harness_core::Document), each inline, at a URL, or in a file uploaded to the API
-/// (of [`Gemini::FILES`], with the file's `uri` as its id). A URL whose server does not say what it
+/// (of [`Gemini::API`], with the file's `uri` as its id). A URL whose server does not say what it
 /// holds needs a [media type](harness_core::Source::typed_url). The API has no place for a
 /// document's title, so it is not sent: where the model should know a file by its name, say it in a
 /// text block.
@@ -139,7 +139,7 @@ impl std::fmt::Debug for Gemini {
 impl Gemini {
     /// The name of the API in [`Source::file`](harness_core::Source::file), for files uploaded to
     /// it, and in [`Thinking::api`](harness_core::Thinking::api).
-    pub const FILES: &str = "gemini";
+    pub const API: &str = "gemini";
 
     /// A builder with nothing set.
     pub fn builder() -> GeminiBuilder {

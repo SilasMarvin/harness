@@ -227,7 +227,7 @@ fn media_is_sent_from_every_source_in_messages_and_in_results() {
         Image::new(inline).into(),
         Document::new(Source::url(url)).with_title("a").into(),
         Document::new(Source::typed_url("application/pdf", url)).into(),
-        Image::new(Source::file(Gemini::FILES, file)).into(),
+        Image::new(Source::file(Gemini::API, file)).into(),
     ];
     let media = json!([
         {"type": "image", "data": "AAAA", "mime_type": "image/png"},
@@ -582,6 +582,8 @@ fn errors_are_the_same_kind_from_a_response_and_from_a_stream() {
     let damaged =
         "Unable to process input: the file or media data is empty, corrupted, or malformed.";
     let image = "Unable to process input image. Please retry or report in https://a.b";
+    let inline =
+        "Unsupported mime_type 'application/zip' in document content. Only application/pdf";
     let unfetched = "Cannot fetch content from the provided URL. Please ensure the URL is valid \
                      and accessible. Status: URL_ERROR-ERROR_OTHER";
     for (status, code, message, kind) in [
@@ -589,7 +591,9 @@ fn errors_are_the_same_kind_from_a_response_and_from_a_stream() {
         (400, "invalid_request", overflow, ContextOverflow),
         (400, "invalid_request", damaged, UnreadableMedia),
         (400, "invalid_request", image, UnreadableMedia),
+        // Of what a URL holds, and of inline data.
         (400, "invalid_request", "Unsupported MIME type: application/zip", UnreadableMedia),
+        (400, "invalid_request", inline, UnreadableMedia),
         (400, "invalid_request", unfetched, InvalidRequest),
         (401, "authentication", "m", Auth),
         (402, "payment_required", "m", Other),
@@ -624,13 +628,17 @@ async fn complete(status: &str, body: Value) -> (Vec<ProviderEvent>, String) {
 
 #[tokio::test]
 async fn a_request_that_a_policy_blocks_is_refused_by_the_model() {
-    let blocked = json!({"error": {"code": "prohibited_content", "message": "m"}});
-    let (events, received) = complete("400 Bad Request", blocked).await;
-    let [ProviderEvent::Done { content, stop, .. }] = &events[..] else { panic!("{events:?}") };
-    assert!(content.is_empty() && *stop == StopReason::Refusal);
-    let received = received.to_lowercase();
-    assert!(received.starts_with("post /v1beta/interactions http/1.1"), "{received}");
-    assert!(received.contains("x-goog-api-key: secret-key"), "{received}");
+    for code in ["safety", "jailbreak", "prohibited_content", "blocklist"] {
+        let blocked = json!({"error": {"code": code, "message": "m"}});
+        let (events, received) = complete("400 Bad Request", blocked).await;
+        let [ProviderEvent::Done { content, stop, .. }] = &events[..] else {
+            panic!("{code}: {events:?}")
+        };
+        assert!(content.is_empty() && *stop == StopReason::Refusal);
+        let received = received.to_lowercase();
+        assert!(received.starts_with("post /v1beta/interactions http/1.1"), "{received}");
+        assert!(received.contains("x-goog-api-key: secret-key"), "{received}");
+    }
 }
 
 #[tokio::test]

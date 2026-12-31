@@ -113,7 +113,7 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 ///
 /// A user message and a tool result take an [`Image`](Block::Image) and a
 /// [`Document`](Block::Document), each inline, at a URL, or in a file uploaded to the API
-/// ([`Anthropic::FILES`]). An inline document is an `application/pdf`, or a `text/plain` in UTF-8.
+/// ([`Anthropic::API`]). An inline document is an `application/pdf`, or a `text/plain` in UTF-8.
 /// A tool result with `is_error` set takes only text, so with either of them it is unsupported. For
 /// what else the API's documents can do, such as citations, send a [`Custom`](Block::Custom) block
 /// tagged `document` in the API's own form, which a user message takes.
@@ -204,7 +204,7 @@ impl std::fmt::Debug for Credential {
 impl Anthropic {
     /// The name of the API in [`Source::file`], for files uploaded to it, and in
     /// [`Thinking::api`](harness_core::Thinking::api).
-    pub const FILES: &str = "anthropic";
+    pub const API: &str = "anthropic";
 
     /// A builder with nothing set.
     pub fn builder() -> AnthropicBuilder {
@@ -214,7 +214,7 @@ impl Anthropic {
     pub(crate) fn build_wire(&self, req: &ModelRequest) -> Result<wire::Request, ProviderError> {
         check_temperature(&req.params)?;
         let (system, messages) = split_messages(
-            &without_foreign_reasoning(&req.messages, Self::FILES),
+            &without_foreign_reasoning(&req.messages, Self::API),
             self.system_in_place,
         )?;
         let tools = req
@@ -782,7 +782,7 @@ fn document_to_wire(source: &Source, b: &Block) -> Result<MediaSource, ProviderE
 fn source_to_wire(source: &Source, b: &Block) -> Result<MediaSource, ProviderError> {
     match source {
         Source::Url { url, .. } => Ok(MediaSource::Url { url: url.clone() }),
-        Source::File { api, file_id } if api == Anthropic::FILES => {
+        Source::File { api, file_id } if api == Anthropic::API => {
             Ok(MediaSource::File { file_id: file_id.clone() })
         }
         Source::File { .. } | Source::Inline { .. } | Source::Reference { .. } => {
