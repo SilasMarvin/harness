@@ -1201,6 +1201,11 @@ async fn remove_superseded_keeps_what_resume_and_policies_read() {
         tags(&left),
         ["agent_spawned", "custom", "context_checkpoint", "message_appended", "message_appended"]
     );
+    for from in 0..=left.last().unwrap().seq + 1 {
+        let loaded: Vec<Record> = db.load_from(agent, from).try_collect().await.unwrap();
+        let expected: Vec<Record> = left.iter().filter(|r| r.seq >= from).map(copy).collect();
+        assert_eq!(loaded, expected, "from {from}, also where that record was removed");
+    }
     assert_eq!(db.remove_superseded(agent).await.unwrap(), 0);
     assert_eq!(db.remove_superseded(plain).await.unwrap(), 0, "no checkpoint");
     assert_eq!(db.load(plain).try_collect::<Vec<_>>().await.unwrap().len(), 2);

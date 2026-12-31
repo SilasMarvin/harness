@@ -889,7 +889,15 @@ impl Journal for SqliteJournal {
     }
 
     fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>> {
-        self.records(0, Some(agent))
+        self.load_from(agent, 0)
+    }
+
+    fn load_from(
+        &self,
+        agent: AgentId,
+        from_seq: u64,
+    ) -> BoxStream<'static, Result<Record, Error>> {
+        self.records(from_seq, Some(agent))
     }
 
     fn load_resume(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>> {

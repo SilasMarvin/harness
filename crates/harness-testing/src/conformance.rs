@@ -69,6 +69,7 @@ pub trait JournalStore: Send + Sync {
 /// - a resume that names the newest record it read is refused once the agent has a newer one, and
 ///   one of several concurrent appends resuming an agent wins;
 /// - an append whose future is dropped keeps all of its events or none;
+/// - `load_from` yields what `load` does from the given sequence on, whatever that is;
 /// - `load_resume` starts at the newest context checkpoint, and `agents` lists every agent once.
 ///
 /// It does not cut the storage as a crash would, or make it fail; a journal needs tests of its own
@@ -100,6 +101,7 @@ pub async fn check_journal<S: JournalStore>(new_store: impl Fn() -> S) {
     checked("resumed agents", resumed_agents(&new_store())).await;
     checked("concurrent resumes", concurrent_resumes(&new_store())).await;
     checked("a resume while the agent finishes", resume_and_finish(&new_store())).await;
+    checked("load_from", from_a_sequence(&new_store())).await;
     checked("load_resume", resume(&new_store())).await;
     checked("concurrent appends", concurrent(&new_store())).await;
     checked("dropped appends", dropped(&new_store())).await;
@@ -221,6 +223,8 @@ async fn empty<S: JournalStore>(store: &S) {
     holds(&*journal, agent, &[], "an empty journal").await;
     let resume: Vec<Record> = journal.load_resume(agent).try_collect().await.unwrap();
     assert!(resume.is_empty(), "load_resume of an unknown agent is empty");
+    let from: Vec<Record> = journal.load_from(agent, 0).try_collect().await.unwrap();
+    assert!(from.is_empty(), "load_from of an unknown agent is empty");
 }
 
 /// One of every durable event, and values a storage format can get wrong.
@@ -385,6 +389,56 @@ async fn new_agents<S: JournalStore>(store: &S) {
     }
     assert_eq!(won, 1, "of concurrent appends starting one agent, how many succeed");
     assert_eq!(load(&*journal, c).await.len(), 2, "records of concurrently started agent");
+}
+
+async fn load_from(journal: &dyn Journal, agent: AgentId, from_seq: u64) -> Vec<Record> {
+    let records = journal.load_from(agent, from_seq).try_collect().await;
+    records.unwrap_or_else(|e| panic!("load_from failed: {e}"))
+}
+
+async fn from_a_sequence<S: JournalStore>(store: &S) {
+    let (a, b) = (AgentId::new(), AgentId::new());
+    let journal = store.open().await;
+    append(&*journal, &[spawned(a, false), note(b, json!(1)), message(a, "one")]).await;
+    append(&*journal, &[checkpoint(a, 1), note(b, json!(2)), message(a, "two")]).await;
+    // More than a journal is likely to read at once.
+    let many: Vec<_> = (0..300).map(|i| note(a, json!(i))).collect();
+    append(&*journal, &many).await;
+    append(&*journal, &[note(b, json!(3))]).await;
+
+    let all = load(&*journal, a).await;
+    let last = all.last().expect("the agent has records").seq;
+    let ends = all.iter().take(5).chain(all.iter().skip(5).step_by(60)).map(|r| r.seq);
+    let others = load(&*journal, b).await.into_iter().map(|r| r.seq);
+    let mut froms: Vec<u64> = ends
+        .chain(others)
+        .chain([last])
+        .flat_map(|seq| [seq.saturating_sub(1), seq, seq.saturating_add(1)])
+        .chain([0, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX])
+        .collect();
+    froms.sort_unstable();
+    froms.dedup();
+    let check = async |journal: &dyn Journal, when: &str| {
+        for &from in &froms {
+            let expected: Vec<&Record> = all.iter().filter(|r| r.seq >= from).collect();
+            let loaded = load_from(journal, a, from).await;
+            assert!(
+                loaded.iter().collect::<Vec<_>>() == expected,
+                "{when}: load_from({from}) yields what load does from there: {} records, not {}",
+                loaded.len(),
+                expected.len(),
+            );
+        }
+    };
+    check(&*journal, "after appending").await;
+    drop(journal);
+    let journal = store.open().await;
+    check(&*journal, "after reopening").await;
+
+    append(&*journal, &[note(b, json!(4)), message(a, "three")]).await;
+    let new = load_from(&*journal, a, last + 1).await;
+    assert_eq!(new.len(), 1, "records after the last one read");
+    assert_eq!(json_of(&new[0].event), json_of(&message(a, "three")), "the record after it");
 }
 
 /// The sequence of `agent`'s newest record.

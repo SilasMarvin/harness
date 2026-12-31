@@ -23,7 +23,8 @@
 //! # Opening
 //!
 //! Opening reads the file once to recover the next sequence number and an index of each agent's
-//! records, so [`Journal::load`] reads only that agent's lines. It never changes a file that
+//! records, so [`Journal::load`] reads only that agent's lines, and
+//! [`Journal::load_from`] only those it yields. It never changes a file that
 //! exists. What an append that never returned left at the end is ignored, and the next append
 //! removes it.
 //!
@@ -195,13 +196,23 @@ impl Journal for JsonlJournal {
     }
 
     fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>> {
+        self.load_from(agent, 0)
+    }
+
+    fn load_from(
+        &self,
+        agent: AgentId,
+        from_seq: u64,
+    ) -> BoxStream<'static, Result<Record, Error>> {
         let path = self.path.clone();
         let state = Arc::downgrade(&self.state);
         Box::pin(async_stream::try_stream! {
             let (storage, lines) = {
                 let state = open_state(&state, &path)?;
                 let state = state.lock().await;
-                (state.storage.clone(), state.lines.get(&agent).cloned().unwrap_or_default())
+                let lines = state.lines.get(&agent).map_or(&[][..], Vec::as_slice);
+                let first = lines.partition_point(|line| line.seq < from_seq);
+                (state.storage.clone(), lines[first..].to_vec())
             };
             for page in pages(&lines) {
                 let (storage, page, file) = (storage.clone(), page.to_vec(), path.clone());

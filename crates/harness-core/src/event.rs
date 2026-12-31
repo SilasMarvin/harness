@@ -135,7 +135,9 @@ pub struct ModelCallStarted {
     /// The model call, numbered from 1 in each run of the agent.
     pub call: u64,
     /// For a [`Session::call`](crate::Session::call), the turn it attempts: one more than
-    /// [`Cx::turn`](crate::Cx::turn). `None` for a [`Session::sample`](crate::Session::sample).
+    /// [`Cx::turn`](crate::Cx::turn), and so than the assistant messages appended over the agent's
+    /// life, a cut-off reply included. A call that follows one which appended nothing attempts the
+    /// same turn. `None` for a [`Session::sample`](crate::Session::sample).
     pub turn: Option<u32>,
 }
 
