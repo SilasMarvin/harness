@@ -62,14 +62,18 @@ impl Sql {
                 FROM {agents} WHERE agent = $1"
             )
             .into(),
+            // With `agent = $1` the planner may walk the primary key past the records of every
+            // other agent. Only the index on (agent, seq) has this order.
             records: format!(
                 "SELECT seq, ts_millis, event FROM {records}
-                WHERE agent = $1 AND seq >= $2 AND seq <= $3 ORDER BY seq LIMIT $4"
+                WHERE (agent, seq) >= ($1, $2) AND (agent, seq) <= ($1, $3)
+                ORDER BY agent, seq LIMIT $4"
             )
             .into(),
             back: format!(
                 "SELECT seq, ts_millis, event FROM {records}
-                WHERE agent = $1 AND seq <= $2 ORDER BY seq DESC LIMIT $3"
+                WHERE (agent, seq) <= ($1, $2) AND agent >= $1
+                ORDER BY agent DESC, seq DESC LIMIT $3"
             )
             .into(),
             agents: format!(

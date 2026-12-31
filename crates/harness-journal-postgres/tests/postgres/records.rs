@@ -111,41 +111,46 @@ async fn a_stream_holds_no_connection_and_ends_where_the_agent_was() {
     assert_eq!(resume.len(), 101, "a new one starts at the newest checkpoint");
 }
 
-/// The reads of the newest checkpoint and of the records after it, of the records from a sequence
-/// on, or of the newest ones, among many of other agents and many before them.
+/// A read of a few of an agent's records among many, whether those of other agents were appended
+/// before the agent's or after.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: mise run postgres"]
-async fn the_end_of_an_agent_is_read_without_what_precedes_it() {
+async fn an_agent_is_read_without_the_records_around_what_is_read() {
     let db = Db::new().await;
     let pool = pool_of(db.options(), 1);
     let journal = PostgresJournal::open(pool.clone(), &db.schema, PATIENT).await.unwrap();
-    let agent = AgentId::new();
-    for agent in [agent, AgentId::new(), AgentId::new()] {
+    let (first, last) = (AgentId::new(), AgentId::new());
+    for agent in [first, AgentId::new(), last] {
         journal.append(&[checkpoint(agent)]).await.unwrap();
         journal.append(&(0..3000).map(|n| note(agent, n)).collect::<Vec<_>>()).await.unwrap();
         journal.append(&[checkpoint(agent), note(agent, 1), note(agent, 2)]).await.unwrap();
     }
     db.run("ANALYZE {s}.harness_records").await;
-    let checkpoint = journal.load_resume(agent).try_next().await.unwrap().unwrap().seq;
+    let checkpoint = journal.load_resume(first).try_next().await.unwrap().unwrap().seq;
     db.close(pool).await;
     // Rows and index entries read, which a server process counts by the time it ends.
     let read = "SELECT (SELECT sum(seq_tup_read + idx_tup_fetch) FROM pg_stat_user_tables
             WHERE schemaname = '{s}')::bigint
         + (SELECT sum(idx_tup_read) FROM pg_stat_user_indexes WHERE schemaname = '{s}')::bigint";
-    // The newest ones are read a page of 64 at a time.
-    for (what, most) in [("load_resume", 30), ("load_from", 30), ("load_back", 200)] {
+    let reads = ["load_resume", "load_from", "load", "load_back"];
+    for (what, agent) in reads.iter().flat_map(|what| [(*what, first), (*what, last)]) {
         let before: i64 = db.get(read).await;
         let pool = pool_of(db.options(), 1);
         let journal = PostgresJournal::open(pool.clone(), &db.schema, PATIENT).await.unwrap();
         let records = match what {
             "load_resume" => journal.load_resume(agent),
-            "load_from" => journal.load_from(agent, checkpoint),
+            "load_from" if agent == first => journal.load_from(agent, checkpoint),
+            "load_from" => journal.load_from(agent, checkpoint).take(3).boxed(),
+            "load" => journal.load(agent).take(3).boxed(),
             _ => journal.load_back(agent, None).take(3).boxed(),
         };
         assert_eq!(records.try_collect::<Vec<Record>>().await.unwrap().len(), 3);
         db.close(pool).await;
         let read = db.get::<i64>(read).await - before;
-        assert!(read < most, "{what} read {read}");
+        // The last three records, or a page of 64.
+        let most = if what == "load_resume" { 30 } else { 200 };
+        let which = if agent == first { "first" } else { "last" };
+        assert!(read < most, "{what} of the {which} agent read {read}");
     }
 }
 
