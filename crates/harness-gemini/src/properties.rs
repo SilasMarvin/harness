@@ -205,7 +205,10 @@ fn draw_event(tc: &TestCase) -> Value {
 #[hegel::test(test_cases = 5000)]
 fn events_in_any_order_give_a_sound_reply_or_an_error(tc: TestCase) {
     let mut events: Vec<Value> = (0..below(&tc, 9)).map(|_| draw_event(&tc)).collect();
-    events.push(completed(pick(&tc, &["completed", "requires_action", "incomplete", "odd"])));
+    events.push(completed(pick(
+        &tc,
+        &["completed", "requires_action", "incomplete", "failed", "odd"],
+    )));
     let bytes = encode(&events);
     let whole = read(&bytes, &[]);
     let cut = read(&bytes, &draw_cuts(&tc, bytes.len()));

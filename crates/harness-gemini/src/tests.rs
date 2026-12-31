@@ -383,6 +383,13 @@ fn completed(status: &str) -> Value {
            "interaction": {"id": "v1", "status": status, "usage": usage}})
 }
 
+/// The end of an interaction that failed for the reasons in `errors`.
+fn failed(errors: Value) -> Value {
+    let mut end = completed("failed");
+    end["interaction"]["errors"] = errors;
+    end
+}
+
 fn done(events: &[Value]) -> (Content, StopReason, Usage) {
     match read(events).pop() {
         Some(ProviderEvent::Done { content, stop, usage }) => (content, stop, usage),
@@ -542,7 +549,8 @@ fn a_reply_that_cannot_be_read_whole_is_an_error() {
         (vec![stop(0)], Stream, "before its start"),
         (vec![output(), completed("completed")], Stream, "before step 0 did"),
         (vec![completed("requires_action")], Stream, "no function call"),
-        (vec![completed("failed")], Stream, "`failed`"),
+        (vec![completed("failed")], Server, "`failed`"),
+        (vec![completed("cancelled")], Stream, "`cancelled`"),
         (vec![completed("budget_exceeded")], Other, "budget"),
         (vec![completed("requires_continuation")], Unsupported, "65,536"),
         (vec![start(0, signed)], Unsupported, "signature"),
@@ -576,6 +584,60 @@ fn a_reply_that_cannot_be_read_whole_is_an_error() {
 }
 
 #[test]
+fn a_call_the_api_could_not_parse_can_be_retried() {
+    let message = "Model generated invalid JSON syntax and the output could not be parsed.";
+    let end: Value = json!({"event_type": "interaction.completed", "interaction": {
+        "status": "failed",
+        "usage": {"total_input_tokens": 3878, "total_output_tokens": 0},
+        "errors": [{"code": "malformed_tool_call", "message": message}],
+        "object": "interaction", "model": "gemini-helium",
+    }});
+    let steps = [
+        start(0, json!({"type": "thought", "signature": "sig"})),
+        stop(0),
+        start(1, function_call("c", json!({"a": 1}))),
+        stop(1),
+        end.clone(),
+    ];
+    for events in [&steps[4..], &steps[..]] {
+        let read = read(events);
+        let charged = Usage { input_tokens: 3878, ..Usage::default() };
+        assert!(read.iter().any(|e| matches!(e, ProviderEvent::Usage(usage) if *usage == charged)));
+        let Some(ProviderEvent::Error(error)) = read.last() else { panic!("{read:?}") };
+        assert!(error.is_retryable());
+        assert_eq!(
+            (error.kind, error.code()),
+            (ProviderErrorKind::Server, Some("malformed_tool_call"))
+        );
+        assert!(error.detail().unwrap().contains(message) && !error.to_string().contains(message));
+    }
+}
+
+#[test]
+fn the_known_one_of_the_reasons_for_a_failure_counts() {
+    let reason = |code: &str| json!({"code": code, "message": "m"});
+    for (errors, kind, code) in [
+        (
+            json!([reason("later"), reason("quota_exceeded")]),
+            ProviderErrorKind::Other,
+            Some("quota_exceeded"),
+        ),
+        (json!([reason("later")]), ProviderErrorKind::Server, Some("later")),
+        (json!([]), ProviderErrorKind::Server, None),
+        (json!(null), ProviderErrorKind::Server, None),
+    ] {
+        let error = error(&[failed(errors)]);
+        assert_eq!((error.kind, error.code()), (kind, code));
+    }
+    let blocked = [
+        start(0, json!({"type": "model_output", "content": [text("some")]})),
+        failed(json!([reason("later"), reason("safety")])),
+    ];
+    let (content, stop, _) = done(&blocked);
+    assert_eq!((content, stop), (vec![Block::text("some")], StopReason::Refusal));
+}
+
+#[test]
 fn errors_are_the_same_kind_from_a_response_and_from_a_stream() {
     use ProviderErrorKind::*;
     let overflow = "The input token count exceeds the maximum number of tokens allowed (1048576).";
@@ -601,6 +663,8 @@ fn errors_are_the_same_kind_from_a_response_and_from_a_stream() {
         (429, "quota_exceeded", "m", Other),
         (500, "api_error", "m", Server),
         (500, "malformed_function_call", "m", Server),
+        (500, "missing_thought_signature", "m", Server),
+        (500, "internal_server_error", "m", Server),
         (501, "unimplemented", "m", InvalidRequest),
         (503, "service_unavailable", "m", Overloaded),
     ] {
@@ -608,7 +672,8 @@ fn errors_are_the_same_kind_from_a_response_and_from_a_stream() {
         let body = json!({ "error": sent }).to_string();
         let response = classify(ProviderError::http(status, &body), &body);
         let in_stream = error(&[json!({"event_type": "error", "error": sent})]);
-        for error in [response, in_stream] {
+        let ended = error(&[failed(json!([sent]))]);
+        for error in [response, in_stream, ended] {
             assert_eq!(error.kind, kind, "{error} for {message}");
             assert_eq!(error.code(), Some(code));
             assert!(error.detail().unwrap().contains(message));
