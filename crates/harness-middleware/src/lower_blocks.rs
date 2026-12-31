@@ -5,7 +5,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use harness_core::Block;
 use harness_core::Content;
-use harness_core::Message;
 use harness_core::ModelRequest;
 use harness_core::Outcome;
 use harness_core::Result;
@@ -47,7 +46,7 @@ impl LowerBlocks {
     pub fn apply(&self, request: &mut ModelRequest) {
         for message in &mut request.messages {
             if let Some(content) = self.content(&message.content) {
-                *message = Arc::new(Message::new(message.role, content));
+                *message = Arc::new(message.with_content(content));
             }
         }
     }

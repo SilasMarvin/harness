@@ -500,7 +500,10 @@ impl Driver {
     /// Cancel the agent and all below it. They have been told when this returns, and their tokens
     /// are cancelled, whoever else is stopping them.
     pub(crate) fn cancel(self: &Arc<Self>) {
-        self.stop(Cause::Cancelled);
+        self.with(|inner, after| {
+            inner.input(Input::Stop(Cause::Cancelled), after);
+            inner.scopes.force(after);
+        });
         // Someone who stopped one of them before may still be passing that on, and it is not told
         // again. So pass on every stop there is, taking one agent's lock at a time.
         let mut below = vec![self.clone()];
@@ -748,7 +751,7 @@ impl Driver {
     pub(crate) fn end_test(self: &Arc<Self>) {
         self.with(|inner, after| {
             inner.hear(after);
-            inner.scopes.stop(ROOT, Cause::ParentFinished, after);
+            inner.scopes.stop(ROOT, Cause::ParentFinished, false, after);
             inner.left = true;
             if !inner.writing {
                 after.end(self.clone());
@@ -817,6 +820,18 @@ impl Inner {
     /// Tell the kernel of a stop from above that it has not heard of. What the agent was told, and
     /// the runtime's flag, are what order such a stop among everything else that happens to it.
     fn hear(&mut self, after: &mut After) {
+        self.hear_stop(after);
+        if self.is_forced() {
+            self.scopes.force(after);
+        }
+    }
+
+    /// What is above it was stopped by force.
+    fn is_forced(&self) -> bool {
+        self.told.is_forced() || self.rt.is_forced()
+    }
+
+    fn hear_stop(&mut self, after: &mut After) {
         if self.state.stop().is_some() {
             return;
         }
@@ -1007,7 +1022,7 @@ impl Inner {
             }
             Effect::Abort { op, cause } => {
                 if let Some(scope) = self.chains.get(&op) {
-                    self.scopes.stop(*scope, cause, after);
+                    self.scopes.stop(*scope, cause, false, after);
                 }
             }
             Effect::StartCall { dispatch, call } => {
@@ -1018,12 +1033,12 @@ impl Inner {
             Effect::AbortCall { dispatch, call, cause } => {
                 if let Some(run) = self.calls.get_mut(&(dispatch, call)) {
                     run.cut = true;
-                    self.scopes.stop(run.scope, cause, after);
+                    self.scopes.stop(run.scope, cause, false, after);
                 }
             }
-            Effect::Stopped(cause) => self.scopes.stop(ROOT, cause, after),
+            Effect::Stopped(cause) => self.scopes.stop(ROOT, cause, self.is_forced(), after),
             Effect::CloseChildren(cause) => {
-                self.scopes.stop(ROOT, cause, after);
+                self.scopes.stop(ROOT, cause, self.is_forced(), after);
                 self.drop_deliveries(after);
                 self.closing = true;
                 self.children_closed();

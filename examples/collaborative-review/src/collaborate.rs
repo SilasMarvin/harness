@@ -220,7 +220,7 @@ mod tests {
             name: "finish_review".into(),
             input: json!({ "summary": summary }),
         }));
-        Message { role: Role::Assistant, content }
+        Message::new(Role::Assistant, content)
     }
 
     #[test]
@@ -237,15 +237,15 @@ mod tests {
 
     #[test]
     fn extract_summary_returns_none_when_finish_review_not_called() {
-        let msg = Message { role: Role::Assistant, content: vec![Block::text("no tool call")] };
+        let msg = Message::new(Role::Assistant, vec![Block::text("no tool call")]);
         assert_eq!(extract_summary(&msg), None);
     }
 
     #[test]
     fn describe_last_summarizes_text_and_tool_calls() {
-        let msg = Message {
-            role: Role::Assistant,
-            content: vec![
+        let msg = Message::new(
+            Role::Assistant,
+            vec![
                 Block::text("thinking"),
                 Block::ToolUse(ToolUse {
                     id: "t".into(),
@@ -253,7 +253,7 @@ mod tests {
                     input: json!({ "content": "hi" }),
                 }),
             ],
-        };
+        );
         let desc = describe_last(&msg);
         assert!(desc.contains("text: thinking"), "got: {desc}");
         assert!(desc.contains("broadcast_message"), "got: {desc}");

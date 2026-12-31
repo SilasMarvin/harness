@@ -20,6 +20,7 @@ serde        = { workspace = true }
 serde_json   = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true, features = ["preserve_order"] }
 tokio   = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "time"] }
 tempfile = { workspace = true }
 harness-testing = { workspace = true }

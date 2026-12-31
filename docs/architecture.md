@@ -35,7 +35,7 @@ The types first, then the words the docs use for what they do.
 | answer | A reply with no tool uses, which the model stops with `EndTurn`. Reaching it may take many turns. |
 | tool use, tool call | A tool use is the block the model writes to ask for a tool; a tool call is running it. |
 | work | Everything an agent has done since it last waited for input. An interrupt stops the current work. |
-| cancel, interrupt, shutdown, abandon | Cancel stops an agent and its non-detached sub-agents. Interrupt stops the agent's current work and leaves the agent running. Shutdown stops every agent in the runtime and reports `ShutDown` rather than `Cancelled`. Abandon finishes, in the journal, an agent nobody will resume, without running it. |
+| cancel, interrupt, shutdown, abandon | Cancel stops an agent and its non-detached sub-agents. Interrupt stops the agent's current work and leaves the agent running. Either stops the tool calls in progress, but an interrupt waits for those that must finish (`Tool::must_finish`). Shutdown stops every agent in the runtime and reports `ShutDown` rather than `Cancelled`. Abandon finishes, in the journal, an agent nobody will resume, without running it. |
 | finish | An agent finishes when its policy returns, with its answer or an error (`AgentFinished`). |
 | `Lifetime` | What ends a sub-agent: the call that spawned it, the agent that spawned it, or only its own cancel (`Detached`). |
 | durable, telemetry | A durable event is journaled before the agent goes on (`Event::is_durable` lists them), and read back as a `Record`; everything else is telemetry, sent to subscriptions best-effort. `Cx::record` and `Cx::emit` send a custom event as one or the other. |
@@ -211,9 +211,14 @@ leave the agent open, and can be made again. Then:
   recover (`Tool::recover`), is answered on resume with `unknown outcome: the process stopped while
   this call ran; it may or may not have taken effect`. The model may call the tool again, so a tool
   whose effect must not repeat needs its own idempotency key. Shutdown writes the same result for
-  calls it stops; an interrupted call reads `cancelled`. A call that was parked has done nothing it
+  calls it stops, and `Harness::shutdown_with_grace` lets those that must finish do so first; an
+  interrupted call reads `cancelled`. A call that was parked has done nothing it
   guards, and runs again if the agent keeps parked calls.
-- **Deliveries are lost.** Queued deliveries and pending requests are gone.
+- **Deliveries are lost.** Queued deliveries and pending requests are gone. A program whose input
+  must survive keeps it in a store of its own, and gives each message an id (`Message::with_id`)
+  before it appends it. After a crash it looks for each id it has not marked as taken among the
+  agent's journaled messages, and appends those that are missing. The journal's records show every
+  message; the history leaves out those a checkpoint replaced.
 - **Sub-agents are resumed one by one.** To keep a crashed sub-agent's work, resume it first, let
   it finish, then resume the parent; `TaskTool` answers its call from the sub-agent's
   `AgentFinished`.

@@ -280,7 +280,9 @@ impl Cx {
     /// A token that tells code holding this `Cx` to stop. It is cancelled with the agent and its
     /// ancestors, and, for a `Cx` handed to a model call, context update or tool call, including
     /// one made with [`invoke_tool`](Self::invoke_tool), when that call ends or is interrupted
-    /// ([`interrupt`](Self::interrupt)). Each call returns a new child token: cancelling it stops
+    /// ([`interrupt`](Self::interrupt)). That of a call that must finish
+    /// ([`Tool::must_finish`](crate::Tool::must_finish)) is cancelled only once the call is
+    /// stopped or has returned. Each call returns a new child token: cancelling it stops
     /// only work derived from it, never the agent or the call. Cancel an agent with
     /// [`cancel`](Self::cancel).
     ///
@@ -333,7 +335,7 @@ impl Cx {
     /// [`CancelCause::Cancelled`] if this agent or an ancestor was cancelled on purpose, or the
     /// call it was spawned under ended, [`CancelCause::ParentFinished`] if the agent it belongs
     /// to finished, and [`CancelCause::ShutDown`] if only the runtime's shutdown cancelled it.
-    /// Whichever reached the agent first is the cause.
+    /// Whichever reached the agent first is the cause. A call that must finish may go on after it.
     pub fn cancel_cause(&self) -> Option<CancelCause> {
         self.inner.driver.stop_cause().map(Into::into)
     }
@@ -390,14 +392,14 @@ impl Cx {
     /// Fails with [`Error::NoReply`] if the recipient stops without replying or drops the request
     /// unanswered, [`Error::ErrorReply`] if it answers with [`reply_error`](Self::reply_error),
     /// [`Error::TimedOut`] once `timeout` expires, [`Error::Cancelled`] if this agent is
-    /// cancelled, and [`Error::Closed`] if this agent finishes first. A reply that arrives after
-    /// the request failed is refused, and its sender's `reply` fails with
-    /// [`Error::RequestWithdrawn`]. Fails at once, sending nothing, with [`Error::RequestToSelf`]
-    /// when `to` is this agent, with [`Error::Closed`] once this agent has finished, with
-    /// [`Error::Unreachable`] when nothing at `to` accepts deliveries, with
-    /// [`Error::RequestCycle`] when it would close a cycle of waiting agents, as that error
-    /// defines waiting, and with [`Error::Failed`] for content that nests more than 127 levels
-    /// deep.
+    /// cancelled, unless a call that must finish makes the request and goes on, and
+    /// [`Error::Closed`] if this agent finishes first. A reply that arrives after the request
+    /// failed is refused, and its sender's `reply` fails with [`Error::RequestWithdrawn`].
+    /// Fails at once, sending nothing, with [`Error::RequestToSelf`] when `to` is this agent,
+    /// with [`Error::Closed`] once this agent has finished, with [`Error::Unreachable`] when
+    /// nothing at `to` accepts deliveries, with [`Error::RequestCycle`] when it would close a
+    /// cycle of waiting agents, as that error defines waiting, and with [`Error::Failed`] for
+    /// content that nests more than 127 levels deep.
     pub async fn request(
         &self,
         to: AgentId,
@@ -406,7 +408,7 @@ impl Cx {
     ) -> Result<Delivery> {
         let id = self.agent_id();
         let blocks = AGENT_TASK.try_with(|agent| *agent == id).unwrap_or(false);
-        let me = Requester::Agent { driver: &self.inner.driver, blocks };
+        let me = Requester::Agent { driver: &self.inner.driver, scope: &self.stop, blocks };
         request(me, &self.runtime().router, to, content, timeout).await
     }
 
@@ -510,17 +512,27 @@ impl Cx {
         };
         let driver = &self.inner.driver;
         let unpark = |op: Ticket| Input::Unpark { op, dispatch, call };
-        let mut parked = Unpark { driver, unpark: Some(unpark) };
+        let mut parked = Unpark { driver, unpark: Some(unpark), must_finish: None };
         let park = driver.ask(Asked::Park, Vec::new(), |op, _| Input::Park { op, dispatch, call });
         if let Err(error) = park.await {
             // Another wait may have the call parked, which this is not to end.
             parked.unpark = None;
             return Err(error);
         }
+        // Until the wait is over, what stops the call stops it at once.
+        parked.must_finish = driver.may_stop(self.scope).then_some(self.scope);
         let output = wait.await;
+        if parked.must_finish.take().is_some() {
+            self.must_finish()?;
+        }
         let unpark = parked.unpark.take().expect("only this takes it");
         driver.ask(Asked::Park, Vec::new(), |op, _| unpark(op)).await?;
         Ok(output)
+    }
+
+    /// The tool call this `Cx` was handed to must finish. Fails if it is stopped, or is to be.
+    pub(crate) fn must_finish(&self) -> Result<()> {
+        self.driver().must_finish(self.scope).map_err(|_| Error::Cancelled)
     }
 
     fn custom<E: CustomEvent>(&self, event: &E, durable: bool) -> Result<Custom> {
@@ -673,10 +685,16 @@ impl Cx {
 struct Unpark<'a, F: FnOnce(Ticket) -> Input> {
     driver: &'a Arc<Driver>,
     unpark: Option<F>,
+    /// The scope of the call, if it must finish once it waits no longer.
+    must_finish: Option<ScopeId>,
 }
 
 impl<F: FnOnce(Ticket) -> Input> Drop for Unpark<'_, F> {
     fn drop(&mut self) {
+        if let Some(scope) = self.must_finish {
+            // One that was stopped is about to be dropped too.
+            let _ = self.driver.must_finish(scope);
+        }
         if let Some(unpark) = self.unpark.take() {
             self.driver.ask_now(Asked::Park, Vec::new(), |op, _| unpark(op));
         }

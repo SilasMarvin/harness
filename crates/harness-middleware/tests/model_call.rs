@@ -24,7 +24,7 @@ fn uses(ids: &[&str]) -> Arc<Message> {
             Block::ToolUse(ToolUse { id: (*id).into(), name: "t".into(), input: json!({}) }) as _
         })
         .collect();
-    Arc::new(Message { role: Role::Assistant, content })
+    Arc::new(Message::new(Role::Assistant, content))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -32,7 +32,7 @@ async fn lower_blocks_rewrites_matching_blocks_inside_tool_results_too() {
     let image = || Block::Image(Image { media_type: "image/png".into(), data: "AA".into() });
     let result = ToolResult { id: "c1".into(), content: vec![image()], is_error: false };
     let messages = vec![
-        Arc::new(Message::new(Role::User, vec![image(), Block::text("hi")])),
+        Arc::new(Message::new(Role::User, vec![image(), Block::text("hi")]).with_id("m")),
         uses(&["c1"]),
         Arc::new(Message::tool_results(vec![result])),
     ];
@@ -45,6 +45,7 @@ async fn lower_blocks_rewrites_matching_blocks_inside_tool_results_too() {
     common::call(&harness, Arc::new(lower), terminal.clone(), req).await.unwrap();
     let out = terminal.requests().remove(0).messages;
     assert_eq!(out[0].text(), "[image]\nhi");
+    assert_eq!(out[0].id.as_deref(), Some("m"));
     assert!(Arc::ptr_eq(&out[1], &messages[1]), "an untouched message is not copied");
     let result = out[2].content[0].as_tool_result().unwrap();
     assert_eq!(harness_core::render_text(&result.content), "[image]");

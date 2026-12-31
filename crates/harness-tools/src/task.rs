@@ -663,7 +663,7 @@ mod tests {
             let id = AgentId::new();
             let call =
                 ToolUse { id: "t1".into(), name: "task".into(), input: json!({"prompt": "p"}) };
-            let calling = Message { role: Role::Assistant, content: vec![Block::ToolUse(call)] };
+            let calling = Message::new(Role::Assistant, vec![Block::ToolUse(call)]);
             let messages = vec![Message::user("go"), calling];
             journal_agent(journal, id, Lineage::root(), None, messages, None).await;
             id

@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use harness_core::Block;
-use harness_core::Content;
 use harness_core::Delivery;
 use harness_core::DeliveryId;
 use harness_core::Error;
@@ -16,7 +15,7 @@ use harness_core::Role;
 use harness_core::Session;
 
 use crate::Action;
-use crate::DeliveryContent;
+use crate::DeliveryMessage;
 use crate::Start;
 use crate::TurnLoop;
 use crate::Turns;
@@ -25,13 +24,16 @@ use crate::serve::record_end;
 use crate::start;
 
 /// Inbox-driven policy for multi-agent conversations. Each iteration drains the inbox without
-/// waiting (each delivery becomes a user message, [`delivery_content`](Self::delivery_content)),
+/// waiting (each delivery becomes a user message, [`delivery_message`](Self::delivery_message)),
 /// calls the model with the request as built, and dispatches the resulting tool calls. With no
 /// input ([`Start::NoInput`]), or resumed after an interrupt ([`Start::Interrupted`]), it first
-/// waits for a delivery. It goes on from where its history was left, as [`TurnLoop::resume`] does:
-/// a history that already ends with a finished answer, or a successful call to the finish tool, is
-/// returned without calling the model, and one ending in a reply that stopped short does what its
-/// [`Turns`] say of that reply.
+/// waits for a delivery. It goes on from where its history was left, as [`TurnLoop::resume`] does,
+/// after a drain: unless that brought input, a history that already ends with a finished answer, or
+/// a successful call to the finish tool, is returned without calling the model, and one ending in a
+/// reply that stopped short does what its [`Turns`] say of that reply. So give input to an agent
+/// that may have finished as the [`prompt`](harness_core::ResumeBuilder::prompt) or
+/// [`seed`](harness_core::ResumeBuilder::seed) of its resume. A delivery sent once it is resumed
+/// may come after that drain, and is then dropped as at any finish.
 ///
 /// The policy ends when the model answers without a tool use, or, if
 /// [`finish_on_tool`](Self::finish_on_tool) is set, once a call to that tool has succeeded. It
@@ -58,7 +60,7 @@ use crate::start;
 #[derive(Debug)]
 pub struct Collaborative {
     finish_on_tool: Option<String>,
-    delivery_content: DeliveryContent,
+    delivery_message: DeliveryMessage,
     turns: Turns,
 }
 
@@ -66,7 +68,7 @@ impl Collaborative {
     /// A policy with no finish tool that steps the model under `turns`; [`Turns::max_turns`] caps
     /// its whole run.
     pub fn new(turns: Turns) -> Self {
-        Self { finish_on_tool: None, delivery_content: DeliveryContent::default(), turns }
+        Self { finish_on_tool: None, delivery_message: DeliveryMessage::default(), turns }
     }
 
     /// Also end once a call to the tool `name` has returned a result that is not an error. A
@@ -80,14 +82,15 @@ impl Collaborative {
         self
     }
 
-    /// Append a user message holding `f(delivery)` for each delivery drained, as to show the
-    /// model who sent it ([`Delivery::from`]). By default the message holds the delivery's
-    /// content.
-    pub fn delivery_content(
+    /// Append `f(delivery)`, a user message, for each delivery drained, as to show the model who
+    /// sent it ([`Delivery::from`]), or to give the message an [`id`](Message::id) that its
+    /// sender put in the content, in a [`Custom`](harness_core::Custom) block. By default the
+    /// message holds the delivery's content.
+    pub fn delivery_message(
         mut self,
-        f: impl Fn(&Delivery) -> Content + Send + Sync + 'static,
+        f: impl Fn(&Delivery) -> Message + Send + Sync + 'static,
     ) -> Self {
-        self.delivery_content = DeliveryContent::new(f);
+        self.delivery_message = DeliveryMessage::new(f);
         self
     }
 }
@@ -116,6 +119,13 @@ struct Work {
     deliveries: Vec<DeliveryId>,
 }
 
+/// What a drain of the inbox found.
+struct Drained {
+    /// It appended a delivery.
+    input: bool,
+    closed: bool,
+}
+
 impl Collaborative {
     async fn work(&self, session: &mut Session, work: &mut Work) -> Result<Arc<Message>> {
         let mut turns = TurnLoop::new(&self.turns);
@@ -126,7 +136,7 @@ impl Collaborative {
             // Unless a pass goes on from it, a history that ends in a reply brings no work.
             let replied = matches!(start(session), Start::Answered(_) | Start::Failed(_));
             work.under_way = !(ended && (replied || self.has_finished(session)));
-            match TurnLoop::resume(&self.turns, session).await {
+            match self.go_on(session, work).await {
                 Ok((_, Some((answer, Action::Finish)))) => return Ok(answer),
                 Ok(_) if self.has_finished(session) => return Ok(last_assistant(session)),
                 Ok((resumed, _)) => {
@@ -150,21 +160,9 @@ impl Collaborative {
                     Err(e) => return Err(e),
                 }
             }
-            let closed = loop {
-                match session.try_recv() {
-                    Ok(Some(d)) => {
-                        if self.delivery_content.append(session, &d).await? {
-                            work.under_way = true;
-                            work.deliveries.push(d.id());
-                            unseen = true;
-                        }
-                    }
-                    Ok(None) => break false,
-                    Err(Error::Closed) => break true,
-                    Err(e) => return Err(e),
-                }
-            };
-            if closed && !unseen {
+            let drained = self.drain(session, work).await?;
+            unseen |= drained.input;
+            if drained.closed && !unseen {
                 break;
             }
             if !work.under_way {
@@ -193,6 +191,37 @@ impl Collaborative {
             }
         }
         Ok(last_assistant(session))
+    }
+
+    /// Go on from the history as it was left. What is queued is read before the last reply is
+    /// judged, since a reply that input follows neither finishes the work nor fails it.
+    async fn go_on<'a>(
+        &'a self,
+        session: &mut Session,
+        work: &mut Work,
+    ) -> Result<(TurnLoop<'a>, Option<(Arc<Message>, Action)>)> {
+        session.dispatch(self.turns.max_tool_concurrency).await?;
+        self.drain(session, work).await?;
+        TurnLoop::resume(&self.turns, session).await
+    }
+
+    /// Append the deliveries queued, without waiting for one.
+    async fn drain(&self, session: &mut Session, work: &mut Work) -> Result<Drained> {
+        let mut input = false;
+        loop {
+            match session.try_recv() {
+                Ok(Some(d)) => {
+                    if self.delivery_message.append(session, &d).await? {
+                        work.under_way = true;
+                        work.deliveries.push(d.id());
+                        input = true;
+                    }
+                }
+                Ok(None) => return Ok(Drained { input, closed: false }),
+                Err(Error::Closed) => return Ok(Drained { input, closed: true }),
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// End `work`, which an interrupt stopped.

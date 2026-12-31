@@ -4,7 +4,6 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use harness_core::Content;
 use harness_core::Delivery;
 use harness_core::DeliveryId;
 use harness_core::Error;
@@ -15,7 +14,7 @@ use harness_core::Session;
 use harness_core::ToolResult;
 use harness_core::text_content;
 
-use crate::DeliveryContent;
+use crate::DeliveryMessage;
 use crate::ServeEnd;
 use crate::Served;
 use crate::Serving;
@@ -26,7 +25,7 @@ use crate::start;
 
 /// Serves deliveries one at a time, in the order they arrive, or all those queued together with
 /// [`batch_deliveries`](Self::batch_deliveries): each becomes a user message
-/// ([`delivery_content`](Self::delivery_content)), and the inner policy runs on the session to
+/// ([`delivery_message`](Self::delivery_message)), and the inner policy runs on the session to
 /// answer it, as [`Chat`](crate::Chat) or [`StructuredOutput`](crate::StructuredOutput) answer a
 /// prompt. The history keeps every delivery and answer.
 ///
@@ -72,24 +71,25 @@ use crate::start;
 /// [`Error::Cancelled`].
 pub struct Service {
     inner: Arc<dyn Policy>,
-    delivery_content: DeliveryContent,
+    delivery_message: DeliveryMessage,
     batch_deliveries: bool,
 }
 
 impl Service {
     /// A service that answers each delivery by running `inner`.
     pub fn new(inner: Arc<dyn Policy>) -> Self {
-        Self { inner, delivery_content: DeliveryContent::default(), batch_deliveries: false }
+        Self { inner, delivery_message: DeliveryMessage::default(), batch_deliveries: false }
     }
 
-    /// Append a user message holding `f(delivery)` for each delivery served, as to show the
-    /// model who sent it ([`Delivery::from`]). By default the message holds the delivery's
-    /// content.
-    pub fn delivery_content(
+    /// Append `f(delivery)`, a user message, for each delivery served, as to show the model who
+    /// sent it ([`Delivery::from`]), or to give the message an [`id`](Message::id) that its
+    /// sender put in the content, in a [`Custom`](harness_core::Custom) block. By default the
+    /// message holds the delivery's content.
+    pub fn delivery_message(
         mut self,
-        f: impl Fn(&Delivery) -> Content + Send + Sync + 'static,
+        f: impl Fn(&Delivery) -> Message + Send + Sync + 'static,
     ) -> Self {
-        self.delivery_content = DeliveryContent::new(f);
+        self.delivery_message = DeliveryMessage::new(f);
         self
     }
 
@@ -146,7 +146,7 @@ impl Policy for Service {
             session.cx().record(&serving).await?;
             let mut served = Vec::with_capacity(received.len());
             for delivery in received {
-                if self.delivery_content.append(session, &delivery).await? {
+                if self.delivery_message.append(session, &delivery).await? {
                     served.push(delivery);
                 }
             }
@@ -236,7 +236,7 @@ impl std::fmt::Debug for Service {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Service")
             .field("inner", &self.inner.name())
-            .field("delivery_content", &self.delivery_content)
+            .field("delivery_message", &self.delivery_message)
             .field("batch_deliveries", &self.batch_deliveries)
             .finish()
     }

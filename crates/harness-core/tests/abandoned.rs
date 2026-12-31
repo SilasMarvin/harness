@@ -810,7 +810,7 @@ async fn a_tool_use_pushed_after_a_dropped_checkpoint_can_be_answered() {
             gate.open();
             let tool_use = ToolUse { id: "a".into(), name: "ok".into(), input: json!({}) };
             let content = vec![Block::ToolUse(tool_use)];
-            session.push(Message { role: Role::Assistant, content }).await?;
+            session.push(Message::new(Role::Assistant, content)).await?;
             session.dispatch(ONE).await?;
             Ok(Arc::new(Message::assistant("done")))
         }

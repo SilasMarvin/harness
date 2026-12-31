@@ -35,16 +35,17 @@ pub(super) struct Tool<'a> {
     pub(super) id: Option<&'a str>,
     /// Another tool, a policy or a middleware made it, rather than the model.
     pub(super) invoked: bool,
+    pub(super) must_finish: bool,
     input: &'a Value,
     pub(super) begun: usize,
     pub(super) ended: Option<usize>,
-    result: Option<&'a Result<String, String>>,
+    pub(super) result: Option<&'a Result<String, String>>,
     /// Its token was cancelled when it ended.
-    stopped: bool,
+    pub(super) stopped: bool,
 }
 
-type Tools<'a> = BTreeMap<u64, Tool<'a>>;
-type Found = Vec<(&'static str, &'static str, String)>;
+pub(super) type Tools<'a> = BTreeMap<u64, Tool<'a>>;
+pub(super) type Found = Vec<(&'static str, &'static str, String)>;
 
 /// An assistant message, whose tool uses an agent dispatches.
 struct Reply<'a> {
@@ -75,6 +76,7 @@ impl Checker<'_> {
         }
         self.invocations(&tools, &mut found);
         self.stopped_calls(&tools, &mut found);
+        self.must_finish(&tools, &mut found);
         self.layers_wait(&mut found);
         self.reasoning(&mut found);
         for (call, tool) in &tools {
@@ -128,11 +130,12 @@ impl Checker<'_> {
         let mut tools = Tools::new();
         for (i, seen) in self.w.seen.iter().enumerate() {
             match &seen.what {
-                What::ToolStarted { agent, call, tool_use, invoked, input } => {
+                What::ToolStarted { agent, call, tool_use, invoked, must_finish, input } => {
                     let tool = Tool {
                         agent: *agent,
                         id: tool_use.as_deref(),
                         invoked: *invoked,
+                        must_finish: *must_finish,
                         input,
                         begun: i,
                         ended: None,
@@ -246,13 +249,15 @@ impl Checker<'_> {
         let mut busy = Busy::default();
         for (i, what) in self.between(started, ended) {
             if self.at(i) > self.at(i - 1) && busy.has_no_append() {
-                let invokes = tools.values().any(|tool| {
+                let mut running = tools.values().filter(|tool| {
                     tool.agent == life.agent
-                        && tool.invoked
                         && tool.begun < i
                         && tool.ended.is_none_or(|ended| ended >= i)
                 });
-                let free = !invokes && !self.has_children(life, i);
+                // Once its work is stopped, a call that must finish holds up the end of the others.
+                let holds =
+                    |tool: &Tool<'_>| tool.invoked || tool.must_finish && self.may_stop(life, i);
+                let free = !running.any(holds) && !self.has_children(life, i);
                 if free && over > answered + self.kept_parked(life.agent, i).len() {
                     let detail = format!("{name}: at #{i} a call has ended and has no result");
                     found.push(("tool", "held", detail));
@@ -385,7 +390,7 @@ impl Checker<'_> {
                 let stopped = || {
                     let stops = self.stops(life, at);
                     let shut = |(_, _, stop): &(_, _, &Stopping)| {
-                        matches!(stop, Stopping::Shutdown | Stopping::DropHarness)
+                        matches!(stop, Stopping::Shutdown(_) | Stopping::DropHarness)
                     };
                     (stops.iter().any(shut), stops.iter().any(|stop| !shut(stop)))
                 };
@@ -603,8 +608,9 @@ impl Checker<'_> {
                 None if text.starts_with("tool panicked: sim: ") => {
                     tools.values().filter(invoked).any(|tool| matches!(tool.result, Some(Err(_))))
                 }
-                // Nothing stopped the call, whatever its tool heard elsewhere.
-                None if !stopped => did(),
+                // Nothing stopped the call, whatever its tool heard elsewhere. The token of the
+                // call that made it does not say so of a stop that is put off.
+                None if !stopped && !self.has_to_finish(*agent, i) => did(),
                 None => {
                     let life = self.life_of(*agent, i);
                     // What a policy leaves in the background is stopped once the policy ends.
@@ -746,10 +752,10 @@ impl Checker<'_> {
             }
             let end = ended.unwrap_or(self.end_of(life.phase) - 1);
             let over = self.belonging_to(life);
-            let stop = self.between(begun, end).find(|(at, what)| {
+            let mut stops = self.between(begun, end).filter(|(at, what)| {
                 let What::Stopping { runtime, stop } = what else { return false };
                 let stops = match stop {
-                    Stopping::Shutdown | Stopping::DropHarness => true,
+                    Stopping::Shutdown(_) | Stopping::DropHarness => true,
                     Stopping::Cancel(agent) => over.iter().any(|life| life.agent == *agent),
                     Stopping::Interrupt(agent, _, of) => {
                         *agent == life.agent
@@ -761,10 +767,11 @@ impl Checker<'_> {
                 };
                 stops
                     && *runtime == life.runtime
-                    && (matches!(stop, Stopping::Shutdown | Stopping::DropHarness)
+                    && (matches!(stop, Stopping::Shutdown(_) | Stopping::DropHarness)
                         || self.stopped_at(*at).is_some())
             });
-            if let Some((stop, _)) = stop.filter(|(stop, _)| self.at(end) > self.at(*stop)) {
+            let by = |stop| self.at(stop) + self.waits_for(tools, call, agent, stop, end);
+            if let Some((stop, _)) = stops.find(|(stop, _)| self.at(end) > by(*stop)) {
                 let detail = format!(
                     "{}: call {call} went on after the stop at #{stop}, until #{end}",
                     self.name(agent)

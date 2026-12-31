@@ -12,7 +12,7 @@ name = "service-chat"
 path = "src/main.rs"
 
 [dependencies]
-harness-core          = { workspace = true }
+harness-core          = { workspace = true, features = ["preserve_order"] }
 harness-policies      = { workspace = true }
 harness-middleware    = { workspace = true }
 harness-anthropic     = { workspace = true }

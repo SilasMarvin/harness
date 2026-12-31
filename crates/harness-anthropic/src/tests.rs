@@ -256,13 +256,13 @@ fn max_tokens_is_the_builders() {
 #[test]
 fn user_image_emits_base64_source_block() {
     let p = provider();
-    let req = request(vec![Arc::new(Message {
-        role: Role::User,
-        content: vec![
+    let req = request(vec![Arc::new(Message::new(
+        Role::User,
+        vec![
             Block::text("what is this?"),
             Block::Image(Image { media_type: "image/png".into(), data: "AAAA".into() }),
         ],
-    })]);
+    ))]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
     let content = v["messages"][0]["content"].as_array().expect("content is array");
@@ -448,14 +448,14 @@ fn a_tool_use_id_the_api_does_not_take_is_escaped_in_the_call_and_its_result() {
 #[test]
 fn tool_use_survives_round_trip() {
     let p = provider();
-    let req = request(vec![Arc::new(Message {
-        role: Role::Assistant,
-        content: vec![Block::ToolUse(ToolUse {
+    let req = request(vec![Arc::new(Message::new(
+        Role::Assistant,
+        vec![Block::ToolUse(ToolUse {
             id: "c1".into(),
             name: "search".into(),
             input: json!({"q": "rust"}),
         })],
-    })]);
+    ))]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
     let block = &v["messages"][0]["content"][0];
@@ -468,14 +468,14 @@ fn tool_use_survives_round_trip() {
 #[test]
 fn tool_result_emits_tool_use_id_with_is_error() {
     let p = provider();
-    let req = request(vec![Arc::new(Message {
-        role: Role::Tool,
-        content: vec![Block::ToolResult(ToolResult {
+    let req = request(vec![Arc::new(Message::new(
+        Role::Tool,
+        vec![Block::ToolResult(ToolResult {
             id: "c1".into(),
             is_error: true,
             content: vec![Block::text("boom")],
         })],
-    })]);
+    ))]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
     let block = &v["messages"][0]["content"][0];
@@ -488,13 +488,13 @@ fn tool_result_emits_tool_use_id_with_is_error() {
 #[test]
 fn thinking_block_with_signature_serializes_signature_top_level() {
     let p = provider();
-    let req = request(vec![Arc::new(Message {
-        role: Role::Assistant,
-        content: vec![Block::Thinking(Thinking {
+    let req = request(vec![Arc::new(Message::new(
+        Role::Assistant,
+        vec![Block::Thinking(Thinking {
             text: "considering options".into(),
             signature: Some("sig-abc".into()),
         })],
-    })]);
+    ))]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
     let block = &v["messages"][0]["content"][0];
@@ -807,7 +807,7 @@ fn consecutive_user_role_messages_are_sent_unmerged() {
 fn empty_assistant_message_is_omitted() {
     let req = request(vec![
         Arc::new(Message::user("first")),
-        Arc::new(Message { role: Role::Assistant, content: Vec::new() }),
+        Arc::new(Message::new(Role::Assistant, Vec::new())),
         Arc::new(Message::user("second")),
     ]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
@@ -822,10 +822,10 @@ fn empty_assistant_message_is_omitted() {
 
 #[test]
 fn redacted_thinking_lowers_to_wire_block() {
-    let req = request(vec![Arc::new(Message {
-        role: Role::Assistant,
-        content: vec![Block::RedactedThinking(RedactedThinking { data: "opaque".into() })],
-    })]);
+    let req = request(vec![Arc::new(Message::new(
+        Role::Assistant,
+        vec![Block::RedactedThinking(RedactedThinking { data: "opaque".into() })],
+    ))]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     assert_eq!(
         v["messages"][0]["content"][0],
@@ -835,16 +835,16 @@ fn redacted_thinking_lowers_to_wire_block() {
 
 #[test]
 fn non_text_system_block_is_unsupported() {
-    let req = request(vec![Arc::new(Message {
-        role: Role::System,
-        content: vec![Block::Image(Image { media_type: "image/png".into(), data: "AAAA".into() })],
-    })]);
+    let req = request(vec![Arc::new(Message::new(
+        Role::System,
+        vec![Block::Image(Image { media_type: "image/png".into(), data: "AAAA".into() })],
+    ))]);
     assert_unsupported(req, "`image` block in a system message");
 }
 
 #[test]
 fn unknown_block_is_unsupported() {
-    let req = request(vec![Arc::new(Message { role: Role::User, content: vec![custom()] })]);
+    let req = request(vec![Arc::new(Message::new(Role::User, vec![custom()]))]);
     assert_unsupported(req, "`test.custom` block in a user message");
 }
 
@@ -861,7 +861,7 @@ async fn unsupported_request_errors_without_sending() {
 
     // Nothing listens on port 1: a request that reached the network would fail with `Transport`.
     let p = provider_at("http://127.0.0.1:1");
-    let req = request(vec![Arc::new(Message { role: Role::User, content: vec![custom()] })]);
+    let req = request(vec![Arc::new(Message::new(Role::User, vec![custom()]))]);
     let err = stream_error(p.complete(req)).await;
     assert_eq!(err.kind, ProviderErrorKind::Unsupported);
 }
@@ -1094,7 +1094,7 @@ async fn assembler_keeps_unknown_blocks_and_sends_them_back_verbatim() {
     assert_eq!(server_use.tag(), "server_tool_use");
     assert_eq!(server_use.data()["input"], json!({"query": "rust"}));
 
-    let req = request(vec![Arc::new(Message { role: Role::Assistant, content })]);
+    let req = request(vec![Arc::new(Message::new(Role::Assistant, content))]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     assert_eq!(
         v["messages"][0]["content"],
@@ -1517,7 +1517,7 @@ fn disable_thinking_is_sent_as_thinking_disabled() {
 }
 
 fn assistant(blocks: Vec<harness_core::Block>) -> Arc<Message> {
-    Arc::new(Message { role: Role::Assistant, content: blocks })
+    Arc::new(Message::new(Role::Assistant, blocks))
 }
 
 fn call(id: &str) -> harness_core::Block {
@@ -1810,4 +1810,13 @@ fn a_temperature_json_cannot_hold_is_unsupported() {
         req.params = ModelParams::new().temperature(t);
         assert_unsupported(req, "temperature");
     }
+}
+
+#[test]
+fn a_message_id_is_not_sent() {
+    let body = |message| {
+        let wire = provider().build_wire(&request(vec![Arc::new(message)])).unwrap();
+        serde_json::to_value(wire).unwrap()
+    };
+    assert_eq!(body(Message::user("hi").with_id("m1")), body(Message::user("hi")));
 }

@@ -41,7 +41,7 @@ mod turns;
 
 pub use chat::Chat;
 pub use collaborative::Collaborative;
-pub(crate) use delivery::DeliveryContent;
+pub(crate) use delivery::DeliveryMessage;
 pub use serve::ServeEnd;
 pub use serve::Served;
 pub use serve::Serving;

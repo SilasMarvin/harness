@@ -8,6 +8,7 @@ use harness_core::Agent;
 use harness_core::Cx;
 use harness_core::Empty;
 use harness_core::Lifetime;
+use harness_core::Message;
 use harness_core::Provider;
 use harness_core::Tool;
 use harness_core::ToolError;
@@ -189,10 +190,10 @@ fn player(arena: &Arc<Arena>, provider: Arc<dyn Provider>, name: &str, turns: u3
         max_tool_concurrency: NonZeroUsize::MIN,
     };
     let names = arena.clone();
-    let service = Service::new(Arc::new(Chat::new(turns))).delivery_content(move |delivery| {
+    let service = Service::new(Arc::new(Chat::new(turns))).delivery_message(move |delivery| {
         let from = names.state().node(delivery.from()).map(|n| n.name.clone());
         let from = from.unwrap_or_else(|| "the referee".to_string());
-        text_content(format!("[from {from}] {}", delivery.text()))
+        Message::user(format!("[from {from}] {}", delivery.text()))
     });
     Agent::new(provider, Arc::new(service))
         .name(name)

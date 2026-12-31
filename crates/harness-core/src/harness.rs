@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
@@ -59,6 +60,9 @@ pub(crate) struct RuntimeShared {
     /// Set before anything is told of the shutdown. Every agent reads it before its kernel takes
     /// an input, so nothing a shutdown causes can reach an agent as another cause.
     shutting_down: AtomicBool,
+    /// Set before that by a shutdown that waits for no tool call, and later by one whose grace
+    /// period is over.
+    forced: AtomicBool,
 }
 
 impl RuntimeShared {
@@ -124,6 +128,29 @@ impl RuntimeShared {
 
     pub(crate) fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// The shutdown that has begun, or is about to, stops also the calls that must finish.
+    pub(crate) fn is_forced(&self) -> bool {
+        self.forced.load(Ordering::SeqCst)
+    }
+
+    /// Stop every agent for a shutdown, also the calls that must finish if `force`.
+    fn stop_agents(self: &Arc<Self>, force: bool) {
+        // So that nothing is closed before every agent has been told.
+        let _running = self.track();
+        self.forced.fetch_or(force, Ordering::SeqCst);
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.running.with(|count| count.closed = true);
+        self.router.shut_down();
+        let mut after = After::default();
+        self.stopping.fire(&mut after);
+        after.run();
+    }
+
+    /// Wait until a shutdown has ended.
+    async fn until_stopped(&self) {
+        self.running.until(|count| count.over.then_some(())).await;
     }
 
     /// Count one more live agent until the returned reservation drops. Returns the count
@@ -340,30 +367,47 @@ impl Harness {
     /// outside the agent. That of an operation of a [`Session`](crate::Session) holds up the
     /// operations after it, and so a policy that awaits one of those.
     ///
+    /// It stops every tool call at once, also one that must finish;
+    /// [`shutdown_with_grace`](Self::shutdown_with_grace) gives those time.
+    ///
     /// Shutdown is not a cancel: an agent it stops reports
     /// [`CancelCause::ShutDown`](crate::CancelCause::ShutDown) from
     /// [`Cx::cancel_cause`](crate::Cx::cancel_cause) and finishes with [`Error::ShutDown`] where
     /// it would have finished with [`Error::Cancelled`].
     pub async fn shutdown(&self) {
-        self.stop_agents();
-        self.shared.running.until(|count| count.over.then_some(())).await;
+        self.shutdown_with_grace(Duration::ZERO).await;
     }
 
-    fn stop_agents(&self) {
-        // So that nothing is closed before every agent has been told.
-        let _running = self.shared.track();
-        self.shared.shutting_down.store(true, Ordering::SeqCst);
-        self.shared.running.with(|count| count.closed = true);
-        self.shared.router.shut_down();
-        let mut after = After::default();
-        self.shared.stopping.fire(&mut after);
-        after.run();
+    /// Shut down as [`shutdown`](Self::shutdown) does, but give the tool calls that must finish
+    /// ([`Tool::must_finish`](crate::Tool::must_finish)) up to `grace` to do so before they are
+    /// stopped too. Everything else stops at once, a sub-agent that such a call waits for included,
+    /// and this returns as soon as all has ended. The time runs on the harness's [`Executor`];
+    /// [`Duration::MAX`] waits as long as the calls take.
+    ///
+    /// `grace` bounds only those calls. As for `shutdown`, a policy that does not stop or a journal
+    /// append that never returns blocks this. It ends on time once this was polled, also if the
+    /// future is dropped. A `shutdown`, or the drop of the harness, ends it at once.
+    pub async fn shutdown_with_grace(&self, grace: Duration) {
+        if grace.is_zero() {
+            self.shared.stop_agents(true);
+        } else {
+            self.shared.stop_agents(false);
+            let (shared, over) = (self.shared.clone(), self.shared.executor().sleep(grace));
+            self.shared.executor().spawn(Box::pin(async move {
+                tokio::select! {
+                    biased;
+                    () = shared.until_stopped() => {}
+                    () = over => shared.stop_agents(true),
+                }
+            }));
+        }
+        self.shared.until_stopped().await;
     }
 }
 
 impl Drop for Harness {
     fn drop(&mut self) {
-        self.stop_agents();
+        self.shared.stop_agents(true);
     }
 }
 
@@ -433,6 +477,7 @@ impl HarnessBuilder {
             router: Arc::new(Router::new(self.executor)),
             running: Watched::default(),
             shutting_down: AtomicBool::new(false),
+            forced: AtomicBool::new(false),
         });
 
         Harness { shared }

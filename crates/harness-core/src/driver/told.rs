@@ -16,6 +16,8 @@ pub(super) struct Told(Mutex<From>);
 #[derive(Clone, Default)]
 struct From {
     cause: Option<Cause>,
+    /// It was stopped by force.
+    forced: bool,
     /// What the agent that has the scope was told. `None` under the runtime.
     above: Option<Weak<Told>>,
 }
@@ -23,7 +25,7 @@ struct From {
 impl Told {
     /// The agent goes under a scope of the agent that `above` belongs to.
     pub(super) fn under(&self, above: &Arc<Told>) {
-        *self.0.lock() = From { cause: None, above: Some(Arc::downgrade(above)) };
+        *self.0.lock() = From { above: Some(Arc::downgrade(above)), ..From::default() };
     }
 
     /// The agent was not started there after all.
@@ -31,9 +33,15 @@ impl Told {
         *self.0.lock() = From::default();
     }
 
-    /// The scope was stopped for `cause`.
-    pub(super) fn tell(&self, cause: Cause) {
-        self.0.lock().cause.get_or_insert(cause);
+    /// The scope was stopped for `cause`, now by force if `force`.
+    pub(super) fn tell(&self, cause: Cause, force: bool) {
+        let mut from = self.0.lock();
+        from.cause.get_or_insert(cause);
+        from.forced |= force;
+    }
+
+    pub(super) fn is_forced(&self) -> bool {
+        self.0.lock().forced
     }
 
     pub(super) fn cause(&self) -> Option<Cause> {
@@ -84,7 +92,7 @@ mod tests {
     #[test]
     fn a_cause_on_its_way_down_comes_before_the_shutdown() {
         let line = line();
-        line[1].tell(Cause::ParentFinished);
+        line[1].tell(Cause::ParentFinished, false);
         assert_eq!(line[2].cause(), None);
         let causes = line.each_ref().map(|told| told.cause_in_shutdown());
         assert_eq!(causes, [Cause::ShutDown, Cause::ParentFinished, Cause::ParentFinished]);
@@ -93,9 +101,9 @@ mod tests {
     #[test]
     fn the_nearest_cause_counts_and_the_first_told() {
         let line = line();
-        line[2].tell(Cause::ShutDown);
-        line[0].tell(Cause::Cancelled);
-        line[2].tell(Cause::Cancelled);
+        line[2].tell(Cause::ShutDown, false);
+        line[0].tell(Cause::Cancelled, false);
+        line[2].tell(Cause::Cancelled, false);
         assert_eq!(line[2].cause(), Some(Cause::ShutDown));
         assert_eq!(line[2].cause_in_shutdown(), Cause::ShutDown);
         assert_eq!(line[1].cause_in_shutdown(), Cause::Cancelled);
@@ -107,7 +115,7 @@ mod tests {
     fn a_shutdown_that_stops_an_agent_stops_all_below_it() {
         let line = line();
         assert_eq!(line[1].cause_in_shutdown(), Cause::ShutDown);
-        line[1].tell(Cause::Cancelled);
+        line[1].tell(Cause::Cancelled, false);
         assert_eq!(line[1].cause(), Some(Cause::ShutDown));
         assert_eq!(line[2].cause_in_shutdown(), Cause::ShutDown);
     }
@@ -115,8 +123,8 @@ mod tests {
     #[test]
     fn a_launch_that_failed_leaves_nothing_told() {
         let [above, told, _] = line();
-        above.tell(Cause::Cancelled);
-        told.tell(Cause::Cancelled);
+        above.tell(Cause::Cancelled, false);
+        told.tell(Cause::Cancelled, false);
         told.forget();
         assert_eq!((told.cause(), told.cause_in_shutdown()), (None, Cause::ShutDown));
     }

@@ -289,11 +289,14 @@ impl Checker<'_> {
             let stops = parent.map_or_else(Vec::new, |life| self.stops(life, returned));
             // One that began before that life may have stopped an earlier one of its agent.
             let from = parent.map_or(0, |life| life.from);
+            // A shutdown with grace leaves a call that must finish its spawns.
+            let kept = parent.is_some_and(|life| self.has_to_finish(life.agent, asked));
             let stop = stops
                 .iter()
                 .filter(|(begun, ..)| *begun > from)
+                .filter(|(.., stop)| !(kept && matches!(stop, Stopping::Shutdown(1..))))
                 .filter_map(|(_, done, _)| *done)
-                .chain(self.shutting_down(runtime, phase))
+                .chain(self.shutting_down(runtime, phase).filter(|_| !kept))
                 .find(|stop| *stop > asked && self.at(*stop) < self.at(returned));
             if let Some(stop) = stop {
                 let detail =
@@ -872,7 +875,7 @@ impl Checker<'_> {
             }
         }
         for (i, what) in self.between(0, self.w.seen.len()) {
-            let What::Stopping { runtime, stop: Stopping::Shutdown } = what else { continue };
+            let What::Stopping { runtime, stop: Stopping::Shutdown(_) } = what else { continue };
             let Some(returned) = self.stopped_at(i) else { continue };
             let phase = self.w.seen[i].phase;
             let mine = |life: &&Life| (life.phase, life.runtime) == (phase, *runtime);

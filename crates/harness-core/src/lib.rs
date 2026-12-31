@@ -27,6 +27,14 @@
 //! one out, waits for the wakers that another thread runs as it cancels the same ones. See
 //! [`Cx::cancel_token`].
 //!
+//! # The order of JSON keys
+//!
+//! The default feature `preserve_order` turns on serde_json's, for every `serde_json::Map` in the
+//! program: a tool's schema lists its fields as its Rust struct does, which is the order a model
+//! tends to write them in, and a model sees its own calls as it wrote them. A program whose own
+//! maps must stay sorted depends on this crate with `default-features = false`, and the schemas
+//! and calls are sorted too. Journals written with and without it load alike.
+//!
 //! # Where to start
 //!
 //! - Running agents: [`Harness`], [`Agent`], [`SpawnBuilder`], [`AgentHandle`], [`Lifetime`].

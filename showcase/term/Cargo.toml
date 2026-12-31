@@ -8,7 +8,7 @@ publish = false
 description = "Terminal output and input shared by the showcase harnesses: streamed per-agent text, tool calls, notes, line input, a provider from the environment, and git copies of the showcase fixture."
 
 [dependencies]
-harness-core       = { workspace = true }
+harness-core       = { workspace = true, features = ["preserve_order"] }
 harness-anthropic  = { workspace = true }
 tokio              = { workspace = true, features = ["rt"] }
 anyhow             = { workspace = true }

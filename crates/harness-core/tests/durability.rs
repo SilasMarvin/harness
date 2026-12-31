@@ -797,7 +797,7 @@ fn tool_uses(ids: &[&str]) -> Message {
             })
         })
         .collect();
-    Message { role: harness_core::Role::Assistant, content }
+    Message::new(harness_core::Role::Assistant, content)
 }
 
 fn answered(ids: &[&str]) -> Message {
@@ -1417,7 +1417,7 @@ fn calls(uses: &[(&str, &str)]) -> Message {
             })
         })
         .collect();
-    Message { role: harness_core::Role::Assistant, content }
+    Message::new(harness_core::Role::Assistant, content)
 }
 
 /// A crashed run that called `recorded` as `a`, which recorded `from the journal`, and the

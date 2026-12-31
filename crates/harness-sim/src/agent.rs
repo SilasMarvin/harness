@@ -117,14 +117,15 @@ pub fn agent(
     let dropped = plan.dropped.clone();
     let policy = Watched { world: world.clone(), runtime, inner, dropped, held: Mutex::default() };
     let layer = Arc::new(Layer { world: world.clone(), runtime, entry });
-    let tool = |name| {
+    let tool = |name, must_finish| {
         let dropped = OnDrop::alone(Actor::client(world.clone(), runtime), &plan.tools_dropped);
-        SimTool { _dropped: Some(dropped), ..SimTool::new(world.clone(), runtime, name) }
+        let tool = SimTool::new(world.clone(), runtime, name);
+        Arc::new(SimTool { must_finish, _dropped: Some(dropped), ..tool })
     };
     let mut agent = Agent::new(provider, Arc::new(policy))
         .name(started(label, start))
-        .tool(Arc::new(tool("act")))
-        .tool(Arc::new(tool("finish")))
+        .tool(tool("act", plan.must_finish.act))
+        .tool(tool("finish", plan.must_finish.finish))
         .layer_spawn(Arc::new(FailsAs(plan.spawn_fails)))
         .layer_context(layer.clone())
         .layer_model(layer);
@@ -153,14 +154,14 @@ fn policy(world: &Arc<World>, runtime: usize, plan: &AgentPlan, label: &str) -> 
         max_tool_concurrency: at_once,
     };
     // Notes each delivery as the policy appends it, holding what it holds by default.
-    let content = {
+    let message = {
         let (world, label) = (world.clone(), label.to_string());
         move |delivery: &Delivery| {
             quiet(|| {
                 if let Some(agent) = world.id(&label) {
                     took(&world, agent, delivery, None);
                 }
-                delivery.content().clone()
+                Message::new(Role::User, delivery.content().clone())
             })
         }
     };
@@ -171,11 +172,11 @@ fn policy(world: &Arc<World>, runtime: usize, plan: &AgentPlan, label: &str) -> 
             NonZeroU32::new(2).expect("2 is not 0"),
         )),
         PolicyPlan::Service { batch } => {
-            let service = Service::new(Arc::new(Chat::new(turns))).delivery_content(content);
+            let service = Service::new(Arc::new(Chat::new(turns))).delivery_message(message);
             Arc::new(if *batch { service.batch_deliveries() } else { service })
         }
         PolicyPlan::Collaborative { finish } => {
-            let policy = Collaborative::new(turns).delivery_content(content);
+            let policy = Collaborative::new(turns).delivery_message(message);
             Arc::new(if *finish { policy.finish_on_tool("finish") } else { policy })
         }
         PolicyPlan::Moves(moves) => {
@@ -518,17 +519,23 @@ pub struct SimTool {
     name: &'static str,
     /// See [`Actor::apart`]: a call through `Cx::invoke_tool` runs on its caller's task.
     apart: bool,
+    must_finish: bool,
     _dropped: Option<OnDrop>,
 }
 
 impl SimTool {
     pub fn new(world: Arc<World>, runtime: usize, name: &'static str) -> Self {
-        Self { world, runtime, name, apart: false, _dropped: None }
+        Self { world, runtime, name, apart: false, must_finish: false, _dropped: None }
     }
 
     /// The same tool, for calls that whoever makes them makes `apart` or not.
     pub fn apart(self, apart: bool) -> Self {
         Self { apart, ..self }
+    }
+
+    /// The same tool, whose calls must finish or not.
+    pub fn must_finish(self, must_finish: bool) -> Self {
+        Self { must_finish, ..self }
     }
 }
 
@@ -565,6 +572,10 @@ impl DynTool for SimTool {
         json!({})
     }
 
+    fn must_finish(&self) -> bool {
+        self.must_finish
+    }
+
     async fn invoke(&self, input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
         let (world, runtime) = (&self.world, self.runtime);
         let agent = cx.agent_id();
@@ -572,7 +583,8 @@ impl DynTool for SimTool {
         let tool_use = cx.tool_use_id().map(str::to_string);
         let invoked = cx.tool_depth() > 0 || tool_use.is_none();
         let given = Arc::new(input.clone());
-        world.saw(What::ToolStarted { agent, call, tool_use, invoked, input: given });
+        let must_finish = self.must_finish;
+        world.saw(What::ToolStarted { agent, call, tool_use, invoked, must_finish, input: given });
         let mut calling = Calling { world, agent, call, cx: cx.clone(), result: None };
         let fault = world.start(Io::Tool, runtime, &world.name(agent), Some(agent)).await;
         let acts = serde_json::from_value::<Call>(input).unwrap_or_default().acts;

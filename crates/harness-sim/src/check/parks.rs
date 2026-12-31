@@ -19,14 +19,14 @@ use crate::world::What;
 type Found = Vec<(&'static str, &'static str, String)>;
 
 /// A use of `Cx::parked`.
-struct Park<'a> {
+pub(super) struct Park<'a> {
     agent: AgentId,
-    call: Option<u64>,
+    pub(super) call: Option<u64>,
     begun: usize,
     /// Where what it guards started, and ended.
     guarded: Option<usize>,
     over: Option<usize>,
-    ended: Option<(usize, &'a Outcome<()>)>,
+    pub(super) ended: Option<(usize, &'a Outcome<()>)>,
 }
 
 /// The tool uses that are open and parked once `events` have happened.
@@ -88,7 +88,7 @@ impl Checker<'_> {
         parked(records.map(|record| &*record.event))
     }
 
-    fn parks_seen(&self) -> Vec<Park<'_>> {
+    pub(super) fn parks_seen(&self) -> Vec<Park<'_>> {
         let mut parks: Vec<(u64, Park<'_>)> = Vec::new();
         for (i, seen) in self.w.seen.iter().enumerate() {
             if let What::Parking { agent, call, park } = seen.what {

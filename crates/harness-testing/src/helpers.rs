@@ -160,7 +160,7 @@ mod tests {
                 }) as _
             })
             .collect();
-        Arc::new(Message { role: Role::Assistant, content })
+        Arc::new(Message::new(Role::Assistant, content))
     }
 
     fn results(ids: &[&str]) -> Arc<Message> {
@@ -172,7 +172,7 @@ mod tests {
     }
 
     fn with_role(role: Role, message: &Message) -> Arc<Message> {
-        Arc::new(Message { role, content: message.content.clone() })
+        Arc::new(Message::new(role, message.content.clone()))
     }
 
     #[test]
@@ -195,7 +195,7 @@ mod tests {
     fn each_broken_rule_is_named() {
         let user = Arc::new(Message::user("go"));
         let done = Arc::new(Message::assistant("done"));
-        let empty = Arc::new(Message { role: Role::Tool, content: Vec::new() });
+        let empty = Arc::new(Message::new(Role::Tool, Vec::new()));
         for (illegal, error) in [
             (vec![uses(&["a", "b"]), results(&["a"])], "left open"),
             (vec![uses(&["a"]), done.clone(), results(&["a"])], "follows open calls"),

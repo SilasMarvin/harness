@@ -18,7 +18,7 @@ a debug and a release build of one commit can differ.
 ## What a run does
 
 - A plan (`src/plan.rs`) has agents, each with a policy (those of harness-policies, or moves made
-  one by one), a scripted model, tools and middleware; clients that spawn, message, interrupt,
+  one by one), a scripted model, tools, some of whose calls must finish, and middleware; clients that spawn, message, interrupt,
   cancel, resume and shut down; faults; and a schedule. A seed generates one.
 - A policy of moves can do other things while an operation of its session runs, such as wait for a
   delivery, record an event or interrupt itself, and drop the operation part way. A journal that

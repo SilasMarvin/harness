@@ -561,6 +561,10 @@ impl Session {
     /// ([`Tool::recover`](crate::Tool::recover)) or `unknown outcome`. Either way, the sub-agents
     /// of every call have finished when this returns.
     ///
+    /// Of all these only a cancel and a shutdown stop a call that must finish
+    /// ([`Tool::must_finish`](crate::Tool::must_finish)); the others wait for it, and its result is
+    /// appended.
+    ///
     /// Dropping the future stops the calls as an interrupt does. The next operation waits until
     /// they and their sub-agents have finished and every call is answered. So does the agent's end
     /// if the policy returns instead. Parked calls are answered too, unless a shutdown begins

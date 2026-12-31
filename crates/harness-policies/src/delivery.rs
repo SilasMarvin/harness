@@ -1,4 +1,3 @@
-use harness_core::Content;
 use harness_core::Delivery;
 use harness_core::Error;
 use harness_core::Message;
@@ -8,14 +7,14 @@ use harness_core::Session;
 
 use crate::serve::record_end;
 
-/// Builds the user message a policy appends for a delivery.
+/// Builds the message a policy appends for a delivery.
 #[derive(Default)]
-pub(crate) struct DeliveryContent(Option<Box<DeliveryFn>>);
+pub(crate) struct DeliveryMessage(Option<Box<DeliveryFn>>);
 
-type DeliveryFn = dyn Fn(&Delivery) -> Content + Send + Sync;
+type DeliveryFn = dyn Fn(&Delivery) -> Message + Send + Sync;
 
-impl DeliveryContent {
-    pub(crate) fn new(f: impl Fn(&Delivery) -> Content + Send + Sync + 'static) -> Self {
+impl DeliveryMessage {
+    pub(crate) fn new(f: impl Fn(&Delivery) -> Message + Send + Sync + 'static) -> Self {
         Self(Some(Box::new(f)))
     }
 
@@ -35,18 +34,17 @@ impl DeliveryContent {
         Ok(false)
     }
 
-    /// A user message holding the hook's content for `delivery`, or by default its content.
+    /// The hook's message for `delivery`, or by default a user message holding its content.
     fn message(&self, delivery: &Delivery) -> Message {
-        let content = match &self.0 {
+        match &self.0 {
             Some(f) => f(delivery),
-            None => delivery.content().clone(),
-        };
-        Message::new(Role::User, content)
+            None => Message::new(Role::User, delivery.content().clone()),
+        }
     }
 }
 
-impl std::fmt::Debug for DeliveryContent {
+impl std::fmt::Debug for DeliveryMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("DeliveryContent").field(&self.0.is_some()).finish()
+        f.debug_tuple("DeliveryMessage").field(&self.0.is_some()).finish()
     }
 }
