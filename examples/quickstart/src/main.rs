@@ -56,7 +56,7 @@ async fn main() -> anyhow::Result<()> {
     });
     let agent = Agent::new(Arc::new(provider), Arc::new(chat)).tool(Arc::new(Adder));
 
-    // NoopJournal keeps nothing; a JSONL or SQLite journal makes agents resumable.
+    // NoopJournal keeps nothing; a JSONL, SQLite or PostgreSQL journal makes agents resumable.
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let handle = harness.spawn(agent).prompt("What is 1234 + 5678?").execute().await?;
     println!("{}", handle.join().await?.text());

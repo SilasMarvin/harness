@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+#MISE description="Run the PostgreSQL journal's tests against a throwaway container; needs Docker"
+set -euo pipefail
+
+REPO_ROOT="${MISE_PROJECT_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
+cd "${REPO_ROOT}"
+
+# HARNESS_POSTGRES_URL names a database to use instead of a container, and HARNESS_POSTGRES_IMAGE
+# another image for the container.
+if [ -z "${HARNESS_POSTGRES_URL:-}" ]; then
+  CONTAINER=""
+  trap '[ -z "${CONTAINER}" ] || docker rm --force --volumes "${CONTAINER}" >/dev/null' EXIT
+  trap 'exit 130' INT TERM HUP
+  # Created before it starts, so that it is removed if starting it fails.
+  CONTAINER="$(docker create --env POSTGRES_PASSWORD=harness --publish 127.0.0.1::5432 \
+    "${HARNESS_POSTGRES_IMAGE:-postgres:18}" -c max_connections=300)"
+  docker start "${CONTAINER}" >/dev/null
+  # While the image sets itself up, its server listens on no TCP port.
+  for _ in $(seq 120); do
+    if docker exec "${CONTAINER}" pg_isready --quiet --host 127.0.0.1; then
+      READY=1
+      break
+    fi
+    sleep 0.5
+  done
+  if [ -z "${READY:-}" ]; then
+    docker logs "${CONTAINER}" >&2
+    echo "PostgreSQL did not start" >&2
+    exit 1
+  fi
+  export HARNESS_POSTGRES_URL="postgres://postgres:harness@$(docker port "${CONTAINER}" 5432/tcp)/postgres"
+fi
+
+echo "==> cargo test -p harness-journal-postgres -- --ignored" >&2
+# Each test opens a few pools, and a server allows 100 connections by default.
+cargo test -p harness-journal-postgres --all-targets -- --ignored --test-threads=8 "$@"
