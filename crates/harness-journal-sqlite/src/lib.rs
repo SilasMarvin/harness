@@ -674,13 +674,14 @@ impl SqliteJournal {
     /// runs.
     ///
     /// Every other record is kept, its `AgentSpawned`, `AgentFinished`, `ModelCallCompleted`,
-    /// `ModelAttemptDiscarded` and custom events included. A reply that [`usage`](harness_core::usage) counts from its
-    /// `MessageAppended`, having no `ModelCallCompleted`, is kept too, with the record after it,
-    /// which shows that it has none: one made elsewhere that
-    /// [`append_reply`](harness_core::Session::append_reply) appended, or one journaled before
-    /// model calls were. So [`history`](harness_core::history),
-    /// [`is_open`](harness_core::is_open), `usage` and `load_resume` return the same for the agent
-    /// before and after, and a policy still reads back what it recorded.
+    /// `ModelAttemptDiscarded` and custom events included. A reply that
+    /// [`usage`](harness_core::usage) counts from its `MessageAppended`, having no
+    /// `ModelCallCompleted`, is kept too, with the record after it, which shows that it has
+    /// none: one made elsewhere that [`append_reply`](harness_core::Session::append_reply)
+    /// appended, or one journaled before model calls were. So
+    /// [`history`](harness_core::history), [`is_open`](harness_core::is_open), `usage` and
+    /// `load_resume` return the same for the agent before and after, and a policy still reads
+    /// back what it recorded.
     pub async fn remove_superseded(&self, agent: AgentId) -> Result<u64, Error> {
         let owners = self.owners.clone();
         run(self.inner.clone(), move |_, db| {

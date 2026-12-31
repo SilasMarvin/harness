@@ -225,8 +225,8 @@ impl Error {
 }
 
 /// The kind of an [`Error`](enum@Error) an agent finished with
-/// ([`AgentFinished::error_kind`](crate::event::AgentFinished::error_kind)), by which a program that
-/// did not see the error can decide whether to resume the agent.
+/// ([`AgentFinished::error_kind`](crate::event::AgentFinished::error_kind)), by which a program
+/// that did not see the error can decide whether to resume the agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {

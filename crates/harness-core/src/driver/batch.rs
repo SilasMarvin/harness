@@ -219,10 +219,7 @@ impl Inner {
                     });
                     self.changes.push(Change::Append(message, None));
                 }
-                Body::Context { .. }
-                | Body::Sample(_)
-                | Body::Event(_)
-                | Body::Attempt(_) => {
+                Body::Context { .. } | Body::Sample(_) | Body::Event(_) | Body::Attempt(_) => {
                     return Err(Missing("a message"));
                 }
             },

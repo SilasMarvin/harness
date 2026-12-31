@@ -231,10 +231,10 @@ pub fn is_open(records: impl IntoIterator<Item = Record>) -> bool {
 /// What the model calls recorded in `records` used, as
 /// [`AgentHandle::usage`](crate::AgentHandle::usage) counts them: each journaled
 /// [`ModelCallCompleted`](crate::event::ModelCallCompleted) and
-/// [`ModelAttemptDiscarded`](crate::event::ModelAttemptDiscarded), and for a reply journaled without one
-/// (by [`Session::append_reply`](crate::Session::append_reply), or before model calls were
-/// journaled) the usage on its [`MessageAppended`](crate::event::MessageAppended), unless that was
-/// [counted](crate::event::MessageAppended::counted) before. Pass records
+/// [`ModelAttemptDiscarded`](crate::event::ModelAttemptDiscarded), and for a reply journaled
+/// without one (by [`Session::append_reply`](crate::Session::append_reply), or before model calls
+/// were journaled) the usage on its [`MessageAppended`](crate::event::MessageAppended), unless that
+/// was [counted](crate::event::MessageAppended::counted) before. Pass records
 /// from [`Journal::load`] or [`JournalRead::scan`], of one agent or many, each agent's in sequence
 /// order; not [`Journal::load_resume`], which leaves out what came before a context checkpoint.
 pub fn usage(records: impl IntoIterator<Item = Record>) -> AgentUsage {

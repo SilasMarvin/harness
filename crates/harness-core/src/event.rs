@@ -101,19 +101,15 @@ pub struct AgentFinished {
     pub error: Option<String>,
     /// The kind of `error`; `None` if there is none, or if the event was journaled before kinds
     /// were.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "any_error_kind"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "any_error_kind")]
     pub error_kind: Option<ErrorKind>,
     /// Why the agent was cancelled, whatever its policy returned; `None` if it was not.
     #[serde(deserialize_with = "required")]
     pub cancel_cause: Option<CancelCause>,
 }
 
-/// Reads a kind of any shape, which a later build may have journaled, as [`ErrorKind::Other`] if this
-/// build does not know it.
+/// Reads a kind of any shape, which a later build may have journaled, as [`ErrorKind::Other`] if
+/// this build does not know it.
 fn any_error_kind<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<ErrorKind>, D::Error> {
     let kind = Option::<Value>::deserialize(de)?;
     Ok(kind.map(|kind| ErrorKind::deserialize(kind).unwrap_or(ErrorKind::Other)))
@@ -390,11 +386,7 @@ pub struct ModelAttemptDiscarded {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// The kind of `error`.
-    #[serde(
-        default,
-        deserialize_with = "any_error_kind",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, deserialize_with = "any_error_kind", skip_serializing_if = "Option::is_none")]
     pub error_kind: Option<ErrorKind>,
 }
 

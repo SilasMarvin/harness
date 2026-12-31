@@ -229,7 +229,13 @@ fn spawn_event(agent: AgentId, resumed: bool, after: Option<u64>) -> Arc<Event> 
 }
 
 pub fn finished(agent: AgentId) -> Arc<Event> {
-    Arc::new(Event::from(AgentFinished { agent, message: None, error: None, error_kind: None, cancel_cause: None }))
+    Arc::new(Event::from(AgentFinished {
+        agent,
+        message: None,
+        error: None,
+        error_kind: None,
+        cancel_cause: None,
+    }))
 }
 
 pub fn note(agent: AgentId, data: impl Into<Value>) -> Arc<Event> {

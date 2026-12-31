@@ -496,8 +496,8 @@ impl Provider for OpenAI {
 }
 
 /// Refines an error classified by status with what its `body` says: an exhausted balance or spend
-/// limit is a 429 that cannot be waited out, an overloaded model a 503, and a prompt that is too long
-/// a 400.
+/// limit is a 429 that cannot be waited out, an overloaded model a 503, and a prompt that is too
+/// long a 400.
 fn classify(error: ProviderError, body: &str) -> ProviderError {
     let body: Value = serde_json::from_str(body).unwrap_or_default();
     let error = with_code(error, &body["error"]);

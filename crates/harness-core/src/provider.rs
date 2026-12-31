@@ -647,7 +647,8 @@ mod tests {
     #[test]
     fn a_code_that_is_not_a_name_is_left_out() {
         for not_a_name in ["", "the prompt", "a\nb", "é", &"x".repeat(129)] {
-            let error = ProviderError::stream("s").with_code(not_a_name).with_request_id(not_a_name);
+            let error =
+                ProviderError::stream("s").with_code(not_a_name).with_request_id(not_a_name);
             assert_eq!((error.code(), error.request_id()), (None, None), "{not_a_name:?}");
         }
     }

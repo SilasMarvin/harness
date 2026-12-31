@@ -128,7 +128,11 @@ impl Reply {
             let tool_uses = std::mem::take(&mut self.calls).finish(&stop)?;
             content.extend(tool_uses.into_iter().map(Block::ToolUse));
         }
-        Ok(ProviderEvent::Done { content, stop, usage: self.usage.map(usage_of).unwrap_or_default() })
+        Ok(ProviderEvent::Done {
+            content,
+            stop,
+            usage: self.usage.map(usage_of).unwrap_or_default(),
+        })
     }
 }
 

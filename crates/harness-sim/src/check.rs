@@ -1837,8 +1837,8 @@ impl Checker<'_> {
         }
     }
 
-    /// The usage a handle reports is that of the model calls its agent journaled, and of the attempts
-    /// it discarded.
+    /// The usage a handle reports is that of the model calls its agent journaled, and of the
+    /// attempts it discarded.
     fn usage(&mut self) {
         let mut found = Vec::new();
         for (i, seen) in self.w.seen.iter().enumerate() {

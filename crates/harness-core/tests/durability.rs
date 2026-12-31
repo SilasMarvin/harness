@@ -918,7 +918,11 @@ async fn an_agent_with_a_record_that_needs_a_missing_feature_is_neither_resumed_
     let unneeded = json!({"event": "later", "agent": id});
     journal.append(&[Arc::new(serde_json::from_value(unneeded).unwrap())]).await.unwrap();
     let handle = harness.resume(id, agent()).execute().await.unwrap();
-    assert_eq!(handle.join().await.unwrap().text(), "done", "an event that needs nothing is skipped");
+    assert_eq!(
+        handle.join().await.unwrap().text(),
+        "done",
+        "an event that needs nothing is skipped"
+    );
     harness.shutdown().await;
 }
 

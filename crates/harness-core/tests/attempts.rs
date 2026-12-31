@@ -14,7 +14,6 @@ use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentHandle;
 use harness_core::AgentId;
-use harness_core::event::CustomEvent;
 use harness_core::ErrorKind;
 use harness_core::Event;
 use harness_core::Harness;
@@ -27,6 +26,7 @@ use harness_core::Record;
 use harness_core::Result;
 use harness_core::StopReason;
 use harness_core::Usage;
+use harness_core::event::CustomEvent;
 use harness_core::middleware::Middleware;
 use harness_core::middleware::ModelCall;
 use harness_core::middleware::ModelCallReq;
@@ -208,9 +208,8 @@ async fn an_interrupted_call_records_what_it_had_used() {
         let agent =
             Agent::new(provider([step]), one_step()).layer_model(Arc::new(Holds(replied.clone())));
         let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
-        let streamed = async {
-            while !matches!(&*events.recv().await.unwrap(), Event::TextDelta(_)) {}
-        };
+        let streamed =
+            async { while !matches!(&*events.recv().await.unwrap(), Event::TextDelta(_)) {} };
         tokio::select! { () = streamed => {}, () = replied.notified() => {} }
         handle.interrupt(None).unwrap();
         assert_eq!(told(&journal, &handle).await, [expected]);
@@ -226,14 +225,16 @@ async fn a_call_its_policy_drops_records_what_it_had_used() {
         Step::text("hello").usage(used(1)).stall_after(1),
         Step::text("hello").usage(used(10)).stall_after(1),
     ];
-    let times_out = policy(|session| Box::pin(async move {
-        let request = session.build_request().await?;
-        let limit = Duration::from_secs(1);
-        let sampled = tokio::time::timeout(limit, session.sample(request.clone())).await;
-        assert!(sampled.is_err());
-        assert!(tokio::time::timeout(limit, session.call(request)).await.is_err());
-        Ok(Arc::new(Message::assistant("gave up")))
-    }));
+    let times_out = policy(|session| {
+        Box::pin(async move {
+            let request = session.build_request().await?;
+            let limit = Duration::from_secs(1);
+            let sampled = tokio::time::timeout(limit, session.sample(request.clone())).await;
+            assert!(sampled.is_err());
+            assert!(tokio::time::timeout(limit, session.call(request)).await.is_err());
+            Ok(Arc::new(Message::assistant("gave up")))
+        })
+    });
     let agent = Agent::new(provider(steps), times_out);
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     assert_eq!(told(&journal, &handle).await, ["call 1 lost 1: 1+", "call 2 lost 1: 10+"]);

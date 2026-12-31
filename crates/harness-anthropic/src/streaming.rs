@@ -213,8 +213,8 @@ fn stream_error(error: ErrorPayload) -> ProviderError {
     ProviderError::new(kind, "in-stream error").with_code(code).with_detail(&error.message)
 }
 
-/// Whether `error` says the request is larger than the context window. The API gives that no code of
-/// its own.
+/// Whether `error` says the request is larger than the context window. The API gives that no code
+/// of its own.
 pub(crate) fn is_context_overflow(error: &ErrorPayload) -> bool {
     error.kind.as_deref() == Some("invalid_request_error")
         && (error.message.starts_with("prompt is too long")
@@ -249,10 +249,9 @@ impl StreamingBlock {
         {
             return Err(citations_unsupported());
         }
-        let block = serde_json::from_value(block)
-            .map_err(|e| {
-                ProviderError::stream("malformed content block").with_detail(&e.to_string())
-            })?;
+        let block = serde_json::from_value(block).map_err(|e| {
+            ProviderError::stream("malformed content block").with_detail(&e.to_string())
+        })?;
         let body = match block {
             ContentBlock::Text { text } => Body::Text(text),
             ContentBlock::Thinking { thinking, signature } => {

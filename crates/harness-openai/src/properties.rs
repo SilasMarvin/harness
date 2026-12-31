@@ -157,7 +157,8 @@ fn draw_delta(tc: &TestCase) -> Value {
 /// history. Returns the finished reply.
 fn check(events: Vec<ProviderEvent>) -> Option<(Message, StopReason)> {
     let last = events.len() - 1;
-    let goes_on = |e: &ProviderEvent| matches!(e, ProviderEvent::Delta(_) | ProviderEvent::Usage(_));
+    let goes_on =
+        |e: &ProviderEvent| matches!(e, ProviderEvent::Delta(_) | ProviderEvent::Usage(_));
     let ends = events.iter().position(|e| !goes_on(e));
     assert_eq!(ends, Some(last), "{events:?}");
     let ProviderEvent::Done { content, stop, .. } = events.into_iter().next_back()? else {

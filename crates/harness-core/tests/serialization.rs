@@ -89,7 +89,13 @@ fn events_round_trip_with_stable_tags() {
         (
             "agent_finished",
             json!({}),
-            Event::from(AgentFinished { agent, message: None, error: None, error_kind: None, cancel_cause: None }),
+            Event::from(AgentFinished {
+                agent,
+                message: None,
+                error: None,
+                error_kind: None,
+                cancel_cause: None,
+            }),
         ),
         (
             "model_call_started",

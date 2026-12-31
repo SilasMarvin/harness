@@ -164,9 +164,10 @@ impl Event {
 
     /// Whether the runtime journals this event. The durable events are [`AgentSpawned`],
     /// [`ContextCheckpoint`], [`MessageAppended`], [`AgentInterrupted`], [`ToolCallParked`],
-    /// [`ToolCallUnparked`], [`ModelCallCompleted`], [`ModelAttemptDiscarded`], [`AgentFinished`], a [`Custom`] event recorded
-    /// with [`Cx::record`](crate::Cx::record), and an [`Unknown`](Event::Unknown) event, which was
-    /// journaled by another build. Every other event is telemetry.
+    /// [`ToolCallUnparked`], [`ModelCallCompleted`], [`ModelAttemptDiscarded`], [`AgentFinished`],
+    /// a [`Custom`] event recorded with [`Cx::record`](crate::Cx::record), and an
+    /// [`Unknown`](Event::Unknown) event, which was journaled by another build. Every other
+    /// event is telemetry.
     pub fn is_durable(&self) -> bool {
         match self {
             Event::AgentSpawned(_)

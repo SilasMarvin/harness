@@ -49,8 +49,8 @@ impl Event {
     }
 
     /// The event `json` holds. An unknown tag, or a [feature](crate::event::UnknownEvent) this
-    /// build lacks, reads as [`Event::Unknown`]; anything else that is not an event, and JSON nested
-    /// more than 256 levels deep, is an error.
+    /// build lacks, reads as [`Event::Unknown`]; anything else that is not an event, and JSON
+    /// nested more than 256 levels deep, is an error.
     pub fn from_json(json: &str) -> serde_json::Result<Self> {
         decode(json, MAX_DEPTH)
     }

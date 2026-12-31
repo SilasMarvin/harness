@@ -118,7 +118,8 @@ async fn the_handle_sums_the_agents_model_calls() {
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     handle.join().await.unwrap();
 
-    let expected = harness_core::AgentUsage { model_calls: 2, tokens: usage(15, 3, 7), partial_attempts: 0 };
+    let expected =
+        harness_core::AgentUsage { model_calls: 2, tokens: usage(15, 3, 7), partial_attempts: 0 };
     assert_eq!(handle.usage(), expected);
     harness.shutdown().await;
 }

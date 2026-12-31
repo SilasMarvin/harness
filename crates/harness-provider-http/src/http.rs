@@ -143,9 +143,9 @@ fn redirect_error(status: u16, headers: &HeaderMap) -> ProviderError {
     let to = headers.get("location").map(|to| String::from_utf8_lossy(to.as_bytes()).into_owned());
     let to = to.as_deref().and_then(|to| to.split(['?', '#']).next()).unwrap_or("no address");
     let mut error = ProviderError::http(status, "").with_kind(ProviderErrorKind::Other);
-    error.message.push_str(&format!(
-        ": the server redirects to {to}, and the redirect was not followed"
-    ));
+    error
+        .message
+        .push_str(&format!(": the server redirects to {to}, and the redirect was not followed"));
     error
 }
 
@@ -389,10 +389,7 @@ mod tests {
         let huge = "9".repeat(400);
         let error = refined(429, &[("retry-after-ms", &huge)]);
         assert_eq!(error.retry_after, Some(MAX_RETRY_AFTER));
-        assert_eq!(
-            (error.kind, &*error.message),
-            (ProviderErrorKind::RateLimited, "http 429")
-        );
+        assert_eq!((error.kind, &*error.message), (ProviderErrorKind::RateLimited, "http 429"));
     }
 
     #[tokio::test]

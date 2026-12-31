@@ -9,8 +9,8 @@ use harness_kernel::Input;
 use harness_kernel::Receive;
 use harness_kernel::Request;
 
-use crate::attempt::Attempt;
 use crate::ask::reply;
+use crate::attempt::Attempt;
 use crate::content::Block;
 use crate::content::Message;
 use crate::content::Role;

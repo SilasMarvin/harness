@@ -49,13 +49,7 @@ impl<R: Reply> Reader<R> {
     /// A reader of the body from its first byte.
     pub fn new(reply: R) -> Self {
         let events = EventSplitter::new(MAX_EVENT);
-        Self {
-            events,
-            room: MAX_REPLY,
-            reply: Some(reply),
-            usage: None,
-            start: Some(Vec::new()),
-        }
+        Self { events, room: MAX_REPLY, reply: Some(reply), usage: None, start: Some(Vec::new()) }
     }
 
     pub(crate) fn is_finished(&self) -> bool {
