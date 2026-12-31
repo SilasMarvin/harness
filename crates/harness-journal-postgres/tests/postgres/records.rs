@@ -108,11 +108,11 @@ async fn a_stream_holds_no_connection_and_ends_where_the_agent_was() {
     assert_eq!(resume.len(), 101, "a new one starts at the newest checkpoint");
 }
 
-/// The reads of the newest checkpoint and of the records after it, among many of other agents and
-/// many before it.
+/// The reads of the newest checkpoint and of the records after it, or of the records from a
+/// sequence on, among many of other agents and many before them.
 #[tokio::test]
 #[ignore = "needs PostgreSQL: mise run postgres"]
-async fn a_resume_reads_no_more_than_it_returns() {
+async fn the_end_of_an_agent_is_read_without_what_precedes_it() {
     let db = Db::new().await;
     let pool = pool_of(db.options(), 1);
     let journal = PostgresJournal::open(pool.clone(), &db.schema, PATIENT).await.unwrap();
@@ -123,20 +123,25 @@ async fn a_resume_reads_no_more_than_it_returns() {
         journal.append(&[checkpoint(agent), note(agent, 1), note(agent, 2)]).await.unwrap();
     }
     db.run("ANALYZE {s}.harness_records").await;
+    let checkpoint = journal.load_resume(agent).try_next().await.unwrap().unwrap().seq;
     db.close(pool).await;
     // Rows and index entries read, which a server process counts by the time it ends.
     let read = "SELECT (SELECT sum(seq_tup_read + idx_tup_fetch) FROM pg_stat_user_tables
             WHERE schemaname = '{s}')::bigint
         + (SELECT sum(idx_tup_read) FROM pg_stat_user_indexes WHERE schemaname = '{s}')::bigint";
-    let before: i64 = db.get(read).await;
-
-    let pool = pool_of(db.options(), 1);
-    let journal = PostgresJournal::open(pool.clone(), &db.schema, PATIENT).await.unwrap();
-    let resume: Vec<Record> = journal.load_resume(agent).try_collect().await.unwrap();
-    assert_eq!(resume.len(), 3);
-    db.close(pool).await;
-    let read = db.get::<i64>(read).await - before;
-    assert!(read < 30, "it read {read}");
+    for resume in [true, false] {
+        let before: i64 = db.get(read).await;
+        let pool = pool_of(db.options(), 1);
+        let journal = PostgresJournal::open(pool.clone(), &db.schema, PATIENT).await.unwrap();
+        let records = match resume {
+            true => journal.load_resume(agent),
+            false => journal.load_from(agent, checkpoint),
+        };
+        assert_eq!(records.try_collect::<Vec<Record>>().await.unwrap().len(), 3);
+        db.close(pool).await;
+        let read = db.get::<i64>(read).await - before;
+        assert!(read < 30, "it read {read}; a resume: {resume}");
+    }
 }
 
 #[tokio::test]

@@ -44,7 +44,9 @@ struct Sql {
 /// Which of an agent's records to read.
 #[derive(Clone, Copy)]
 pub(crate) enum From {
-    First,
+    /// Those with this sequence or a later one.
+    Seq(u64),
+    /// Its newest checkpoint and those after it, or all when it has none.
     NewestCheckpoint,
 }
 
@@ -90,13 +92,18 @@ impl Reader {
     ) -> BoxStream<'static, Result<Record, Error>> {
         Box::pin(async_stream::try_stream! {
             let agent = uuid(agent);
+            let first = match from {
+                // No record has a sequence past the column's largest.
+                From::Seq(seq) => match i64::try_from(seq) {
+                    Ok(seq) => Some(seq),
+                    Err(_) => return,
+                },
+                From::NewestCheckpoint => None,
+            };
             let span: Vec<(Option<i64>, i64)> =
                 self.fetch(|| sqlx::query_as(AssertSqlSafe(self.sql.span.clone())).bind(agent)).await?;
             let Some((checkpoint, last)) = span.first().copied() else { return };
-            let mut next = match from {
-                From::First => 0,
-                From::NewestCheckpoint => checkpoint.unwrap_or(0),
-            };
+            let mut next = first.or(checkpoint).unwrap_or(0);
             while next <= last {
                 let page: Vec<(i64, i64, String)> = self
                     .fetch(|| {

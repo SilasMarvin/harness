@@ -66,8 +66,8 @@ pub trait Journal: Send + Sync {
     /// Append `events` in order, assigning each the journal's next sequence number. Takes
     /// durable events only (see [`Event::is_durable`]); an implementation may fail with
     /// [`Error::Journal`] for any other. Every event it accepts must load again:
-    /// [`Event::to_json`] refuses the ones that would not. Once it returns `Ok`, `load` and
-    /// `load_resume` include the events.
+    /// [`Event::to_json`] refuses the ones that would not. Once it returns `Ok`, `load`,
+    /// `load_from` and `load_resume` include the events.
     ///
     /// The events are kept together or not at all: whatever stops an append, a failure, a crash
     /// or its future being dropped, the journal then holds all of `events` or none of them. An
@@ -95,6 +95,23 @@ pub trait Journal: Send + Sync {
 
     /// Every record of `agent`, in sequence order.
     fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>>;
+
+    /// The records [`load`](Self::load) yields that have a sequence of at least `from_seq`: those
+    /// of `agent` committed when the stream is first read, in sequence order.
+    ///
+    /// It is for a reader that follows one agent. An agent's records are committed in the order of
+    /// their sequences, so a reader that goes on from one past the last it read misses none, but
+    /// for those a backend removed before it came to them. The default reads every record of
+    /// `agent`; a backend that can start at `from_seq` should override it.
+    fn load_from(
+        &self,
+        agent: AgentId,
+        from_seq: u64,
+    ) -> BoxStream<'static, Result<Record, Error>> {
+        use futures::TryStreamExt;
+        let records = self.load(agent);
+        Box::pin(records.try_filter(move |record| std::future::ready(record.seq >= from_seq)))
+    }
 
     /// The records a resume of `agent` reads: its newest context checkpoint, whatever its
     /// version, and every record after it, or every record of `agent` when it has none. The

@@ -84,8 +84,9 @@
 //!
 //! Reads see committed records only, up to the newest when the stream is first read. They fetch
 //! pages, and hold no connection or transaction while a consumer waits. `load_resume` finds the
-//! newest context checkpoint by an index. A query that fails is retried as an append is. A record
-//! that does not load is an error naming its sequence, after the records before it.
+//! newest context checkpoint by an index, and `load_from` the record it starts at. A query that
+//! fails is retried as an append is. A record that does not load is an error naming its sequence,
+//! after the records before it.
 //!
 //! There is no ordered read across agents yet: this journal does not implement
 //! [`JournalRead`](harness_core::JournalRead). Sequences rise within each agent, but an append can
@@ -178,7 +179,15 @@ impl Journal for PostgresJournal {
     }
 
     fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>> {
-        self.reader.clone().records(agent, From::First)
+        self.load_from(agent, 0)
+    }
+
+    fn load_from(
+        &self,
+        agent: AgentId,
+        from_seq: u64,
+    ) -> BoxStream<'static, Result<Record, Error>> {
+        self.reader.clone().records(agent, From::Seq(from_seq))
     }
 
     fn load_resume(&self, agent: AgentId) -> BoxStream<'static, Result<Record, Error>> {

@@ -228,12 +228,21 @@ impl<'de> Deserialize<'de> for Event {
 /// when it overflows, the subscription misses events, telemetry before durable events and oldest
 /// first, and next receives a [`Lagged`] saying how many. Dropping it unsubscribes.
 ///
+/// A [durable](Event::is_durable) event is sent once the journal has committed it, so a read of the
+/// journal begun after receiving it includes its record, unless the backend has removed that. The
+/// durable events of an agent come in the order of their records. Telemetry is sent at once, so it
+/// comes after every durable event the agent had waited for, and may come before one that was
+/// still being written, as when a policy drops a [`Cx::record`](crate::Cx::record) unfinished.
+///
 /// An agent's [`AgentFinished`] is the last event of its run: nothing of the agent is sent after
-/// it, whatever still holds its [`Cx`](crate::Cx). The events of a later run of it, once it is
-/// resumed, begin with an [`AgentSpawned`]. The one event outside any run is a
-/// [`DeliveryDropped`]: all that a resume or [`abandon`](crate::Harness::abandon) which fails, or a
-/// dropped [`InboxReservation`](crate::InboxReservation), publishes is one for each delivery that
-/// was sent to it.
+/// it, whatever still holds its [`Cx`](crate::Cx). A run whose finish could not be journaled has
+/// none, as when the journal keeps failing or [another runtime took the
+/// agent](Error::HeldElsewhere): [`AgentHandle::join`](crate::AgentHandle::join) tells of its end.
+/// The events of a later run of it, once it is resumed, begin with an [`AgentSpawned`]. The one
+/// event outside any run is a [`DeliveryDropped`]: all that a resume or
+/// [`abandon`](crate::Harness::abandon) which fails, or a dropped
+/// [`InboxReservation`](crate::InboxReservation), publishes is one for each delivery that was sent
+/// to it.
 pub struct Events {
     queue: Arc<Queue>,
 }
