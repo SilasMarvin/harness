@@ -308,8 +308,7 @@ fn single_tool_result_message_emits_one_flat_object() {
     let p = provider();
     let tr =
         ToolResult { id: "c1".into(), content: vec![Block::text("echoed: ping")], is_error: false };
-    let req =
-        request(vec![Arc::new(Message { role: Role::Tool, content: vec![Block::ToolResult(tr)] })]);
+    let req = request(vec![Arc::new(Message::new(Role::Tool, vec![Block::ToolResult(tr)]))]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
     let msgs = v["messages"].as_array().expect("messages is array");
@@ -327,10 +326,10 @@ fn multi_tool_result_message_emits_one_object_per_result() {
     let p = provider();
     let t1 = ToolResult { id: "a".into(), content: vec![Block::text("first")], is_error: false };
     let t2 = ToolResult { id: "b".into(), content: vec![Block::text("second")], is_error: true };
-    let req = request(vec![Arc::new(Message {
-        role: Role::Tool,
-        content: vec![Block::ToolResult(t1), Block::ToolResult(t2)],
-    })]);
+    let req = request(vec![Arc::new(Message::new(
+        Role::Tool,
+        vec![Block::ToolResult(t1), Block::ToolResult(t2)],
+    ))]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
     let msgs = v["messages"].as_array().expect("messages is array");
@@ -346,10 +345,7 @@ fn multi_tool_result_message_emits_one_object_per_result() {
 fn assistant_tool_use_splits_content_and_tool_calls() {
     let p = provider();
     let tu = ToolUse { id: "c1".into(), name: "echo".into(), input: json!({"text": "ping"}) };
-    let req = request(vec![Arc::new(Message {
-        role: Role::Assistant,
-        content: vec![Block::ToolUse(tu)],
-    })]);
+    let req = request(vec![Arc::new(Message::new(Role::Assistant, vec![Block::ToolUse(tu)]))]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
     let entry = &v["messages"][0];
@@ -437,13 +433,13 @@ fn assistant_without_thinking_omits_reasoning_content() {
 #[test]
 fn user_image_emits_image_url_data_block() {
     let p = provider();
-    let req = request(vec![Arc::new(Message {
-        role: Role::User,
-        content: vec![
+    let req = request(vec![Arc::new(Message::new(
+        Role::User,
+        vec![
             Block::text("what is in this image?"),
             Block::Image(Image { media_type: "image/png".into(), data: "AAAA".into() }),
         ],
-    })]);
+    ))]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
     let entry = &v["messages"][0];
@@ -460,8 +456,7 @@ fn text_only_tool_result_keeps_string_content() {
     let p = provider();
     let tr =
         ToolResult { id: "c1".into(), content: vec![Block::text("echoed: ping")], is_error: false };
-    let req =
-        request(vec![Arc::new(Message { role: Role::Tool, content: vec![Block::ToolResult(tr)] })]);
+    let req = request(vec![Arc::new(Message::new(Role::Tool, vec![Block::ToolResult(tr)]))]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
     let entry = &v["messages"][0];
@@ -478,8 +473,7 @@ fn json_tool_result_is_sent_as_its_json_text() {
         })],
         is_error: false,
     };
-    let req =
-        request(vec![Arc::new(Message { role: Role::Tool, content: vec![Block::ToolResult(tr)] })]);
+    let req = request(vec![Arc::new(Message::new(Role::Tool, vec![Block::ToolResult(tr)]))]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
     assert_eq!(v["messages"][0]["content"], r#"{"sum":5}"#);
 }
@@ -495,8 +489,7 @@ fn multimodal_tool_result_emits_array_content() {
         ],
         is_error: false,
     };
-    let req =
-        request(vec![Arc::new(Message { role: Role::Tool, content: vec![Block::ToolResult(tr)] })]);
+    let req = request(vec![Arc::new(Message::new(Role::Tool, vec![Block::ToolResult(tr)]))]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
     let entry = &v["messages"][0];
@@ -817,7 +810,7 @@ fn custom() -> Block {
 }
 
 fn message(role: Role, content: harness_core::Content) -> Arc<Message> {
-    Arc::new(Message { role, content })
+    Arc::new(Message::new(role, content))
 }
 
 fn assert_unsupported(messages: Vec<Arc<Message>>, needle: &str) {
@@ -1535,4 +1528,13 @@ fn from_env_reads_the_conventional_variables() {
         .build()
         .unwrap_err();
     assert!(matches!(err, crate::BuildError::MissingCredential), "{err}");
+}
+
+#[test]
+fn a_message_id_is_not_sent() {
+    let body = |message| {
+        let wire = provider().build_wire(&request(vec![Arc::new(message)])).unwrap();
+        serde_json::to_value(wire).unwrap()
+    };
+    assert_eq!(body(Message::user("hi").with_id("m1")), body(Message::user("hi")));
 }

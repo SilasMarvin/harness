@@ -71,7 +71,7 @@ pub fn without_bound_thinking(messages: &[Arc<Message>]) -> Vec<Arc<Message>> {
             return message.clone();
         }
         let content = message.content.iter().filter(|block| !bound(block)).cloned();
-        Arc::new(Message::new(message.role, content.collect()))
+        Arc::new(message.with_content(content.collect()))
     };
     messages.iter().map(unbind).collect()
 }
@@ -418,32 +418,49 @@ pub struct Message {
     pub role: Role,
     /// The message's blocks, in order.
     pub content: Content,
+    /// The program's own name for the message, to find it again in a history or a journal: a
+    /// program that keeps its input elsewhere gives each message the id it has there, and looks
+    /// for that before it appends the message again after a crash. Core does not read it, so
+    /// two messages may have the same one, and no provider sends it to a model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 impl Message {
     /// A message from `role` holding `content`.
     pub fn new(role: Role, content: Content) -> Self {
-        Self { role, content }
+        Self { role, content, id: None }
+    }
+
+    /// The same message with the [`id`](Self::id) `id`.
+    pub fn with_id(self, id: impl Into<String>) -> Self {
+        Self { id: Some(id.into()), ..self }
+    }
+
+    /// This message, its [`id`](Self::id) too, holding `content` instead. Middleware that changes
+    /// what a message holds makes the new one so.
+    pub fn with_content(&self, content: Content) -> Self {
+        Self { role: self.role, content, id: self.id.clone() }
     }
 
     /// A user message holding one text block.
     pub fn user(text: impl Into<String>) -> Self {
-        Self { role: Role::User, content: text_content(text) }
+        Self::new(Role::User, text_content(text))
     }
 
     /// An assistant message holding one text block.
     pub fn assistant(text: impl Into<String>) -> Self {
-        Self { role: Role::Assistant, content: text_content(text) }
+        Self::new(Role::Assistant, text_content(text))
     }
 
     /// A system message holding one text block.
     pub fn system(text: impl Into<String>) -> Self {
-        Self { role: Role::System, content: text_content(text) }
+        Self::new(Role::System, text_content(text))
     }
 
     /// A tool message carrying `results`.
     pub fn tool_results(results: Vec<ToolResult>) -> Self {
-        Self { role: Role::Tool, content: results.into_iter().map(Block::ToolResult).collect() }
+        Self::new(Role::Tool, results.into_iter().map(Block::ToolResult).collect())
     }
 
     /// The message as text: [`render_text`] of its content, so a tool message's is the text of its

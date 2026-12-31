@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use harness_core::Block;
-use harness_core::Content;
 use harness_core::Delivery;
 use harness_core::DeliveryId;
 use harness_core::Error;
@@ -16,7 +15,7 @@ use harness_core::Role;
 use harness_core::Session;
 
 use crate::Action;
-use crate::DeliveryContent;
+use crate::DeliveryMessage;
 use crate::Start;
 use crate::TurnLoop;
 use crate::Turns;
@@ -25,7 +24,7 @@ use crate::serve::record_end;
 use crate::start;
 
 /// Inbox-driven policy for multi-agent conversations. Each iteration drains the inbox without
-/// waiting (each delivery becomes a user message, [`delivery_content`](Self::delivery_content)),
+/// waiting (each delivery becomes a user message, [`delivery_message`](Self::delivery_message)),
 /// calls the model with the request as built, and dispatches the resulting tool calls. With no
 /// input ([`Start::NoInput`]), or resumed after an interrupt ([`Start::Interrupted`]), it first
 /// waits for a delivery. It goes on from where its history was left, as [`TurnLoop::resume`] does,
@@ -61,7 +60,7 @@ use crate::start;
 #[derive(Debug)]
 pub struct Collaborative {
     finish_on_tool: Option<String>,
-    delivery_content: DeliveryContent,
+    delivery_message: DeliveryMessage,
     turns: Turns,
 }
 
@@ -69,7 +68,7 @@ impl Collaborative {
     /// A policy with no finish tool that steps the model under `turns`; [`Turns::max_turns`] caps
     /// its whole run.
     pub fn new(turns: Turns) -> Self {
-        Self { finish_on_tool: None, delivery_content: DeliveryContent::default(), turns }
+        Self { finish_on_tool: None, delivery_message: DeliveryMessage::default(), turns }
     }
 
     /// Also end once a call to the tool `name` has returned a result that is not an error. A
@@ -83,14 +82,15 @@ impl Collaborative {
         self
     }
 
-    /// Append a user message holding `f(delivery)` for each delivery drained, as to show the
-    /// model who sent it ([`Delivery::from`]). By default the message holds the delivery's
-    /// content.
-    pub fn delivery_content(
+    /// Append `f(delivery)`, a user message, for each delivery drained, as to show the model who
+    /// sent it ([`Delivery::from`]), or to give the message an [`id`](Message::id) that its
+    /// sender put in the content, in a [`Custom`](harness_core::Custom) block. By default the
+    /// message holds the delivery's content.
+    pub fn delivery_message(
         mut self,
-        f: impl Fn(&Delivery) -> Content + Send + Sync + 'static,
+        f: impl Fn(&Delivery) -> Message + Send + Sync + 'static,
     ) -> Self {
-        self.delivery_content = DeliveryContent::new(f);
+        self.delivery_message = DeliveryMessage::new(f);
         self
     }
 }
@@ -211,7 +211,7 @@ impl Collaborative {
         loop {
             match session.try_recv() {
                 Ok(Some(d)) => {
-                    if self.delivery_content.append(session, &d).await? {
+                    if self.delivery_message.append(session, &d).await? {
                         work.under_way = true;
                         work.deliveries.push(d.id());
                         input = true;

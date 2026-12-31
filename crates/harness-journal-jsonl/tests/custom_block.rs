@@ -49,7 +49,7 @@ async fn a_resumed_custom_block_parses_as_its_own_type() {
     let path = dir.path().join("journal.jsonl");
     let pin = Pin { lat: 51.5, lon: -0.1 };
     let first = Harness::builder(Arc::new(JsonlJournal::open(&path).await.unwrap())).build();
-    let message = Message { role: Role::User, content: vec![Block::custom(&pin).unwrap()] };
+    let message = Message::new(Role::User, vec![Block::custom(&pin).unwrap()]);
     let agent = Agent::new(
         Arc::new(ScriptedProvider::new(Vec::new())),
         Arc::new(Capture(Default::default())),

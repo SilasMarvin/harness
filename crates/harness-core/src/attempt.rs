@@ -135,7 +135,7 @@ impl Running {
         self.ended = true;
         let attempt = self.attempt.clone();
         self.driver.attempt_replied(Replied { attempt: attempt.clone(), usage });
-        let message = Arc::new(Message { role: Role::Assistant, content });
+        let message = Arc::new(Message::new(Role::Assistant, content));
         Outcome { attempt: Some(attempt), ..Outcome::new(message, stop, usage) }
     }
 

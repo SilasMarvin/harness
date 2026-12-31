@@ -407,7 +407,7 @@ async fn collaborative_with_only_instructions_waits_for_a_delivery() {
 }
 
 #[tokio::test]
-async fn deliveries_become_user_messages_holding_the_content_the_delivery_hook_builds() {
+async fn deliveries_become_the_messages_the_delivery_hook_builds() {
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("heard")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
@@ -415,7 +415,7 @@ async fn deliveries_become_user_messages_holding_the_content_the_delivery_hook_b
     main.send(reservation.id(), harness_core::text_content("hi")).unwrap();
 
     let policy = Collaborative::new(turns())
-        .delivery_content(|d| harness_core::text_content(format!("{}: {}", d.from(), d.text())));
+        .delivery_message(|d| Message::user(format!("{}: {}", d.from(), d.text())).with_id("m1"));
     let agent = Agent::new(provider.clone(), Arc::new(policy));
     let handle = harness.spawn(agent).inbox(&reservation).execute().await.unwrap();
 
@@ -423,6 +423,7 @@ async fn deliveries_become_user_messages_holding_the_content_the_delivery_hook_b
     assert_eq!(msg.text(), "heard");
     let user = &provider.requests()[0].messages[0];
     assert_eq!((user.role, user.text()), (Role::User, format!("{}: hi", main.id())));
+    assert_eq!(user.id.as_deref(), Some("m1"));
     harness.shutdown().await;
 }
 

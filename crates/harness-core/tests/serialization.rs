@@ -257,7 +257,7 @@ fn an_event_without_a_tag_names_the_missing_tag() {
 
 #[test]
 fn arc_message_round_trips_inside_message_appended() {
-    let m = Arc::new(Message { role: Role::User, content: vec![Block::text("hi")] });
+    let m = Arc::new(Message::new(Role::User, vec![Block::text("hi")]));
     let ev = MessageAppended {
         agent: harness_core::AgentId::new(),
         message: m.clone(),

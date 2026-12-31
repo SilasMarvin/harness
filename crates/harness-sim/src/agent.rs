@@ -154,14 +154,14 @@ fn policy(world: &Arc<World>, runtime: usize, plan: &AgentPlan, label: &str) -> 
         max_tool_concurrency: at_once,
     };
     // Notes each delivery as the policy appends it, holding what it holds by default.
-    let content = {
+    let message = {
         let (world, label) = (world.clone(), label.to_string());
         move |delivery: &Delivery| {
             quiet(|| {
                 if let Some(agent) = world.id(&label) {
                     took(&world, agent, delivery, None);
                 }
-                delivery.content().clone()
+                Message::new(Role::User, delivery.content().clone())
             })
         }
     };
@@ -172,11 +172,11 @@ fn policy(world: &Arc<World>, runtime: usize, plan: &AgentPlan, label: &str) -> 
             NonZeroU32::new(2).expect("2 is not 0"),
         )),
         PolicyPlan::Service { batch } => {
-            let service = Service::new(Arc::new(Chat::new(turns))).delivery_content(content);
+            let service = Service::new(Arc::new(Chat::new(turns))).delivery_message(message);
             Arc::new(if *batch { service.batch_deliveries() } else { service })
         }
         PolicyPlan::Collaborative { finish } => {
-            let policy = Collaborative::new(turns).delivery_content(content);
+            let policy = Collaborative::new(turns).delivery_message(message);
             Arc::new(if *finish { policy.finish_on_tool("finish") } else { policy })
         }
         PolicyPlan::Moves(moves) => {

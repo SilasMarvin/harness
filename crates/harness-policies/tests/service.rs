@@ -14,6 +14,7 @@ use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Limit;
+use harness_core::Message;
 use harness_core::NoopJournal;
 use harness_core::Outcome;
 use harness_core::ProviderError;
@@ -433,17 +434,18 @@ async fn a_resumed_service_serves_past_the_input_it_was_resumed_with_when_it_fai
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_service_appends_the_content_its_delivery_hook_builds() {
+async fn a_service_appends_the_message_its_delivery_hook_builds() {
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("hello")]));
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let main = harness.endpoint();
     let policy = Service::new(Arc::new(Chat::new(turns())))
-        .delivery_content(|d| text(&format!("{}: {}", d.from(), d.text())));
+        .delivery_message(|d| Message::user(format!("{}: {}", d.from(), d.text())).with_id("m1"));
     let service = harness.spawn(Agent::new(provider.clone(), Arc::new(policy))).execute().await;
     let reply = main.request(service.unwrap().id(), text("hi"), Duration::from_secs(3)).await;
     assert_eq!(reply.unwrap().text(), "hello");
     let user = &provider.requests()[0].messages[0];
     assert_eq!((user.role, user.text()), (Role::User, format!("{}: hi", main.id())));
+    assert_eq!(user.id.as_deref(), Some("m1"));
     harness.shutdown().await;
 }
 

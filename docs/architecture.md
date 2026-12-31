@@ -214,7 +214,11 @@ leave the agent open, and can be made again. Then:
   calls it stops, and `Harness::shutdown_with_grace` lets those that must finish do so first; an
   interrupted call reads `cancelled`. A call that was parked has done nothing it
   guards, and runs again if the agent keeps parked calls.
-- **Deliveries are lost.** Queued deliveries and pending requests are gone.
+- **Deliveries are lost.** Queued deliveries and pending requests are gone. A program whose input
+  must survive keeps it in a store of its own, and gives each message an id (`Message::with_id`)
+  before it appends it. After a crash it looks for each id it has not marked as taken among the
+  agent's journaled messages, and appends those that are missing. The journal's records show every
+  message; the history leaves out those a checkpoint replaced.
 - **Sub-agents are resumed one by one.** To keep a crashed sub-agent's work, resume it first, let
   it finish, then resume the parent; `TaskTool` answers its call from the sub-agent's
   `AgentFinished`.

@@ -59,3 +59,5 @@ a design; declined ones stay declined unless the reason stops holding.
 - **A `Skills::tool()` method, or a `Tool` suffix on `Skills`.** The catalog is the `read_skill`
   tool, as its first doc line says; a separate tool value would be a second handle on the same
   catalog.
+- **A map of metadata on a message.** `Message::id` is enough: a program keeps what it knows of a
+  message in its own store, or in a `Cx::record` event, under that id.

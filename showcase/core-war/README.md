@@ -26,7 +26,7 @@ cancellation guarantees.
   commander, and a 400k-token budget for the match. The agents are told all three.
 - `Harness::reserve_inbox` / `Cx::reserve_inbox`: each agent's id is reserved and registered with the referee
   before it is spawned, and a troop's orders are sent into its reserved inbox before it exists.
-- `Service::new(Arc::new(Chat::new(turns)))` with `delivery_content`: every agent sleeps on its
+- `Service::new(Arc::new(Chat::new(turns)))` with `delivery_message`: every agent sleeps on its
   inbox; orders and whispers wake it, labelled with their real sender, and `Turns::max_turns`
   caps the model calls one delivery may take (8 for a commander, 4 for a troop). Old age is `Endpoint::close_inbox` plus
   `interrupt`, so the troop finishes and its attached children die with `ParentFinished`.
