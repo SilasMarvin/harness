@@ -35,6 +35,7 @@ use crate::event::Custom;
 use crate::event::DeliveryDropped;
 use crate::event::Lagged;
 use crate::event::MessageAppended;
+use crate::event::ModelAttemptDiscarded;
 use crate::event::ModelAttemptFailed;
 use crate::event::ModelAttemptStarted;
 use crate::event::ModelCallCompleted;
@@ -124,6 +125,7 @@ events! {
     ToolCallStarted = "tool_call_started",
     ToolCallCompleted = "tool_call_completed",
     ModelCallCompleted = "model_call_completed",
+    ModelAttemptDiscarded = "model_attempt_discarded",
     ModelCallFailed = "model_call_failed",
     DeliveryDropped = "delivery_dropped",
     Lagged = "lagged",
@@ -151,6 +153,7 @@ impl Event {
             | Event::ToolCallStarted(ToolCallStarted { agent, .. })
             | Event::ToolCallCompleted(ToolCallCompleted { agent, .. })
             | Event::ModelCallCompleted(ModelCallCompleted { agent, .. })
+            | Event::ModelAttemptDiscarded(ModelAttemptDiscarded { agent, .. })
             | Event::ModelCallFailed(ModelCallFailed { agent, .. })
             | Event::DeliveryDropped(DeliveryDropped { agent, .. })
             | Event::Custom(Custom { agent, .. }) => Some(*agent),
@@ -161,7 +164,7 @@ impl Event {
 
     /// Whether the runtime journals this event. The durable events are [`AgentSpawned`],
     /// [`ContextCheckpoint`], [`MessageAppended`], [`AgentInterrupted`], [`ToolCallParked`],
-    /// [`ToolCallUnparked`], [`ModelCallCompleted`], [`AgentFinished`], a [`Custom`] event recorded
+    /// [`ToolCallUnparked`], [`ModelCallCompleted`], [`ModelAttemptDiscarded`], [`AgentFinished`], a [`Custom`] event recorded
     /// with [`Cx::record`](crate::Cx::record), and an [`Unknown`](Event::Unknown) event, which was
     /// journaled by another build. Every other event is telemetry.
     pub fn is_durable(&self) -> bool {
@@ -174,6 +177,7 @@ impl Event {
             | Event::ToolCallParked(_)
             | Event::ToolCallUnparked(_)
             | Event::ModelCallCompleted(_)
+            | Event::ModelAttemptDiscarded(_)
             | Event::Unknown(_) => true,
             Event::Custom(custom) => custom.durable,
             Event::ModelCallStarted(_)

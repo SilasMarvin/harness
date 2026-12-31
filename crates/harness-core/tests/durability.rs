@@ -452,7 +452,7 @@ async fn cancel_before_a_call_starts_still_answers_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn cancel_during_a_model_call_appends_nothing() {
+async fn cancel_during_a_model_call_appends_no_message() {
     let hang = ScriptedProvider::new([Step::text("").stall_after(0)]);
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();
@@ -469,7 +469,7 @@ async fn cancel_during_a_model_call_appends_nothing() {
     assert!(matches!(result, Err(Error::Cancelled)), "got: {:?}", result.map(|m| m.text()));
     assert_eq!(
         labels(&journal.events_of(id)),
-        vec!["agent_spawned", "message_appended:user", "agent_finished"]
+        vec!["agent_spawned", "message_appended:user", "model_attempt_discarded", "agent_finished"]
     );
     harness.shutdown().await;
 }

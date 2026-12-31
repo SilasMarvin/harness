@@ -29,7 +29,7 @@ pub(crate) struct Reply {
     refusal: String,
     calls: Calls,
     finish_reason: Option<String>,
-    usage: Usage,
+    usage: Option<Usage>,
 }
 
 impl harness_provider_http::Reply for Reply {
@@ -46,7 +46,7 @@ impl harness_provider_http::Reply for Reply {
         if let Some(error) = chunk.error {
             return Err(stream_error(&error));
         }
-        self.usage = chunk.usage.unwrap_or(self.usage);
+        self.usage = chunk.usage.or(self.usage);
         for choice in chunk.choices {
             if choice.index != 0 {
                 return Err(ProviderError::unsupported("the server sent more than one choice"));
@@ -56,6 +56,10 @@ impl harness_provider_http::Reply for Reply {
             self.finish_reason = finish_reason.or(self.finish_reason.take());
         }
         Ok(None)
+    }
+
+    fn usage(&self) -> Option<harness_core::Usage> {
+        self.usage.map(usage_of)
     }
 }
 
@@ -124,7 +128,7 @@ impl Reply {
             let tool_uses = std::mem::take(&mut self.calls).finish(&stop)?;
             content.extend(tool_uses.into_iter().map(Block::ToolUse));
         }
-        Ok(ProviderEvent::Done { content, stop, usage: usage_of(self.usage) })
+        Ok(ProviderEvent::Done { content, stop, usage: self.usage.map(usage_of).unwrap_or_default() })
     }
 }
 
@@ -299,6 +303,6 @@ fn usage_of(usage: Usage) -> harness_core::Usage {
         input_tokens: usage.prompt_tokens.saturating_sub(cached),
         output_tokens: usage.completion_tokens,
         cache_read_input_tokens: cached,
-        cache_creation_input_tokens: 0,
+        ..harness_core::Usage::default()
     }
 }

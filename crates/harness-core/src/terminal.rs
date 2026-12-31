@@ -5,10 +5,9 @@ use async_trait::async_trait;
 use futures::StreamExt;
 
 use crate::agent::AgentHandle;
+use crate::attempt::Running;
 use crate::content::Content;
 use crate::content::Message;
-use crate::content::Role;
-use crate::cx::CallState;
 use crate::depth::MAX_DEPTH;
 use crate::depth::dismantle;
 use crate::depth::fits;
@@ -16,11 +15,6 @@ use crate::driver::checked_value;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
-use crate::event::ModelAttemptFailed;
-use crate::event::ModelAttemptStarted;
-use crate::event::TextDelta;
-use crate::event::ThinkingDelta;
-use crate::event::ToolInputDelta;
 use crate::foreign;
 use crate::foreign::Guarded;
 use crate::middleware::ContextUpdate;
@@ -33,14 +27,13 @@ use crate::middleware::SpawnReq;
 use crate::middleware::Terminal;
 use crate::middleware::ToolCall;
 use crate::middleware::ToolCallReq;
-use crate::provider::Delta;
 use crate::provider::ModelRequest;
 use crate::provider::Provider;
 use crate::provider::ProviderError;
 use crate::provider::ProviderEvent;
 use crate::provider::StopReason;
+use crate::provider::Usage;
 use crate::session::Outcome;
-use crate::subscription::Event;
 use crate::tool::ToolSet;
 use crate::tool::ToolValue;
 use crate::watched::Stop;
@@ -63,74 +56,15 @@ pub(crate) struct ModelCallTerminal;
 impl Terminal<ModelCall> for ModelCallTerminal {
     async fn run(&self, req: ModelCallReq) -> Result<Outcome> {
         let ModelCallReq { request, provider, turn: _, cx } = req;
-        let agent = cx.agent_id();
-        let model = provider.model().to_string();
-        let driver = cx.driver().clone();
-        // Not for a middleware that kept `next` until its call had ended.
-        let started = driver.start_in(cx.scope(), || {
-            let (call, attempt) = cx.next_attempt();
-            let started = ModelAttemptStarted { agent, call, attempt, model };
-            ((call, attempt), started.into())
-        });
-        let (call, attempt) = started.map_err(|_| Error::Cancelled)?;
-        let state = cx.call_state().cloned();
-        let stop = cx.stop().clone();
-        let failed = FailedAttempt { state: state.clone(), attempt, stop: Some(stop.clone()) };
-        let on_delta = move |delta: Delta| {
-            let event = match delta {
-                Delta::Text(text) => {
-                    if let Some(state) = &state {
-                        state.streamed(attempt, &text);
-                    }
-                    Event::from(TextDelta { agent, call, text })
-                }
-                Delta::Thinking(text) => Event::from(ThinkingDelta { agent, call, text }),
-                Delta::ToolInput { tool_use, name, json } => {
-                    Event::from(ToolInputDelta { agent, call, tool_use, name, json })
-                }
-            };
-            driver.publish(event);
-        };
-
-        let streamed = run_provider_stream(provider, request, &stop, on_delta).await;
-        let (content, stop, usage) = match streamed {
-            Err(e) if !matches!(e, Error::Cancelled) => {
-                let error = e.to_string();
-                if let Some(state) = cx.call_state() {
-                    state.forget(attempt);
-                }
-                cx.telemetry(ModelAttemptFailed { agent, call, attempt, error });
-                return Err(e);
+        // Fails for a middleware that kept `next` until its call had ended.
+        let mut attempt = Running::start(&cx, provider.model().to_string())?;
+        match run_provider_stream(provider, request, &mut attempt).await {
+            Ok((content, stop, usage)) => Ok(attempt.replied(content, stop, usage)),
+            Err(Error::Cancelled) => Err(Error::Cancelled),
+            Err(error) => {
+                attempt.failed(&error);
+                Err(error)
             }
-            other => other?,
-        };
-        failed.replied();
-        let message = Arc::new(Message { role: Role::Assistant, content });
-        Ok(Outcome::new(message, stop, usage))
-    }
-}
-
-/// Forgets what an attempt streamed when it is dropped, because the attempt failed or a middleware
-/// gave it up, unless the call was stopped: then it is what an interrupt keeps.
-struct FailedAttempt {
-    state: Option<Arc<CallState>>,
-    attempt: u32,
-    /// Stops the call. `None` once the attempt has its reply.
-    stop: Option<Arc<Stop>>,
-}
-
-impl FailedAttempt {
-    fn replied(mut self) {
-        self.stop = None;
-    }
-}
-
-impl Drop for FailedAttempt {
-    fn drop(&mut self) {
-        if let (Some(state), Some(stop)) = (&self.state, &self.stop)
-            && !stop.signal().is_fired()
-        {
-            state.forget(self.attempt);
         }
     }
 }
@@ -139,19 +73,19 @@ impl Drop for FailedAttempt {
 async fn run_provider_stream(
     provider: Arc<dyn Provider>,
     request: ModelRequest,
-    stop: &Stop,
-    mut on_delta: impl FnMut(Delta) + Send,
-) -> Result<(Content, StopReason, crate::provider::Usage)> {
+    attempt: &mut Running,
+) -> Result<(Content, StopReason, Usage)> {
     let provider = Guarded::new(provider);
     let mut stream = Guarded::new(provider.complete(request));
     loop {
         let event = tokio::select! {
             biased;
-            () = stop.signal().wait() => return Err(Error::Cancelled),
+            () = attempt.stop().signal().wait() => return Err(Error::Cancelled),
             event = stream.next() => event,
         };
         match event {
-            Some(ProviderEvent::Delta(delta)) => on_delta(delta),
+            Some(ProviderEvent::Delta(delta)) => attempt.streamed(delta),
+            Some(ProviderEvent::Usage(usage)) => attempt.used(usage),
             Some(ProviderEvent::Done { content, stop, usage }) => {
                 return Ok((content, stop, usage));
             }

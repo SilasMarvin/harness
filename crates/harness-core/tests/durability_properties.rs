@@ -385,7 +385,11 @@ impl Journal for StopJournal {
     async fn append(&self, events: &[Arc<Event>]) -> Result<()> {
         let n = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
         self.inner.append(events).await?;
-        if events.iter().any(|e| matches!(e.as_ref(), Event::AgentFinished(_))) {
+        // The agent goes on while an attempt is written, so a stop after that has no fixed place in
+        // what it does.
+        if events.iter().any(|e| {
+            matches!(e.as_ref(), Event::AgentFinished(_) | Event::ModelAttemptDiscarded(_))
+        }) {
             return Ok(());
         }
         match self.probe.due(|at| *at == StopAt::AfterAppend(n)) {

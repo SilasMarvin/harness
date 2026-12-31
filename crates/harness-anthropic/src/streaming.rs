@@ -101,6 +101,10 @@ impl harness_provider_http::Reply for Reply {
         }
         Ok(None)
     }
+
+    fn usage(&self) -> Option<harness_core::Usage> {
+        self.started.then_some(self.usage)
+    }
 }
 
 /// The block at `index`, which `event` is for, unless it was never started or is complete.
@@ -168,13 +172,22 @@ fn stop_reason_of(s: String) -> StopReason {
 }
 
 fn merge_usage(usage: &mut harness_core::Usage, update: Usage) {
-    let Usage { input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens } =
-        update;
+    let Usage {
+        input_tokens,
+        output_tokens,
+        cache_read_input_tokens,
+        cache_creation_input_tokens,
+        cache_creation,
+    } = update;
     for (field, value) in [
         (&mut usage.input_tokens, input_tokens),
         (&mut usage.output_tokens, output_tokens),
         (&mut usage.cache_read_input_tokens, cache_read_input_tokens),
         (&mut usage.cache_creation_input_tokens, cache_creation_input_tokens),
+        (
+            &mut usage.cache_creation_1h_input_tokens,
+            cache_creation.and_then(|kept| kept.ephemeral_1h_input_tokens),
+        ),
     ] {
         if let Some(v) = value {
             *field = v;

@@ -60,17 +60,18 @@ use harness_core::middleware::SpawnReq;
 /// - Which agents' spend counts is the caller's choice. With a journal that several runtimes share,
 ///   pass the records of the agents whose [`AgentSpawned`](harness_core::event::AgentSpawned)
 ///   lineage places them in trees this runtime ran.
-/// - Calls billed but still in flight when the process stopped, and failed calls, are not counted,
-///   by the journal or by `Budget`.
+/// - A call in flight when the process stopped is counted by neither the journal nor `Budget`.
+/// - `Budget` counts what each reply that reaches its layer of the model chain says it used. The
+///   journal also counts the attempts that failed, were stopped or were given up, as far as the
+///   provider had said what they used
+///   ([`ModelAttemptDiscarded`](harness_core::event::ModelAttemptDiscarded)). So a budget rebuilt
+///   from it may start with more spent than the one before had counted.
 /// - A running `Budget` does not count a reply made elsewhere, of which a policy made an
 ///   [`Outcome::new`] for [`Session::append_reply`](harness_core::Session::append_reply): no call
 ///   for it goes through the model chain. The journal does, so a budget rebuilt from it starts with
 ///   that reply's tokens spent.
-/// - `Budget` counts every reply that reaches its layer of the model chain, and the journal only
-///   what the agent's session took. The journal is behind by a reply that arrived as the agent was
-///   cancelled or interrupted, or that the session refused
-///   ([`Session::call`](harness_core::Session::call)). The two differ too when a model middleware
-///   outside `Budget` fails a reply or changes its [`Outcome::usage`].
+/// - The two differ too when a model middleware outside `Budget` changes a reply's
+///   [`Outcome::usage`].
 #[derive(Debug)]
 pub struct Budget {
     max_depth: Option<u32>,

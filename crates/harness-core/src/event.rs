@@ -346,10 +346,56 @@ pub struct ModelCallCompleted {
     /// For a [`Session::call`](crate::Session::call), the turn it attempts: one more than
     /// [`Cx::turn`](crate::Cx::turn). `None` for a [`Session::sample`](crate::Session::sample).
     pub turn: Option<u32>,
+    /// The attempt that made the reply, as in [`ModelAttemptStarted`]. `None` if none of the
+    /// call's did, as when a middleware answered from a cache, and in journals written before it
+    /// was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    /// The model that attempt requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// Why the model stopped.
     pub stop: StopReason,
-    /// Tokens the call used.
+    /// Tokens the reply used. What the call's other attempts used is in their
+    /// [`ModelAttemptDiscarded`].
     pub usage: Usage,
+}
+
+/// Durable: an attempt of a model call ended, and the call did not complete with its reply. It
+/// failed, was stopped or was given up, or it replied and a middleware, or the end of the call, let
+/// the reply go. The provider may have charged for it. Each attempt that
+/// [`ModelAttemptStarted`] reported is the one a [`ModelCallCompleted`] names or has one of these,
+/// unless a failed write or the end of the process came first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelAttemptDiscarded {
+    /// The agent the event belongs to.
+    pub agent: AgentId,
+    /// The model call, numbered from 1 in each run of the agent. 0 for an attempt made outside
+    /// one, by a middleware chain kept past its call.
+    pub call: u64,
+    /// For a [`Session::call`](crate::Session::call), the turn it attempts. `None` for a
+    /// [`Session::sample`](crate::Session::sample).
+    pub turn: Option<u32>,
+    /// The attempt, as in [`ModelAttemptStarted`].
+    pub attempt: u32,
+    /// The model requested.
+    pub model: String,
+    /// Tokens the attempt used, as far as the provider had said.
+    pub usage: Usage,
+    /// The attempt ended before the provider had said all it used, so `usage` is a lower bound.
+    /// False for one that replied, and for one the provider refused before it streamed anything.
+    pub partial: bool,
+    /// What went wrong; `None` if the attempt did not fail. As in [`AgentFinished::error`], it
+    /// leaves out what the provider sent with the error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The kind of `error`.
+    #[serde(
+        default,
+        deserialize_with = "any_error_kind",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub error_kind: Option<ErrorKind>,
 }
 
 /// Telemetry: a model call failed or was cancelled, and appended nothing, except an interrupted

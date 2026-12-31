@@ -254,6 +254,7 @@ async fn tokens_count_cached_input() {
         output_tokens: 1,
         cache_read_input_tokens: 50,
         cache_creation_input_tokens: 50,
+        cache_creation_1h_input_tokens: 0,
     };
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("ok").usage(usage)]));
     let budget = Arc::new(Budget::new().max_total_tokens(100, 0));
@@ -671,7 +672,7 @@ impl Middleware<ModelCall> for CancelOnReply {
 }
 
 #[tokio::test]
-async fn only_the_budget_has_the_tokens_of_a_reply_that_was_not_appended() {
+async fn the_budget_and_the_journal_have_the_tokens_of_a_reply_that_was_not_appended() {
     let twins = ["a", "b"].map(|text| ("same", "echo", json!({"text": text})));
     for (case, step) in [("refused", Step::tool_uses(twins)), ("cancelled", Step::text("hello"))] {
         let journal = Arc::new(MemoryJournal::new());
@@ -686,7 +687,7 @@ async fn only_the_budget_has_the_tokens_of_a_reply_that_was_not_appended() {
         let result = harness.spawn(agent).prompt("go").execute().await.unwrap().join().await;
         assert!(result.is_err(), "{case}: {result:?}");
         assert_eq!(budget.tokens_spent(), 40, "{case}");
-        assert_eq!(spent(journal.as_ref()).await, 0, "{case}");
+        assert_eq!(spent(journal.as_ref()).await, 40, "{case}");
         harness.shutdown().await;
     }
 }

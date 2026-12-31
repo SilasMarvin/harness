@@ -673,8 +673,8 @@ impl SqliteJournal {
     /// Returns how many were removed; 0 when the agent has no checkpoint. Allowed while the agent
     /// runs.
     ///
-    /// Every other record is kept, its `AgentSpawned`, `AgentFinished`, `ModelCallCompleted` and
-    /// custom events included. A reply that [`usage`](harness_core::usage) counts from its
+    /// Every other record is kept, its `AgentSpawned`, `AgentFinished`, `ModelCallCompleted`,
+    /// `ModelAttemptDiscarded` and custom events included. A reply that [`usage`](harness_core::usage) counts from its
     /// `MessageAppended`, having no `ModelCallCompleted`, is kept too, with the record after it,
     /// which shows that it has none: one made elsewhere that
     /// [`append_reply`](harness_core::Session::append_reply) appended, or one journaled before

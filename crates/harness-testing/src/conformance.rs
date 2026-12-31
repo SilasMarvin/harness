@@ -24,6 +24,7 @@ use harness_core::event::ContextCheckpoint;
 use harness_core::event::Custom;
 use harness_core::event::Lagged;
 use harness_core::event::MessageAppended;
+use harness_core::event::ModelAttemptDiscarded;
 use harness_core::event::ModelCallCompleted;
 use harness_core::event::TextDelta;
 use serde_json::Value;
@@ -238,7 +239,26 @@ fn every_event(agent: AgentId) -> Vec<Arc<Event>> {
             stop: Some(StopReason::EndTurn),
             counted: false,
         }),
-        event(ModelCallCompleted { agent, call: 1, turn: None, stop: StopReason::EndTurn, usage }),
+        event(ModelCallCompleted {
+            agent,
+            call: 1,
+            turn: None,
+            attempt: Some(2),
+            model: Some("model".into()),
+            stop: StopReason::EndTurn,
+            usage,
+        }),
+        event(ModelAttemptDiscarded {
+            agent,
+            call: 1,
+            turn: None,
+            attempt: 1,
+            model: "model".into(),
+            usage,
+            partial: true,
+            error: Some("boom".into()),
+            error_kind: None,
+        }),
         event(AgentInterrupted { agent, note: true }),
         note(agent, json!({"\0": [i64::MIN, u64::MAX, 0.1 + 0.2, 5e-324, 1.7976931348623157e308]})),
         // As deep as an event may nest.

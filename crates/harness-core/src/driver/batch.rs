@@ -13,9 +13,11 @@ use harness_kernel::Ticket;
 use super::Answer;
 use super::Failure;
 use super::Inner;
+use super::ModelCallRun;
 use super::dropped_call;
 use super::ended_without_result;
 use crate::after::After;
+use crate::attempt::Replied;
 use crate::content::Message;
 use crate::content::Role;
 use crate::content::ToolResult;
@@ -28,6 +30,7 @@ use crate::event::AgentInterrupted;
 use crate::event::ContextCheckpoint;
 use crate::event::Custom;
 use crate::event::MessageAppended;
+use crate::event::ModelAttemptDiscarded;
 use crate::event::ModelCallCompleted;
 use crate::event::ToolCallCompleted;
 use crate::event::ToolCallOrigin;
@@ -60,6 +63,7 @@ pub(crate) enum Body {
     /// A reply that is not appended.
     Sample(Outcome),
     Event(Custom),
+    Attempt(ModelAttemptDiscarded),
 }
 
 /// One write.
@@ -95,6 +99,11 @@ pub(super) enum Change {
     Completed {
         call: Option<(u64, Option<u32>)>,
         usage: Usage,
+    },
+    /// An attempt of a model call was discarded.
+    Discarded {
+        usage: Usage,
+        partial: bool,
     },
 }
 
@@ -145,6 +154,7 @@ impl Inner {
                 }
                 Entry::Record => match (self.given(source)?, source) {
                     (Body::Event(event), _) => batch.add(event),
+                    (Body::Attempt(attempt), _) => self.discarded(attempt, &mut batch),
                     (Body::Sample(outcome), Source::Given(op))
                         if self.model_calls.contains_key(&op) =>
                     {
@@ -155,6 +165,13 @@ impl Inner {
                 Entry::Finished { cause } => {
                     self.finishing = true;
                     // Nothing is written after it, so none of them completes.
+                    let calls = self.model_calls.values_mut();
+                    let mut replied: Vec<_> =
+                        calls.flat_map(|run| std::mem::take(&mut run.replied)).collect();
+                    replied.sort_by_key(|made| (made.attempt.call, made.attempt.number));
+                    for replied in replied {
+                        self.discarded(replied.discarded(), &mut batch);
+                    }
                     self.fail_model_calls(&dropped_call(), after);
                     batch.add(self.finished(cause, after));
                 }
@@ -202,7 +219,10 @@ impl Inner {
                     });
                     self.changes.push(Change::Append(message, None));
                 }
-                Body::Context { .. } | Body::Sample(_) | Body::Event(_) => {
+                Body::Context { .. }
+                | Body::Sample(_)
+                | Body::Event(_)
+                | Body::Attempt(_) => {
                     return Err(Missing("a message"));
                 }
             },
@@ -255,11 +275,34 @@ impl Inner {
     /// The model call that `op` made, or whose reply it brought, completed with `outcome`.
     fn completed(&mut self, op: Ticket, outcome: &Outcome, batch: &mut Batch) {
         let (stop, usage) = (outcome.stop.clone(), outcome.usage);
-        let made = self.model_calls.remove(&op);
-        if let Some((call, turn)) = made {
-            batch.add(ModelCallCompleted { agent: self.id, call, turn, stop, usage });
+        let Some(ModelCallRun { call, turn, replied }) = self.model_calls.remove(&op) else {
+            self.changes.push(Change::Completed { call: None, usage });
+            return;
+        };
+        let made = |replied: &Replied| {
+            outcome.attempt.as_ref().is_some_and(|by| Arc::ptr_eq(by, &replied.attempt))
+        };
+        let (by, others): (Vec<_>, Vec<_>) = replied.into_iter().partition(made);
+        let by = by.first().map(|replied| &replied.attempt);
+        batch.add(ModelCallCompleted {
+            agent: self.id,
+            call,
+            turn,
+            attempt: by.map(|attempt| attempt.number),
+            model: by.map(|attempt| attempt.model.clone()),
+            stop,
+            usage,
+        });
+        self.changes.push(Change::Completed { call: Some((call, turn)), usage });
+        for other in others {
+            self.discarded(other.discarded(), batch);
         }
-        self.changes.push(Change::Completed { call: made, usage });
+    }
+
+    fn discarded(&mut self, attempt: ModelAttemptDiscarded, batch: &mut Batch) {
+        let ModelAttemptDiscarded { usage, partial, .. } = attempt;
+        batch.add(attempt);
+        self.changes.push(Change::Discarded { usage, partial });
     }
 
     /// Append the result of `call`, one the policy dispatched.
@@ -423,7 +466,12 @@ impl Inner {
                 }
                 Change::Completed { usage, .. } => {
                     if let Some(facts) = &self.facts {
-                        facts.usage.add(usage);
+                        facts.usage.count(|used| used.add_call(usage));
+                    }
+                }
+                Change::Discarded { usage, partial } => {
+                    if let Some(facts) = &self.facts {
+                        facts.usage.count(|used| used.add_attempt(usage, partial));
                     }
                 }
             }
@@ -448,7 +496,7 @@ impl Inner {
                 Body::Reply { outcome, .. } | Body::Sample(outcome) => {
                     messages.push(&outcome.message);
                 }
-                Body::Event(_) => {}
+                Body::Event(_) | Body::Attempt(_) => {}
             }
         }
         self.ids.keep(messages);

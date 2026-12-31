@@ -123,13 +123,17 @@ pub enum Delta {
 pub enum ProviderEvent {
     /// Streaming progress.
     Delta(Delta),
+    /// What the call has used so far, in place of any earlier report. An attempt that fails or is
+    /// stopped is recorded as having used what this last said, so report it as soon as the API
+    /// does.
+    Usage(Usage),
     /// The complete reply.
     Done {
         /// The reply's blocks.
         content: crate::content::Content,
         /// Why the model stopped.
         stop: StopReason,
-        /// Tokens the call used.
+        /// Tokens the call used, in place of any [`Usage`](Self::Usage) reported before.
         usage: Usage,
     },
     /// The call failed.
@@ -359,6 +363,15 @@ pub struct Usage {
     pub cache_read_input_tokens: u64,
     /// Input tokens written to the prompt cache.
     pub cache_creation_input_tokens: u64,
+    /// How many of `cache_creation_input_tokens` were written to be kept for an hour, which a
+    /// provider may charge more for than its default. 0 if the provider does not say.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_creation_1h_input_tokens: u64,
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes a reference")]
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 impl Usage {
@@ -381,20 +394,40 @@ impl Usage {
 pub struct AgentUsage {
     /// Model calls that returned a reply.
     pub model_calls: u64,
-    /// Their token counts, summed field by field, each saturating at `u64::MAX`.
+    /// The token counts of those calls and of the attempts recorded as
+    /// [discarded](crate::event::ModelAttemptDiscarded), summed field by field, each saturating at
+    /// `u64::MAX`.
     pub tokens: Usage,
+    /// Attempts that ended before the provider had said all they used. `tokens` is what was used
+    /// if this is 0, and otherwise the least that was.
+    #[serde(default)]
+    pub partial_attempts: u64,
 }
 
 impl AgentUsage {
-    pub(crate) fn add(&mut self, usage: Usage) {
-        let tokens = &mut self.tokens;
+    /// Count a model call that returned a reply.
+    pub(crate) fn add_call(&mut self, usage: Usage) {
         self.model_calls = self.model_calls.saturating_add(1);
+        self.add_tokens(usage);
+    }
+
+    /// Count an attempt that was discarded.
+    pub(crate) fn add_attempt(&mut self, usage: Usage, partial: bool) {
+        self.partial_attempts = self.partial_attempts.saturating_add(u64::from(partial));
+        self.add_tokens(usage);
+    }
+
+    fn add_tokens(&mut self, usage: Usage) {
+        let tokens = &mut self.tokens;
         tokens.input_tokens = tokens.input_tokens.saturating_add(usage.input_tokens);
         tokens.output_tokens = tokens.output_tokens.saturating_add(usage.output_tokens);
         tokens.cache_read_input_tokens =
             tokens.cache_read_input_tokens.saturating_add(usage.cache_read_input_tokens);
         tokens.cache_creation_input_tokens =
             tokens.cache_creation_input_tokens.saturating_add(usage.cache_creation_input_tokens);
+        tokens.cache_creation_1h_input_tokens = tokens
+            .cache_creation_1h_input_tokens
+            .saturating_add(usage.cache_creation_1h_input_tokens);
     }
 }
 
@@ -421,12 +454,12 @@ impl UsageMeter {
         Self { own: zero(), with_descendants: zero(), ancestors }
     }
 
-    /// Count one model call that used `usage`.
-    pub(crate) fn add(&self, usage: Usage) {
-        self.own.lock().add(usage);
-        self.with_descendants.lock().add(usage);
+    /// Count what `add` adds.
+    pub(crate) fn count(&self, add: impl Fn(&mut AgentUsage)) {
+        add(&mut self.own.lock());
+        add(&mut self.with_descendants.lock());
         for ancestor in self.ancestors.iter().filter_map(Weak::upgrade) {
-            ancestor.with_descendants.lock().add(usage);
+            add(&mut ancestor.with_descendants.lock());
         }
     }
 

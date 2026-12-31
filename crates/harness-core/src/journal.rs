@@ -230,7 +230,8 @@ pub fn is_open(records: impl IntoIterator<Item = Record>) -> bool {
 
 /// What the model calls recorded in `records` used, as
 /// [`AgentHandle::usage`](crate::AgentHandle::usage) counts them: each journaled
-/// [`ModelCallCompleted`](crate::event::ModelCallCompleted), and for a reply journaled without one
+/// [`ModelCallCompleted`](crate::event::ModelCallCompleted) and
+/// [`ModelAttemptDiscarded`](crate::event::ModelAttemptDiscarded), and for a reply journaled without one
 /// (by [`Session::append_reply`](crate::Session::append_reply), or before model calls were
 /// journaled) the usage on its [`MessageAppended`](crate::event::MessageAppended), unless that was
 /// [counted](crate::event::MessageAppended::counted) before. Pass records
@@ -250,10 +251,13 @@ pub fn usage(records: impl IntoIterator<Item = Record>) -> AgentUsage {
         };
         let counted = completed.is_some_and(|completed| completed.turn.is_some());
         if let Some(usage) = reply.filter(|_| !counted) {
-            used.add(usage);
+            used.add_call(usage);
         }
         if let Some(completed) = completed {
-            used.add(completed.usage);
+            used.add_call(completed.usage);
+        }
+        if let Event::ModelAttemptDiscarded(attempt) = &*record.event {
+            used.add_attempt(attempt.usage, attempt.partial);
         }
         if let Event::MessageAppended(appended) = &*record.event
             && let Some(usage) = appended.usage.filter(|_| !appended.counted)
@@ -262,7 +266,7 @@ pub fn usage(records: impl IntoIterator<Item = Record>) -> AgentUsage {
         }
     }
     for usage in replies.into_values() {
-        used.add(usage);
+        used.add_call(usage);
     }
     used
 }
@@ -509,8 +513,15 @@ mod tests {
     }
 
     fn completed(agent: AgentId, turn: Option<u32>, usage: Usage) -> Record {
-        let stop = StopReason::EndTurn;
-        record(crate::event::ModelCallCompleted { agent, call: 1, turn, stop, usage })
+        record(crate::event::ModelCallCompleted {
+            agent,
+            call: 1,
+            turn,
+            attempt: None,
+            model: None,
+            stop: StopReason::EndTurn,
+            usage,
+        })
     }
 
     fn prompt(agent: AgentId) -> Record {

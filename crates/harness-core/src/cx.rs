@@ -105,6 +105,8 @@ impl Drop for TestAgent {
 /// the text its latest attempt has streamed.
 pub(crate) struct CallState {
     id: u64,
+    /// As in [`ModelCallReq::turn`](crate::middleware::ModelCallReq::turn).
+    turn: Option<u32>,
     attempts: AtomicU32,
     /// The latest attempt started, and the text it has streamed so far.
     streamed: parking_lot::Mutex<(u32, String)>,
@@ -182,10 +184,10 @@ impl Cx {
     }
 
     /// This `Cx`, for a new model call.
-    pub(crate) fn for_call(self) -> (Self, Arc<CallState>) {
+    pub(crate) fn for_call(self, turn: Option<u32>) -> (Self, Arc<CallState>) {
         let id = self.inner.facts.calls.fetch_add(1, Ordering::SeqCst) + 1;
         let streamed = parking_lot::Mutex::new((0, String::new()));
-        let call = Arc::new(CallState { id, attempts: AtomicU32::new(0), streamed });
+        let call = Arc::new(CallState { id, turn, attempts: AtomicU32::new(0), streamed });
         (Self { call: Some(call.clone()), ..self }, call)
     }
 
@@ -217,15 +219,15 @@ impl Cx {
         &self.stop
     }
 
-    /// The id of the model call this `Cx` belongs to, as reported by its events, and its next
-    /// attempt number, counting this one, which becomes the call's latest attempt. `(0, 1)`
-    /// outside a model call.
-    pub(crate) fn next_attempt(&self) -> (u64, u32) {
-        let Some(call) = &self.call else { return (0, 1) };
+    /// The id and turn of the model call this `Cx` belongs to, as reported by its events, and its
+    /// next attempt number, counting this one, which becomes the call's latest attempt.
+    /// `(0, None, 1)` outside a model call.
+    pub(crate) fn next_attempt(&self) -> (u64, Option<u32>, u32) {
+        let Some(call) = &self.call else { return (0, None, 1) };
         let mut streamed = call.streamed.lock();
         let attempt = call.attempts.fetch_add(1, Ordering::SeqCst) + 1;
         *streamed = (attempt, String::new());
-        (call.id, attempt)
+        (call.id, call.turn, attempt)
     }
 
     /// The model call this `Cx` was handed to middleware for.

@@ -585,6 +585,7 @@ async fn assembler_emits_text_deltas_and_done() {
     while let Some(ev) = s.next().await {
         match ev {
             ProviderEvent::Delta(Delta::Text(t)) => chunks.push(t),
+            ProviderEvent::Usage(_) => {}
             ProviderEvent::Done { content, stop, usage } => done = Some((content, stop, usage)),
             other => panic!("unexpected: {other:?}"),
         }
@@ -678,7 +679,7 @@ async fn assembler_streams_thinking_deltas_and_captures_signature() {
         match ev {
             ProviderEvent::Delta(Delta::Thinking(t)) => thinking_deltas.push(t),
             ProviderEvent::Delta(Delta::Text(t)) => text_deltas.push(t),
-            ProviderEvent::Delta(Delta::ToolInput { .. }) => {}
+            ProviderEvent::Delta(Delta::ToolInput { .. }) | ProviderEvent::Usage(_) => {}
             ProviderEvent::Done { content, .. } => done = Some(content),
             ProviderEvent::Error(e) => panic!("unexpected error: {e}"),
         }
@@ -926,7 +927,7 @@ async fn stream_error(
         match ev {
             ProviderEvent::Error(e) => return e,
             ProviderEvent::Done { .. } => panic!("expected an error, got Done"),
-            ProviderEvent::Delta(_) => {}
+            ProviderEvent::Delta(_) | ProviderEvent::Usage(_) => {}
         }
     }
     panic!("stream ended without an error");
@@ -940,7 +941,7 @@ async fn done(
         match ev {
             ProviderEvent::Done { content, stop, usage } => return (content, stop, usage),
             ProviderEvent::Error(e) => panic!("unexpected error: {e}"),
-            ProviderEvent::Delta(_) => {}
+            ProviderEvent::Delta(_) | ProviderEvent::Usage(_) => {}
         }
     }
     panic!("stream ended without Done");
@@ -998,8 +999,37 @@ async fn assembler_merges_usage_across_start_and_delta() {
             output_tokens: 42,
             cache_read_input_tokens: 9,
             cache_creation_input_tokens: 3,
+            cache_creation_1h_input_tokens: 0,
         }
     );
+}
+
+#[tokio::test]
+async fn a_reply_that_breaks_off_says_what_it_had_used() {
+    let start = MESSAGE_START.replace(
+        r#""cache_creation_input_tokens":3"#,
+        r#""cache_creation_input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":1,"ephemeral_1h_input_tokens":2}"#,
+    );
+    let events = vec![
+        sse(&start),
+        sse(r#"{"type":"ping"}"#),
+        sse(r#"{"type":"message_delta","delta":{},"usage":{"output_tokens":42}}"#),
+        sse(r#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#),
+    ];
+    let events: Vec<_> = assemble(events).collect().await;
+    let used = |output_tokens| harness_core::Usage {
+        input_tokens: 10,
+        output_tokens,
+        cache_read_input_tokens: 7,
+        cache_creation_input_tokens: 3,
+        cache_creation_1h_input_tokens: 2,
+    };
+    let [ProviderEvent::Usage(first), ProviderEvent::Usage(last), ProviderEvent::Error(_)] =
+        events[..]
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!([first, last], [used(1), used(42)]);
 }
 
 #[tokio::test]
@@ -1117,8 +1147,10 @@ async fn assembler_errors_on_delta_that_does_not_match_its_block() {
         ),
     ];
     let received: Vec<_> = assemble(events).collect().await;
-    assert_eq!(received.len(), 1);
-    assert!(matches!(&received[0], ProviderEvent::Error(e) if e.kind == ProviderErrorKind::Stream));
+    let [ProviderEvent::Usage(_), ProviderEvent::Error(error)] = &received[..] else {
+        panic!("{received:?}");
+    };
+    assert_eq!(error.kind, ProviderErrorKind::Stream);
 }
 
 #[tokio::test]

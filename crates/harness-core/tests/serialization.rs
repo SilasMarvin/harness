@@ -23,6 +23,7 @@ use harness_core::event::AgentFinished;
 use harness_core::event::AgentInterrupted;
 use harness_core::event::AgentSpawned;
 use harness_core::event::MessageAppended;
+use harness_core::event::ModelAttemptDiscarded;
 use harness_core::event::ModelCallCompleted;
 use harness_core::event::ModelCallStarted;
 use harness_core::event::TextDelta;
@@ -152,8 +153,25 @@ fn events_round_trip_with_stable_tags() {
                 agent,
                 call: 1,
                 turn: Some(1),
+                attempt: None,
+                model: None,
                 stop: StopReason::EndTurn,
                 usage: harness_core::Usage::default(),
+            }),
+        ),
+        (
+            "model_attempt_discarded",
+            json!({"attempt": 2, "model": "m", "partial": true, "error_kind": "cancelled"}),
+            Event::from(ModelAttemptDiscarded {
+                agent,
+                call: 1,
+                turn: None,
+                attempt: 2,
+                model: "m".into(),
+                usage: harness_core::Usage::default(),
+                partial: true,
+                error: Some("cancelled".into()),
+                error_kind: Some(ErrorKind::Cancelled),
             }),
         ),
     ];
@@ -339,6 +357,7 @@ fn usage_total_input_counts_cached_tokens() {
         output_tokens: 100,
         cache_read_input_tokens: 10,
         cache_creation_input_tokens: 1000,
+        cache_creation_1h_input_tokens: 600,
     };
     assert_eq!(usage.total_input(), 1011);
 }

@@ -682,7 +682,7 @@ async fn assembler_streams_reasoning_and_puts_thinking_first() {
         match ev {
             ProviderEvent::Delta(Delta::Thinking(t)) => thinking_deltas.push(t),
             ProviderEvent::Delta(Delta::Text(t)) => text_deltas.push(t),
-            ProviderEvent::Delta(Delta::ToolInput { .. }) => {}
+            ProviderEvent::Delta(Delta::ToolInput { .. }) | ProviderEvent::Usage(_) => {}
             ProviderEvent::Done { content, stop, .. } => done = Some((content, stop)),
             ProviderEvent::Error(e) => panic!("unexpected error: {e}"),
         }
@@ -1083,7 +1083,7 @@ async fn assembler_keeps_refusal_text_and_stops_with_refusal() {
     while let Some(ev) = s.next().await {
         match ev {
             ProviderEvent::Delta(Delta::Text(t)) => deltas.push_str(&t),
-            ProviderEvent::Delta(Delta::ToolInput { .. }) => {}
+            ProviderEvent::Delta(Delta::ToolInput { .. }) | ProviderEvent::Usage(_) => {}
             ProviderEvent::Delta(Delta::Thinking(t)) => panic!("unexpected thinking: {t}"),
             ProviderEvent::Done { content, stop, .. } => done = Some((content, stop)),
             ProviderEvent::Error(e) => panic!("unexpected error: {e}"),
@@ -1104,7 +1104,7 @@ async fn assemble_result_from(
         match ev {
             ProviderEvent::Done { stop, .. } => return Ok(stop),
             ProviderEvent::Error(e) => return Err(e),
-            ProviderEvent::Delta(_) => {}
+            ProviderEvent::Delta(_) | ProviderEvent::Usage(_) => {}
         }
     }
     panic!("stream ended without Done or Error");
@@ -1133,7 +1133,7 @@ async fn assembled_tool_input(
                 return Ok(tu.input.clone());
             }
             ProviderEvent::Error(e) => return Err(e),
-            ProviderEvent::Delta(_) => {}
+            ProviderEvent::Delta(_) | ProviderEvent::Usage(_) => {}
         }
     }
     panic!("stream ended without Done or Error");

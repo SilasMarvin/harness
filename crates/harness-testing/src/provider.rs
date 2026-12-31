@@ -44,7 +44,11 @@ impl std::fmt::Debug for Gate {
 #[derive(Clone, Debug)]
 enum StepKind {
     Reply(Reply),
-    Error(ProviderError),
+    /// `usage`, if the provider says it before it fails.
+    Error {
+        error: ProviderError,
+        usage: Option<Usage>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -90,7 +94,7 @@ impl Step {
 
     /// The provider stream yields `error` for this call.
     pub fn provider_error(error: ProviderError) -> Self {
-        Self { kind: StepKind::Error(error), gate: None }
+        Self { kind: StepKind::Error { error, usage: None }, gate: None }
     }
 
     /// Put a text block before this reply's tool uses.
@@ -135,13 +139,13 @@ impl Step {
         self
     }
 
-    /// Report `usage` for this reply.
-    ///
-    /// # Panics
-    ///
-    /// On an error step.
+    /// Report `usage` for this reply. An error step, or a reply that [stalls](Self::stall_after),
+    /// reports it before anything else, as what the call has used so far.
     pub fn usage(mut self, usage: Usage) -> Self {
-        self.reply_mut("usage").usage = usage;
+        match &mut self.kind {
+            StepKind::Reply(reply) => reply.usage = usage,
+            StepKind::Error { usage: said, .. } => *said = Some(usage),
+        }
         self
     }
 
@@ -173,7 +177,7 @@ impl Step {
     fn reply_mut(&mut self, setter: &str) -> &mut Reply {
         match &mut self.kind {
             StepKind::Reply(reply) => reply,
-            StepKind::Error(_) => panic!("Step::{setter} on an error step, which has no reply"),
+            StepKind::Error { .. } => panic!("Step::{setter} on an error step, which has no reply"),
         }
     }
 
@@ -190,19 +194,24 @@ impl Step {
         }
     }
 
-    /// The deltas a reply that stalls streams.
+    /// What a reply that stalls streams.
     fn stalled(kind: &StepKind) -> Option<Vec<ProviderEvent>> {
-        let StepKind::Reply(Reply { text, stall_after: Some(chars), .. }) = kind else {
+        let StepKind::Reply(Reply { text, usage, stall_after: Some(chars), .. }) = kind else {
             return None;
         };
         let text = text.as_deref().unwrap_or_default().chars().take(*chars);
-        Some(text.map(|c| ProviderEvent::Delta(Delta::Text(c.into()))).collect())
+        let used = Some(*usage).filter(|usage| *usage != Usage::default());
+        let text = text.map(|c| ProviderEvent::Delta(Delta::Text(c.into())));
+        Some(used.map(ProviderEvent::Usage).into_iter().chain(text).collect())
     }
 
     fn events(kind: StepKind) -> Vec<ProviderEvent> {
         let Reply { text, streamed, input_piece, tool_uses, usage, stop, stall_after: _ } =
             match kind {
-                StepKind::Error(error) => return vec![ProviderEvent::Error(error)],
+                StepKind::Error { error, usage } => {
+                    let used = usage.map(ProviderEvent::Usage).into_iter();
+                    return used.chain([ProviderEvent::Error(error)]).collect();
+                }
                 StepKind::Reply(reply) => reply,
             };
         let mut events = Vec::new();
@@ -438,11 +447,10 @@ mod tests {
 
     #[test]
     fn a_reply_setter_on_an_error_step_panics() {
-        let setters: [fn(Step) -> Step; 5] = [
+        let setters: [fn(Step) -> Step; 4] = [
             |step| step.stall_after(1),
             |step| step.text_before("x"),
             |step| step.streamed(None),
-            |step| step.usage(Usage::default()),
             |step| step.stop(StopReason::EndTurn),
         ];
         for set in setters {

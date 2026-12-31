@@ -1,6 +1,7 @@
 use harness_core::Delta;
 use harness_core::ProviderError;
 use harness_core::ProviderEvent;
+use harness_core::Usage;
 
 /// The most bytes one server-sent event may hold.
 const MAX_EVENT: usize = 16 << 20;
@@ -19,6 +20,12 @@ pub trait Reply: Send + 'static {
         data: &str,
         deltas: &mut Vec<Delta>,
     ) -> Result<Option<ProviderEvent>, ProviderError>;
+
+    /// What the events read so far say the call used; `None` if they say nothing. Core records it
+    /// for a call that fails or is stopped before its reply is complete.
+    fn usage(&self) -> Option<Usage> {
+        None
+    }
 }
 
 /// Reads a [`Reply`] from the bytes of a response body, with no IO of its own. How the bytes are
@@ -32,6 +39,8 @@ pub struct Reader<R> {
     room: usize,
     /// `None` once the last event was returned.
     reply: Option<R>,
+    /// The usage last returned.
+    usage: Option<Usage>,
     /// The body's first [`ProviderError::MAX_DETAIL_LEN`] bytes, until an event was read.
     start: Option<Vec<u8>>,
 }
@@ -40,7 +49,13 @@ impl<R: Reply> Reader<R> {
     /// A reader of the body from its first byte.
     pub fn new(reply: R) -> Self {
         let events = EventSplitter::new(MAX_EVENT);
-        Self { events, room: MAX_REPLY, reply: Some(reply), start: Some(Vec::new()) }
+        Self {
+            events,
+            room: MAX_REPLY,
+            reply: Some(reply),
+            usage: None,
+            start: Some(Vec::new()),
+        }
     }
 
     pub(crate) fn is_finished(&self) -> bool {
@@ -73,6 +88,13 @@ impl<R: Reply> Reader<R> {
                 Err(e) => Err(e),
             };
             out.extend(deltas.drain(..).map(ProviderEvent::Delta));
+            // A `Done` says itself what the call used.
+            if !matches!(last, Ok(Some(ProviderEvent::Done { .. })))
+                && let Some(usage) = reply.usage()
+                && self.usage.replace(usage) != Some(usage)
+            {
+                out.push(ProviderEvent::Usage(usage));
+            }
             if let Some(last) = last.unwrap_or_else(|e| Some(ProviderEvent::Error(e))) {
                 out.push(last);
                 self.reply = None;

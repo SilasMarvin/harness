@@ -200,7 +200,7 @@ mod tests {
                 assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
                 Err(error.message)
             }
-            ProviderEvent::Delta(_) => panic!("a stream ends with its reply or an error"),
+            ProviderEvent::Delta(_) | ProviderEvent::Usage(_) => panic!("a stream ends with its reply or an error"),
         }
     }
 

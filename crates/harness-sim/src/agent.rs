@@ -237,6 +237,8 @@ impl SimProvider {
             pieces.push(Piece::Event(ProviderEvent::Error(ProviderError::transport("sim: down"))));
             return pieces;
         }
+        let used = Usage { input_tokens: answer, ..Usage::default() };
+        pieces.push(Piece::Event(ProviderEvent::Usage(used)));
         for delta in 0..reply.deltas {
             pieces.push(Piece::Wait(reply.wait));
             let text = format!("{answer}.{delta} ");
