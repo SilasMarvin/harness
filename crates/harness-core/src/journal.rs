@@ -210,7 +210,8 @@ pub trait ConsumerCursors: Send + Sync {
 /// which this does not add.
 ///
 /// Fails with [`Error::Journal`] for records of more than one agent, or a history a resume would
-/// refuse.
+/// refuse, such as one with a record that needs a [feature](crate::event::UnknownEvent) this build
+/// lacks.
 pub fn history(records: impl IntoIterator<Item = Record>) -> Result<Vec<Arc<Message>>, Error> {
     let records: Vec<Record> = records.into_iter().collect();
     Ok(replay(&records, None)?.history)
@@ -266,6 +267,22 @@ pub fn usage(records: impl IntoIterator<Item = Record>) -> AgentUsage {
     used
 }
 
+/// Fails if one of `records` needs a feature this build lacks.
+pub(crate) fn check_needs(records: &[Record]) -> Result<(), Error> {
+    for record in records {
+        if let Event::Unknown(unknown) = &*record.event
+            && !unknown.needs().is_empty()
+        {
+            return Err(Error::Journal(format!(
+                "record {} needs {:?}, which this build lacks",
+                record.seq,
+                unknown.needs()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// What an agent's records say of it: the entries the kernel resumes it from, and the messages and
 /// reply they stand for.
 pub(crate) struct Replay {
@@ -279,6 +296,7 @@ pub(crate) struct Replay {
 /// its records. Fails if they break a rule of the history. A restored reply does not measure the
 /// history, since nothing records what request produced it.
 pub(crate) fn replay(records: &[Record], agent: Option<AgentId>) -> Result<Replay, Error> {
+    check_needs(records)?;
     let mut owner = agent;
     let mut ids = Ids::default();
     let mut entries = Vec::with_capacity(records.len());

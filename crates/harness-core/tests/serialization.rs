@@ -191,6 +191,39 @@ fn a_checkpoint_journaled_before_interrupts_loads_as_not_interrupted() {
 }
 
 #[test]
+fn an_event_that_needs_a_missing_feature_loads_as_unknown_whatever_its_tag() {
+    let agent = harness_core::AgentId::new();
+    let known = json!({"event": "interrupted", "agent": agent, "note": true, "needs": ["later"]});
+    let new = json!({"event": "later", "agent": agent, "needs": ["later", "more"]});
+    for (event, needs) in [(known, vec!["later"]), (new, vec!["later", "more"])] {
+        let Event::Unknown(unknown) = serde_json::from_value(event.clone()).unwrap() else {
+            panic!("{event} was read as an event this build knows")
+        };
+        assert_eq!(unknown.needs(), needs);
+        assert_eq!(serde_json::to_value(Event::Unknown(unknown)).unwrap(), event);
+    }
+}
+
+#[test]
+fn an_event_that_needs_nothing_loads_as_before() {
+    let agent = harness_core::AgentId::new();
+    let known = json!({"event": "interrupted", "agent": agent, "note": true, "needs": []});
+    assert!(matches!(serde_json::from_value(known).unwrap(), Event::AgentInterrupted(_)));
+    let new = json!({"event": "later", "agent": agent});
+    let Event::Unknown(unknown) = serde_json::from_value(new).unwrap() else { panic!() };
+    assert!(unknown.needs().is_empty());
+}
+
+#[test]
+fn malformed_needs_are_an_error() {
+    for tag in ["interrupted", "later"] {
+        let event = json!({"event": tag, "agent": null, "needs": "later"});
+        let error = serde_json::from_value::<Event>(event).unwrap_err().to_string();
+        assert!(error.contains(tag) && error.contains("needs"), "{error}");
+    }
+}
+
+#[test]
 fn an_event_without_a_tag_names_the_missing_tag() {
     let err = serde_json::from_str::<Event>(r#"{"agent": null}"#).unwrap_err();
     assert!(err.to_string().contains("event has no `event` tag"), "{err}");

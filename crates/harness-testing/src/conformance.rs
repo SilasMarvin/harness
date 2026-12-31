@@ -218,6 +218,7 @@ async fn empty<S: JournalStore>(store: &S) {
 fn every_event(agent: AgentId) -> Vec<Arc<Event>> {
     let usage = Usage { input_tokens: u64::MAX, output_tokens: 1, ..Usage::default() };
     let unknown = json!({"event": "conformance_gone", "agent": agent, "x": {"y": [1, null]}});
+    let needy = json!({"event": "conformance_gone", "agent": agent, "needs": ["conformance_gone"]});
     let unknown_block = json!({
         "event": "message_appended", "agent": agent,
         "message": {"role": "user", "content": [{"type": "conformance_gone", "x": [1]}]},
@@ -244,6 +245,7 @@ fn every_event(agent: AgentId) -> Vec<Arc<Event>> {
         note(agent, nested(255)),
         note(agent, json!("x".repeat(2 << 20))),
         Arc::new(serde_json::from_value(unknown).unwrap()),
+        Arc::new(serde_json::from_value(needy).unwrap()),
         Arc::new(serde_json::from_value(unknown_block).unwrap()),
         checkpoint(agent, 1),
         event(AgentFinished {

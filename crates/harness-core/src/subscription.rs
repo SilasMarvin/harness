@@ -48,6 +48,7 @@ use crate::event::ToolCallStarted;
 use crate::event::ToolCallUnparked;
 use crate::event::ToolInputDelta;
 use crate::event::UnknownEvent;
+use crate::event::missing_features;
 use crate::foreign::contained;
 use crate::foreign::discard;
 use crate::id::AgentId;
@@ -68,7 +69,7 @@ macro_rules! events {
                 #[serde(rename = $tag)]
                 $variant($variant),
             )*
-            /// An event with a tag this build does not know.
+            /// An event this build cannot read, as [`UnknownEvent`] says.
             #[serde(untagged)]
             Unknown(UnknownEvent),
         }
@@ -82,8 +83,12 @@ macro_rules! events {
                 }
             }
 
-            /// The event tagged `tag` with fields `data`, [`Event::Unknown`] for an unknown tag.
+            /// The event tagged `tag` with fields `data`, [`Event::Unknown`] for an unknown tag or
+            /// a feature this build lacks.
             fn from_tagged(tag: String, data: Map<String, Value>) -> Result<Self, String> {
+                if !missing_features(&data).map_err(|e| format!("event `{tag}`: {e}"))?.is_empty() {
+                    return UnknownEvent::new(tag, data).map(Event::Unknown);
+                }
                 let known = match tag.as_str() {
                     $($tag => $variant::deserialize(Value::Object(data)).map(Event::$variant),)*
                     _ => return UnknownEvent::new(tag, data).map(Event::Unknown),
@@ -186,7 +191,8 @@ impl Event {
     }
 }
 
-/// An unknown tag reads as [`Event::Unknown`]; any other malformed event is an error.
+/// An unknown tag, or a feature this build lacks, reads as [`Event::Unknown`]; any other malformed
+/// event is an error.
 impl<'de> Deserialize<'de> for Event {
     fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
         let mut data = match Value::deserialize(de)? {

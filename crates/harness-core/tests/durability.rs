@@ -893,6 +893,36 @@ async fn abandon_closes_out_an_open_agent_without_running_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_agent_with_a_record_that_needs_a_missing_feature_is_neither_resumed_nor_abandoned() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let agent = || tool_agent(Arc::new(ScriptedProvider::new(vec![Step::text("done")])));
+    let event = |id: AgentId, needs: &[&str]| {
+        let event = json!({"event": "interrupted", "agent": id, "note": false, "needs": needs});
+        Arc::new(serde_json::from_value::<Event>(event).unwrap())
+    };
+
+    let id = crashed_run(&journal, vec![Message::user("go")]).await;
+    journal.append(&[event(id, &["later"])]).await.unwrap();
+    let before = journal.records().len();
+    let resumed = harness.resume(id, agent()).execute().await.map(drop);
+    let records: Vec<_> = journal.load(id).try_collect().await.unwrap();
+    let history = harness_core::history(records).map(drop);
+    for refused in [resumed, harness.abandon(id).await, history] {
+        let Err(Error::Journal(why)) = refused else { panic!("{refused:?}") };
+        assert!(why.contains("later"), "{why}");
+    }
+    assert_eq!(journal.records().len(), before, "a refusal journals nothing");
+
+    let id = crashed_run(&journal, vec![Message::user("go")]).await;
+    let unneeded = json!({"event": "later", "agent": id});
+    journal.append(&[Arc::new(serde_json::from_value(unneeded).unwrap())]).await.unwrap();
+    let handle = harness.resume(id, agent()).execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "done", "an event that needs nothing is skipped");
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn abandon_closes_out_an_agent_that_stopped_after_a_checkpoint() {
     let journal = Arc::new(MemoryJournal::new());
     let harness = Harness::builder(journal.clone()).build();

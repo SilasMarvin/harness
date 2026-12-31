@@ -44,6 +44,7 @@ use crate::journal::Replay;
 use crate::journal::append;
 use crate::journal::is_open;
 use crate::journal::journal_error;
+use crate::journal::check_needs;
 use crate::journal::replay;
 use crate::lineage::Lineage;
 use crate::mailbox::InboxReservation;
@@ -137,6 +138,7 @@ pub(crate) async fn abandon(runtime: &Arc<RuntimeShared>, id: AgentId) -> Result
     // meanwhile.
     let claim = claim(runtime, id).await?;
     let records = load_records(runtime, id).await?;
+    check_needs(&records)?;
     if !is_open(records) {
         return Err(Error::AlreadyFinished(id));
     }

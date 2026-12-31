@@ -429,13 +429,24 @@ impl Custom {
     }
 }
 
-/// An event whose tag this build does not know. It serializes back to the JSON it was read from,
+/// The features an event may name under `needs` that this build has.
+const FEATURES: &[&str] = &[];
+
+/// An event this build cannot read: its tag is one the build does not know, or it
+/// [needs](Self::needs) a feature the build lacks. It serializes back to the JSON it was read from,
 /// with its tag first and its other fields in their original order. It is durable.
+///
+/// An event may name, in an array of strings under `needs`, the features a build must have for the
+/// agent to go on correctly. A build that lacks one reads the event as this, whatever its tag, and
+/// refuses to resume or abandon the agent. An unknown event that needs nothing is skipped instead.
+/// A resume starts at the newest context checkpoint, so a checkpoint names whatever is still needed
+/// of the records before it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnknownEvent {
     pub(crate) agent: Option<AgentId>,
     tag: String,
     data: Map<String, Value>,
+    needs: Vec<String>,
 }
 
 impl UnknownEvent {
@@ -444,7 +455,8 @@ impl UnknownEvent {
         let agent = data.get("agent").cloned().unwrap_or(Value::Null);
         let agent =
             serde_json::from_value(agent).map_err(|e| format!("event `{tag}`: agent: {e}"))?;
-        Ok(Self { agent, tag, data })
+        let needs = missing_features(&data).map_err(|e| format!("event `{tag}`: {e}"))?;
+        Ok(Self { agent, tag, data, needs })
     }
 
     /// The event's original tag.
@@ -456,6 +468,20 @@ impl UnknownEvent {
     pub fn data(&self) -> &Map<String, Value> {
         &self.data
     }
+
+    /// The features the event needs that this build lacks. Its agent cannot be resumed or abandoned
+    /// by this build unless this is empty.
+    pub fn needs(&self) -> &[String] {
+        &self.needs
+    }
+}
+
+/// The features the event with fields `data` needs and this build lacks.
+pub(crate) fn missing_features(data: &Map<String, Value>) -> Result<Vec<String>, String> {
+    let Some(needs) = data.get("needs") else { return Ok(Vec::new()) };
+    let mut needs = Vec::<String>::deserialize(needs).map_err(|e| format!("needs: {e}"))?;
+    needs.retain(|feature| !FEATURES.contains(&feature.as_str()));
+    Ok(needs)
 }
 
 impl Serialize for UnknownEvent {
