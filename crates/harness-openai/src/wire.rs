@@ -104,6 +104,15 @@ pub enum ToolContent {
 pub enum ContentPart {
     Text { text: String },
     ImageUrl { image_url: ImageUrlRef },
+    File { file: FileRef },
+}
+
+/// A PDF: `file_data` is a data URL, sent with a `filename`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FileRef {
+    Data { filename: String, file_data: String },
+    Id { file_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

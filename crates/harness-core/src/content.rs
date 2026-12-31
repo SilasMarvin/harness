@@ -11,6 +11,7 @@ use serde::de::Error as _;
 use serde::ser::SerializeMap as _;
 use serde_json::Map;
 use serde_json::Value;
+use serde_json::json;
 
 use crate::error::Error;
 use crate::error::Result;
@@ -30,8 +31,8 @@ pub fn json_content(value: impl Serialize) -> serde_json::Result<Content> {
 }
 
 /// `content` as text, a line for each block that has a text form: a text block's text, a JSON
-/// block's compact JSON, and the text of a tool result's content. Images, reasoning, tool uses and
-/// [`Custom`] blocks have none and are left out.
+/// block's compact JSON, and the text of a tool result's content. Images, documents, reasoning,
+/// tool uses and [`Custom`] blocks have none and are left out.
 pub fn render_text(content: &[Block]) -> String {
     let lines: Vec<String> = content
         .iter()
@@ -40,6 +41,7 @@ pub fn render_text(content: &[Block]) -> String {
             Block::Json(json) => Some(json.value.to_string()),
             Block::ToolResult(result) => Some(render_text(&result.content)),
             Block::Image(_)
+            | Block::Document(_)
             | Block::ToolUse(_)
             | Block::Thinking(_)
             | Block::RedactedThinking(_)
@@ -145,6 +147,7 @@ macro_rules! blocks {
 blocks! {
     Text = "text", as_text;
     Image = "image", as_image;
+    Document = "attached_document", as_document;
     Json = "json", as_json;
     ToolUse = "tool_use", as_tool_use;
     ToolResult = "tool_result", as_tool_result;
@@ -213,21 +216,167 @@ pub struct Text {
     pub text: String,
 }
 
-/// An inline image.
+/// An image.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Image {
-    /// MIME type, such as `image/png`.
-    pub media_type: String,
-    /// Base64-encoded image bytes.
-    pub data: String,
+    /// Where the image is.
+    #[serde(flatten)]
+    pub source: Source,
+}
+
+/// A document the model reads, such as a PDF.
+///
+/// Its tag is `attached_document`: a block tagged `document` is a [`Custom`] one, in the form of an
+/// API that has such a block, for what that API's documents can do beyond this.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Document {
+    /// The name the model knows it by, such as its file name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Where the document is.
+    #[serde(flatten)]
+    pub source: Source,
+}
+
+/// Where the bytes of an [`Image`] or a [`Document`] are. The history and the journal keep the
+/// source as it is given, and a provider fails a request that holds one it cannot send.
+///
+/// A provider that [binds reasoning](without_bound_thinking) to what came before it, or caches it,
+/// compares the bytes, so they must stay the same for as long as the history holds the block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, try_from = "SourceFields")]
+pub enum Source {
+    /// In the block itself.
+    Inline {
+        /// MIME type, such as `image/png` or `application/pdf`.
+        media_type: String,
+        /// The bytes, base64-encoded.
+        data: String,
+    },
+    /// At a URL, from which the API fetches them for each request.
+    Url {
+        /// The URL.
+        url: String,
+    },
+    /// In a file uploaded to a model API. Only a provider for that API takes it.
+    File {
+        /// The API, as its provider names it, such as `anthropic`.
+        api: String,
+        /// The id the API gave the file.
+        file_id: String,
+    },
+    /// Wherever the application knows them to be. No provider takes it: middleware puts another
+    /// source in its place in each request, as `harness_middleware::ResolveMedia` does.
+    Reference {
+        /// The application's name for them, which means nothing to anything else.
+        reference: String,
+    },
+}
+
+/// The fields of every [`Source`], of which a block holds those of one.
+#[derive(Deserialize)]
+struct SourceFields {
+    media_type: Option<String>,
+    data: Option<String>,
+    url: Option<String>,
+    api: Option<String>,
+    file_id: Option<String>,
+    reference: Option<String>,
+}
+
+impl TryFrom<SourceFields> for Source {
+    type Error = &'static str;
+
+    fn try_from(fields: SourceFields) -> Result<Self, Self::Error> {
+        let SourceFields { media_type, data, url, api, file_id, reference } = fields;
+        match (data, url, file_id, reference) {
+            (Some(data), None, None, None) => Ok(Self::Inline {
+                media_type: media_type.ok_or("missing field `media_type`")?,
+                data,
+            }),
+            (None, Some(url), None, None) => Ok(Self::Url { url }),
+            (None, None, Some(file_id), None) => {
+                Ok(Self::File { api: api.ok_or("missing field `api`")?, file_id })
+            }
+            (None, None, None, Some(reference)) => Ok(Self::Reference { reference }),
+            (None, None, None, None) => {
+                Err("missing field `data`, `url`, `file_id` or `reference`")
+            }
+            _ => Err("more than one of the fields `data`, `url`, `file_id` and `reference`"),
+        }
+    }
+}
+
+impl Source {
+    /// `bytes` of type `media_type`, in the block itself.
+    pub fn inline(media_type: impl Into<String>, bytes: &[u8]) -> Self {
+        Self::Inline { media_type: media_type.into(), data: STANDARD.encode(bytes) }
+    }
+
+    /// What is at `url`.
+    pub fn url(url: impl Into<String>) -> Self {
+        Self::Url { url: url.into() }
+    }
+
+    /// The file `file_id` uploaded to `api`.
+    pub fn file(api: impl Into<String>, file_id: impl Into<String>) -> Self {
+        Self::File { api: api.into(), file_id: file_id.into() }
+    }
+
+    /// What the application calls `reference`.
+    pub fn reference(reference: impl Into<String>) -> Self {
+        Self::Reference { reference: reference.into() }
+    }
+
+    /// The JSON Schema of a block tagged `tag` with this in it and the fields `more`.
+    pub(crate) fn schema(tag: &str, more: Value) -> Value {
+        let string = || json!({"type": "string"});
+        let forms = [
+            json!({
+                "media_type": string(),
+                "data": {"type": "string", "contentEncoding": "base64"},
+            }),
+            json!({"url": string()}),
+            json!({"api": string(), "file_id": string()}),
+            json!({"reference": string()}),
+        ];
+        let form = |mut fields: Value| {
+            let mut required = vec!["type".to_string()];
+            let mut properties = Map::from_iter([("type".to_string(), json!({"const": tag}))]);
+            if let (Value::Object(fields), Value::Object(mut more)) = (&mut fields, more.clone()) {
+                required.extend(fields.keys().cloned());
+                properties.append(fields);
+                properties.append(&mut more);
+            }
+            json!({"type": "object", "properties": properties, "required": required})
+        };
+        json!({"anyOf": forms.map(form)})
+    }
+}
+
+impl Document {
+    /// The document at `source`, without a title.
+    pub fn new(source: Source) -> Self {
+        Self { title: None, source }
+    }
+
+    /// The same document called `title`.
+    pub fn with_title(self, title: impl Into<String>) -> Self {
+        Self { title: Some(title.into()), ..self }
+    }
 }
 
 impl Image {
+    /// The image at `source`.
+    pub fn new(source: Source) -> Self {
+        Self { source }
+    }
+
     /// An image of `bytes`, base64-encoded, with the media type their signature shows. Fails with
     /// [`Error::UnsupportedImage`] unless they start like a PNG, JPEG, GIF or WebP image.
     pub fn from_bytes(bytes: &[u8]) -> Result<Image> {
         let media_type = media_type(bytes).ok_or(Error::UnsupportedImage)?;
-        Ok(Image { media_type: media_type.into(), data: STANDARD.encode(bytes) })
+        Ok(Image::new(Source::inline(media_type, bytes)))
     }
 }
 
@@ -524,7 +673,8 @@ mod tests {
         let content: Content = vec![
             Block::text("hi"),
             Json { value: json!({"a": [1, "b"]}) }.into(),
-            Image { media_type: "image/png".into(), data: String::new() }.into(),
+            Image::new(Source::inline("image/png", b"")).into(),
+            Document::new(Source::url("https://example.com/a.pdf")).with_title("a").into(),
             ToolUse { id: "t".into(), name: "add".into(), input: json!({}) }.into(),
             Thinking { text: "hmm".into(), signature: None }.into(),
             RedactedThinking { data: "x".into() }.into(),
@@ -612,6 +762,36 @@ mod tests {
     }
 
     #[test]
+    fn an_image_and_a_document_are_their_source_and_a_tag() {
+        let forms = [
+            (Source::inline("a/b", b"xyz"), r#""media_type":"a/b","data":"eHl6""#),
+            (Source::url("https://a.b/c"), r#""url":"https://a.b/c""#),
+            (Source::file("anthropic", "file_1"), r#""api":"anthropic","file_id":"file_1""#),
+            (Source::reference("s3://a/b"), r#""reference":"s3://a/b""#),
+        ];
+        for (source, json) in forms {
+            let document = Document::new(source.clone());
+            for (block, json) in [
+                (Image::new(source).into(), format!(r#"{{"type":"image",{json}}}"#)),
+                (document.clone().into(), format!(r#"{{"type":"attached_document",{json}}}"#)),
+                (
+                    document.with_title("t").into(),
+                    format!(r#"{{"type":"attached_document","title":"t",{json}}}"#),
+                ),
+            ] {
+                let block: Block = block;
+                assert_eq!(serde_json::to_string(&block).unwrap(), json);
+                assert_eq!(serde_json::from_str::<Block>(&json).unwrap(), block);
+            }
+        }
+        for json in [r#"{"type":"image"}"#, r#"{"type":"attached_document","title":"t"}"#] {
+            assert!(serde_json::from_str::<Block>(json).is_err(), "{json}");
+        }
+        let custom = r#"{"type":"document","source":{"type":"file","file_id":"f"}}"#;
+        assert!(serde_json::from_str::<Block>(custom).unwrap().as_custom().is_some());
+    }
+
+    #[test]
     fn an_image_from_bytes_has_the_media_type_its_signature_shows() {
         let webp = b"RIFF\0\0\0\0WEBPrest";
         let cases: [(&[u8], &str); 5] = [
@@ -623,8 +803,7 @@ mod tests {
         ];
         for (bytes, media_type) in cases {
             let image = Image::from_bytes(bytes).unwrap();
-            assert_eq!(image.media_type, media_type);
-            assert_eq!(STANDARD.decode(&image.data).unwrap(), bytes);
+            assert_eq!(image.source, Source::inline(media_type, bytes));
         }
         for bytes in [&b""[..], b"<svg/>", b"RIFF\0\0\0\0WAVE"] {
             assert!(matches!(Image::from_bytes(bytes), Err(Error::UnsupportedImage)));

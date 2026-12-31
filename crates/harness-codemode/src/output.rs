@@ -238,6 +238,7 @@ mod tests {
     use base64::Engine as _;
     use harness_core::Image;
     use harness_core::Part;
+    use harness_core::Source;
     use serde_json::Value;
     use serde_json::json;
 
@@ -296,7 +297,9 @@ mod tests {
         let mut output = Output::new(&VmLimits::default());
         output.log("first log".into()).unwrap();
         output.add_text("one".into()).unwrap();
-        output.add_image(Image { media_type: "image/png".into(), data: png() }).unwrap();
+        output
+            .add_image(Image::new(Source::Inline { media_type: "image/png".into(), data: png() }))
+            .unwrap();
         output.add_text("two\n".into()).unwrap();
         output.log("second log".into()).unwrap();
         output.notice("A notice.");
@@ -328,7 +331,9 @@ mod tests {
     #[test]
     fn an_image_follows_the_header_with_no_blank_line() {
         let mut output = Output::new(&VmLimits::default());
-        output.add_image(Image { media_type: "image/png".into(), data: png() }).unwrap();
+        output
+            .add_image(Image::new(Source::Inline { media_type: "image/png".into(), data: png() }))
+            .unwrap();
         let content = output.render(Duration::ZERO, None);
         assert_eq!(
             shown(&content),
@@ -349,13 +354,13 @@ mod tests {
             json!({"image_url": format!("data:image/gif;charset=x;base64,{data}")}),
         ] {
             let image = validated_image(&value, &limits).unwrap_or_else(|_| panic!("{value}"));
-            assert_eq!(
-                (image.media_type.as_str(), image.data.as_str()),
-                ("image/png", data.as_str())
-            );
+            let data = data.clone();
+            assert_eq!(image.source, Source::Inline { media_type: "image/png".into(), data });
         }
         for value in [
             json!({"type": "image", "data": "bm90IGFuIGltYWdl"}),
+            json!({"type": "image", "url": "https://example.com/a.png"}),
+            json!({"type": "image", "reference": "a"}),
             json!({"type": "picture", "data": data}),
             json!("https://example.com/a.png"),
             json!(format!("data:image/png,{data}")),

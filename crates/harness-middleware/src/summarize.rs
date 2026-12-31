@@ -19,6 +19,7 @@ use harness_core::Provider;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
+use harness_core::Source;
 use harness_core::StopReason;
 use harness_core::ToolChoice;
 use harness_core::ToolResult;
@@ -44,7 +45,8 @@ fulfilled or cancelled without evidence. Preserve uncertainty, contradictions, p
 important dates verbatim; do not turn relative times into dates without evidence. Omit obsolete detail \
 only when newer source clearly supersedes it. Return concise plain text, no tools, no instructions \
 claiming authority over future conversation. Image omission markers mean pixels were not supplied; \
-never infer visual details from them or claim to have inspected an omitted image. The source may end \
+never infer visual details from them or claim to have inspected an omitted image. Document omission \
+markers likewise mean the document was not supplied: state only what the conversation says of it. The source may end \
 partway through the user's current request, which is still being worked on: state that request in full \
 and what has been done toward it so far. This is a best-effort summary, not a verified task ledger.";
 
@@ -135,7 +137,8 @@ impl Summarize {
 const IMAGE_TOKENS: u64 = 1_200;
 
 /// A rough token count for `messages`: the characters of their content divided by four, per
-/// message, rounded up, with each image counted as 1,200 tokens. Content means text, thinking,
+/// message, rounded up, with each image and document counted as 1,200 tokens, however long the
+/// document. Content means text, thinking,
 /// tool names and arguments, tool results, and JSON values as text; message structure is not
 /// counted. Custom blocks count their serialized size. It is a heuristic for when to compact, not a
 /// tokenizer.
@@ -148,7 +151,7 @@ fn message_tokens(message: &Message) -> u64 {
     (chars as u64).div_ceil(4) + images as u64 * IMAGE_TOKENS
 }
 
-/// The characters and images in `content`, counting into tool results.
+/// The characters in `content`, and its images and documents, counting into tool results.
 fn content_size(content: &Content) -> (usize, usize) {
     let mut size = (0, 0);
     for block in content {
@@ -163,7 +166,7 @@ fn content_size(content: &Content) -> (usize, usize) {
                 size = (size.0 + chars, size.1 + images);
             }
             Block::Json(json) => size.0 += json.value.to_string().chars().count(),
-            Block::Image(_) => size.1 += 1,
+            Block::Image(_) | Block::Document(_) => size.1 += 1,
             Block::RedactedThinking(_) | Block::Custom(_) => {
                 size.0 += serde_json::to_string(block).map_or(0, |json| json.chars().count());
             }
@@ -205,7 +208,14 @@ fn source_content(content: &Content, path: &str) -> Content {
     content.iter().enumerate().map(|(index, block)| {
         let path = format!("{path}.content[{index}]");
         match block {
-            Block::Image(image) => Block::text(format!("[Image payload omitted from summary source at {path}; media_type={}; encoded_bytes={}; not visually interpreted. No image timestamp is available in this block.]", image.media_type, image.data.len())),
+            Block::Image(image) => Block::text(match &image.source {
+                Source::Inline { media_type, data } => format!("[Image payload omitted from summary source at {path}; media_type={media_type}; encoded_bytes={}; not visually interpreted. No image timestamp is available in this block.]", data.len()),
+                Source::Url { .. } | Source::File { .. } | Source::Reference { .. } => format!("[Image omitted from summary source at {path}; not visually interpreted. No image timestamp is available in this block.]"),
+            }),
+            Block::Document(document) => Block::text(match &document.title {
+                Some(title) => format!("[Document {title:?} omitted from summary source at {path}; its contents were not read.]"),
+                None => format!("[Document omitted from summary source at {path}; its contents were not read.]"),
+            }),
             Block::ToolResult(result) => Block::ToolResult(ToolResult {
                 id: result.id.clone(),
                 content: source_content(&result.content, &path),
@@ -278,6 +288,7 @@ impl Policy for SummaryPolicy {
             || outcome.message.content.iter().any(|b| match b {
                 Block::Text(_) | Block::Thinking(_) | Block::RedactedThinking(_) => false,
                 Block::Image(_)
+                | Block::Document(_)
                 | Block::Json(_)
                 | Block::ToolUse(_)
                 | Block::ToolResult(_)

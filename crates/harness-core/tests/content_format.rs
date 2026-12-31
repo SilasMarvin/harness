@@ -12,6 +12,7 @@ use harness_core::Json;
 use harness_core::Message;
 use harness_core::RedactedThinking;
 use harness_core::Role;
+use harness_core::Source;
 use harness_core::Thinking;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
@@ -50,7 +51,7 @@ fn blocks() -> Vec<Block> {
     vec![
         Block::text("hi \"q\" \\ \n é 🦀 \u{1}"),
         Block::text(""),
-        Image { media_type: "image/png".into(), data: "AAAA".into() }.into(),
+        Image::new(Source::Inline { media_type: "image/png".into(), data: "AAAA".into() }).into(),
         Json { value: numbers }.into(),
         Json { value: json!(null) }.into(),
         ToolUse { id: "c1".into(), name: "echo".into(), input }.into(),
@@ -142,6 +143,15 @@ fn a_malformed_block_is_an_error_naming_its_tag() {
         (r#"{"type":"text"}"#, "block `text`: missing field `text`"),
         (r#"{"type":"text","text":1}"#, "block `text`: invalid type"),
         (r#"{"type":"image","data":"x"}"#, "block `image`: missing field `media_type`"),
+        (
+            r#"{"type":"image","media_type":"image/png"}"#,
+            "block `image`: missing field `data`, `url`, `file_id` or `reference`",
+        ),
+        (r#"{"type":"image","file_id":"f"}"#, "block `image`: missing field `api`"),
+        (
+            r#"{"type":"attached_document","url":"u","reference":"r"}"#,
+            "block `attached_document`: more than one of the fields",
+        ),
         (r#"{"type":"json"}"#, "block `json`: missing field `value`"),
         (r#"{"type":"thinking"}"#, "block `thinking`: missing field `text`"),
         (r#"{"type":"redacted_thinking"}"#, "block `redacted_thinking`: missing field `data`"),

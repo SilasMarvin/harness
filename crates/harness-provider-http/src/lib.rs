@@ -13,7 +13,8 @@
 //! [`client`] is the HTTP client to send with: it follows no redirects, so neither the prompt nor a
 //! credential reaches a host the server names. [`Reader`] drives a [`Reply`] without a network, to
 //! test it on any bytes. [`parse_tool_input`] and [`tool_input_object`] carry a tool call's
-//! arguments from the reply and back into a request, valid or not.
+//! arguments from the reply and back into a request, valid or not. [`unsupported_source`] is the
+//! error for an image or a document the API cannot be sent.
 //!
 //! ```no_run
 //! use futures::stream::BoxStream;
@@ -75,11 +76,13 @@
 //! [sse]: https://html.spec.whatwg.org/multipage/server-sent-events.html
 
 mod http;
+mod media;
 mod reader;
 mod tool_input;
 
 pub use http::client;
 pub use http::stream_reply;
+pub use media::unsupported_source;
 pub use reader::Reader;
 pub use reader::Reply;
 pub use tool_input::parse_tool_input;

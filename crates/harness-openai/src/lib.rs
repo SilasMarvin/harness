@@ -29,9 +29,11 @@ use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::Role;
+use harness_core::Source;
 use harness_core::ToolChoice;
 use harness_provider_http::stream_reply;
 use harness_provider_http::tool_input_object;
+use harness_provider_http::unsupported_source;
 use reqwest::Client;
 use serde_json::Map;
 use serde_json::Value;
@@ -41,6 +43,7 @@ use crate::streaming::error_kind;
 use crate::streaming::with_code;
 use crate::wire::AssistantContent;
 use crate::wire::ContentPart;
+use crate::wire::FileRef;
 use crate::wire::ImageUrlRef;
 use crate::wire::Mode;
 use crate::wire::Named;
@@ -54,6 +57,9 @@ use crate::wire::ToolChoice as WireToolChoice;
 use crate::wire::ToolContent;
 use crate::wire::ToolFunction;
 use crate::wire::ToolKind;
+
+/// What errors call the API.
+const NAME: &str = "OpenAI Chat Completions";
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 
@@ -69,10 +75,15 @@ const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 ///
 /// An assistant message is sent as its reasoning, its other content and its tool calls, in that
 /// order, which is the only order the API has; one with only reasoning is sent with empty content.
-/// An image in one is unsupported. A message with no blocks is left out, whatever its role. The
-/// text blocks of a tool result are sent as one string, joined with line feeds. The API takes no
-/// images in a tool result, so one is unsupported unless
-/// [`tool_result_images`](OpenAIBuilder::tool_result_images) is set.
+/// An image or a document in one is unsupported. A message with no blocks is left out, whatever its
+/// role. The text blocks of a tool result are sent as one string, joined with line feeds. The API
+/// takes no images in a tool result, so one is unsupported unless
+/// [`tool_result_images`](OpenAIBuilder::tool_result_images) is set, and a document there always
+/// is.
+///
+/// An [`Image`](Block::Image) is sent inline or as its URL. A [`Document`](Block::Document) is a
+/// PDF, sent inline, under its title or as `document.pdf`, or as a file uploaded to the API
+/// ([`OpenAI::FILES`]). Other sources are unsupported.
 ///
 /// A reply has [`ToolUse`](Block::ToolUse) blocks only if the model finished it: one that stopped
 /// for any reason but `EndTurn` or `ToolUse`, such as the output token limit, has none, since its
@@ -122,6 +133,9 @@ impl std::fmt::Debug for OpenAI {
 }
 
 impl OpenAI {
+    /// The API of files uploaded to OpenAI, for [`Source::file`].
+    pub const FILES: &str = "openai";
+
     /// A builder with nothing set.
     pub fn builder() -> OpenAIBuilder {
         OpenAIBuilder::default()
@@ -201,7 +215,9 @@ impl OpenAI {
                             },
                         }),
                         // The API's assistant messages hold text only.
-                        Block::Image(_) => return Err(unsupported(b, "assistant")),
+                        Block::Image(_) | Block::Document(_) => {
+                            return Err(unsupported(b, "assistant"));
+                        }
                         Block::Text(_)
                         | Block::Json(_)
                         | Block::ToolResult(_)
@@ -402,13 +418,16 @@ fn tool_result_to_wire(b: &Block, images: bool) -> Result<wire::Message, Provide
              `OpenAIBuilder::tool_result_images` for a server that takes them",
         ));
     }
+    if let Some(document) = tr.content.iter().find(|b| matches!(b, Block::Document(_))) {
+        return Err(unsupported(document, "tool result"));
+    }
     let mut parts =
         tr.content.iter().map(|b| content_part(b, "tool result")).collect::<Result<Vec<_>, _>>()?;
     let texts: Option<Vec<&str>> = parts
         .iter()
         .map(|p| match p {
             ContentPart::Text { text } => Some(text.as_str()),
-            ContentPart::ImageUrl { .. } => None,
+            ContentPart::ImageUrl { .. } | ContentPart::File { .. } => None,
         })
         .collect();
     // Chat Completions has no error flag on tool messages.
@@ -443,14 +462,34 @@ fn text_parts(m: &Message, place: &str) -> Result<Vec<ContentPart>, ProviderErro
         .collect()
 }
 
-/// Text, JSON (as its text) and images: the blocks a content part can hold.
+/// Text, JSON (as its text), images and PDFs: the blocks a content part can hold.
 fn content_part(b: &Block, place: &str) -> Result<ContentPart, ProviderError> {
     match b {
         Block::Text(t) => Ok(ContentPart::Text { text: t.text.clone() }),
         Block::Json(json) => Ok(ContentPart::Text { text: json.value.to_string() }),
-        Block::Image(img) => Ok(ContentPart::ImageUrl {
-            image_url: ImageUrlRef { url: format!("data:{};base64,{}", img.media_type, img.data) },
-        }),
+        Block::Image(image) => {
+            let url = match &image.source {
+                Source::Inline { media_type, data } => format!("data:{media_type};base64,{data}"),
+                Source::Url { url } => url.clone(),
+                source => return Err(unsupported_source(NAME, b, source)),
+            };
+            Ok(ContentPart::ImageUrl { image_url: ImageUrlRef { url } })
+        }
+        Block::Document(document) => {
+            let file = match &document.source {
+                Source::Inline { media_type, data } if media_type == "application/pdf" => {
+                    FileRef::Data {
+                        filename: document.title.clone().unwrap_or_else(|| "document.pdf".into()),
+                        file_data: format!("data:{media_type};base64,{data}"),
+                    }
+                }
+                Source::File { api, file_id } if api == OpenAI::FILES => {
+                    FileRef::Id { file_id: file_id.clone() }
+                }
+                source => return Err(unsupported_source(NAME, b, source)),
+            };
+            Ok(ContentPart::File { file })
+        }
         Block::ToolUse(_)
         | Block::ToolResult(_)
         | Block::Thinking(_)

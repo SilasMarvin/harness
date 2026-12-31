@@ -27,6 +27,7 @@ use harness_core::Image;
 use harness_core::Message;
 use harness_core::NoopJournal;
 use harness_core::Policy;
+use harness_core::Source;
 use harness_core::ToolError;
 use harness_core::ToolSet;
 use harness_core::ToolSpec;
@@ -136,7 +137,7 @@ impl DynTool for FixtureTool {
                 } else {
                     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=".into()
                 };
-                Ok(Image { media_type: "image/png".into(), data }.into())
+                Ok(Image::new(Source::Inline { media_type: "image/png".into(), data }).into())
             }
             "structured" => common::json(if input["kind"] == "array" {
                 json!([1, 2, 3])
@@ -149,7 +150,8 @@ impl DynTool for FixtureTool {
             "empty" => Ok(ToolValue::Parts(Vec::new())),
             "mixed" => Ok(ToolValue::Parts(vec![
                 harness_core::Part::Json(json!({"count":3})),
-                Image { media_type: "image/png".into(), data: PNG.into() }.into(),
+                Image::new(Source::Inline { media_type: "image/png".into(), data: PNG.into() })
+                    .into(),
             ])),
             _ => Err(ToolError::message("unknown fixture")),
         }
@@ -203,6 +205,14 @@ impl Policy for RunOnce {
 }
 /// Longer than anything here takes unless it is stuck.
 const GUARD: Duration = Duration::from_secs(60);
+
+/// The media type and the data of the inline image `block` is, if it is one.
+fn inline(block: &Block) -> Option<(&str, &str)> {
+    match &block.as_image()?.source {
+        Source::Inline { media_type, data } => Some((media_type, data)),
+        _ => None,
+    }
+}
 
 fn fixture_limits() -> VmLimits {
     VmLimits {
@@ -460,8 +470,8 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
         "guest_diagnostic_bound" => ensure!(text.starts_with("Error: xxx") && text.ends_with("(truncated)") && text.len()<=4096,"guest diagnostic escaped bound: {text}"),
         "oversized_native_error" => ensure!(text.contains("xxx") && text.ends_with("(truncated)") && text.len()<=4096,"native error was not bounded: {text}"),
         "image_helper_extra_fields" => ensure!(text.contains("image() takes"),"an unawaited image was accepted: {text}"),
-        "image_declared_type_ignored" | "image_mime_signature_mismatch" | "image_extra_fields" => ensure!(result.content.iter().any(|b| b.as_image().is_some_and(|i| i.media_type == "image/png")), "the image's own type was not kept"),
-        "media_default_at_limit" => ensure!(result.content.iter().find_map(Block::as_image).is_some_and(|image|base64::engine::general_purpose::STANDARD.decode(&image.data).unwrap().len()==2*1024*1024),"default image boundary rejected"),
+        "image_declared_type_ignored" | "image_mime_signature_mismatch" | "image_extra_fields" => ensure!(result.content.iter().any(|b| inline(b).is_some_and(|(media_type, _)| media_type == "image/png")), "the image's own type was not kept"),
+        "media_default_at_limit" => ensure!(result.content.iter().find_map(inline).is_some_and(|(_, data)|base64::engine::general_purpose::STANDARD.decode(data).unwrap().len()==2*1024*1024),"default image boundary rejected"),
         "media_default_over_limit" => ensure!(text.contains("the image exceeds the image size limit"),"decoded image limit bypassed"),
         "explicit_null" => ensure!(text=="null", "null lost: {text}"),
         "empty_content" => ensure!(text == "0", "an empty list did not reach the script as an empty array: {text}"),
@@ -527,9 +537,8 @@ async fn run_case(vm: Arc<Vm>, case: Case) -> Result<()> {
         "structured_object" => ensure!(text == "9", "structured object not usable"),
         "structured_array" => ensure!(text == "6", "structured array not usable"),
         "image_forwarding" => ensure!(
-            result.content.iter().any(|b| b
-                .as_image()
-                .is_some_and(|i| i.data == "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=")),
+            result.content.iter().any(|b| inline(b)
+                .is_some_and(|(_, data)| data == "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=")),
             "image flattened"
         ),
         "missing_tool" => ensure!(text.contains("unknown tool"), "missing lookup skipped"),

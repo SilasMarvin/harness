@@ -1232,14 +1232,19 @@ name = "harness-anthropic"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "futures",
  "harness-core",
+ "harness-journal-jsonl",
+ "harness-middleware",
+ "harness-policies",
  "harness-provider-http",
  "harness-testing",
  "hegeltest",
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
 ]

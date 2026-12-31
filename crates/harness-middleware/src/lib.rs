@@ -1,5 +1,5 @@
 //! Reference middleware for harness-core: Budget, TurnLimit, TurnWarning, Retry, Summarize,
-//! LowerBlocks and SchemaValidation.
+//! LowerBlocks, ResolveMedia and SchemaValidation.
 //!
 //! Nothing here is installed by default: layer what you want onto an agent or the runtime with
 //! `layer_spawn`, `layer_model`, `layer_tool`, or `layer_context`.
@@ -49,6 +49,7 @@
 
 mod budget;
 mod lower_blocks;
+mod resolve_media;
 mod retry;
 mod schema;
 mod summarize;
@@ -56,6 +57,7 @@ mod turn_limit;
 
 pub use budget::Budget;
 pub use lower_blocks::LowerBlocks;
+pub use resolve_media::ResolveMedia;
 pub use retry::Retry;
 pub use schema::SchemaValidation;
 pub use summarize::SUMMARY_INSTRUCTIONS;

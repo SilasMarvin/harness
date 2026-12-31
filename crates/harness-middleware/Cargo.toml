@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Reference middleware for harness-core: Budget, TurnLimit, Retry, Summarize, LowerBlocks and SchemaValidation."
+description = "Reference middleware for harness-core: Budget, TurnLimit, Retry, Summarize, LowerBlocks, ResolveMedia and SchemaValidation."
 readme = "README.md"
 keywords = ["llm", "agent", "ai", "middleware"]
 categories = ["asynchronous", "development-tools"]
@@ -13,6 +13,7 @@ categories = ["asynchronous", "development-tools"]
 [dependencies]
 harness-core  = { workspace = true }
 async-trait   = { workspace = true }
+futures       = { workspace = true }
 serde_json    = { workspace = true }
 parking_lot   = { workspace = true }
 jsonschema    = { workspace = true }
@@ -20,7 +21,6 @@ percent-encoding = "2.3"
 tokio         = { workspace = true, features = ["macros"] }
 
 [dev-dependencies]
-futures       = { workspace = true }
 hegel         = { workspace = true }
 harness-testing = { workspace = true }
 harness-policies = { workspace = true }

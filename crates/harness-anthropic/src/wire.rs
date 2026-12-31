@@ -86,7 +86,12 @@ pub enum ContentBlock {
         text: String,
     },
     Image {
-        source: ImageSource,
+        source: MediaSource,
+    },
+    Document {
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        title: Option<String>,
+        source: MediaSource,
     },
     ToolUse {
         id: String,
@@ -116,13 +121,27 @@ pub enum ContentBlock {
 impl ContentBlock {
     /// The tag of every variant but `Other`.
     pub const TAGS: &[&str] =
-        &["text", "image", "tool_use", "tool_result", "thinking", "redacted_thinking"];
+        &["text", "image", "document", "tool_use", "tool_result", "thinking", "redacted_thinking"];
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ImageSource {
-    Base64 { media_type: String, data: String },
+pub enum MediaSource {
+    Base64 {
+        media_type: String,
+        data: String,
+    },
+    /// Plain text, which only a document can be.
+    Text {
+        media_type: String,
+        data: String,
+    },
+    Url {
+        url: String,
+    },
+    File {
+        file_id: String,
+    },
 }
 
 /// One SSE event from the Messages API stream endpoint. The API adds event types over time and

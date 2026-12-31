@@ -12,6 +12,7 @@ use harness_core::Image;
 use harness_core::Message;
 use harness_core::NoopJournal;
 use harness_core::Role;
+use harness_core::Source;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
 use harness_middleware::LowerBlocks;
@@ -29,7 +30,12 @@ fn uses(ids: &[&str]) -> Arc<Message> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn lower_blocks_rewrites_matching_blocks_inside_tool_results_too() {
-    let image = || Block::Image(Image { media_type: "image/png".into(), data: "AA".into() });
+    let image = || {
+        Block::Image(Image::new(Source::Inline {
+            media_type: "image/png".into(),
+            data: "AA".into(),
+        }))
+    };
     let result = ToolResult { id: "c1".into(), content: vec![image()], is_error: false };
     let messages = vec![
         Arc::new(Message::new(Role::User, vec![image(), Block::text("hi")]).with_id("m")),

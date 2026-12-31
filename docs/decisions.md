@@ -61,3 +61,8 @@ a design; declined ones stay declined unless the reason stops holding.
   catalog.
 - **A map of metadata on a message.** `Message::id` is enough: a program keeps what it knows of a
   message in its own store, or in a `Cx::record` event, under that id.
+- **The tag `document` for `Block::Document`.** Its tag is `attached_document`. A block tagged
+  `document` is a custom one in the form of the Anthropic API, which journals already hold and which
+  can say more than `Document` does, such as whether to cite it.
+- **Images kept elsewhere in a code tool's `image()`.** It takes only bytes. A program is written by
+  the model, and one that could name a URL or a reference could have the harness fetch it.

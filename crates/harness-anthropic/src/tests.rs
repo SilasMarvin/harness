@@ -11,6 +11,7 @@ use futures::stream::StreamExt;
 use futures::stream::{self};
 use harness_core::Block;
 use harness_core::Delta;
+use harness_core::Document;
 use harness_core::Image;
 use harness_core::Message;
 use harness_core::ModelParams;
@@ -19,6 +20,7 @@ use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::RedactedThinking;
 use harness_core::Role;
+use harness_core::Source;
 use harness_core::Thinking;
 use harness_core::ToolChoice;
 use harness_core::ToolResult;
@@ -32,7 +34,7 @@ use crate::AnthropicBuilder;
 use crate::streaming::Reply;
 use crate::wire::ContentBlock;
 use crate::wire::ContentDelta;
-use crate::wire::ImageSource;
+use crate::wire::MediaSource;
 use crate::wire::StreamEvent;
 use crate::wire::{self};
 
@@ -163,7 +165,7 @@ fn request_tool_choice_serializes_both_forms() {
 #[test]
 fn content_block_image_round_trip() {
     let block = ContentBlock::Image {
-        source: ImageSource::Base64 { media_type: "image/png".into(), data: "AAAA".into() },
+        source: MediaSource::Base64 { media_type: "image/png".into(), data: "AAAA".into() },
     };
     let v = serde_json::to_value(&block).unwrap();
     assert_eq!(v["type"], "image");
@@ -260,7 +262,10 @@ fn user_image_emits_base64_source_block() {
         Role::User,
         vec![
             Block::text("what is this?"),
-            Block::Image(Image { media_type: "image/png".into(), data: "AAAA".into() }),
+            Block::Image(Image::new(Source::Inline {
+                media_type: "image/png".into(),
+                data: "AAAA".into(),
+            })),
         ],
     ))]);
     let wire = p.build_wire(&req).unwrap();
@@ -837,7 +842,10 @@ fn redacted_thinking_lowers_to_wire_block() {
 fn non_text_system_block_is_unsupported() {
     let req = request(vec![Arc::new(Message::new(
         Role::System,
-        vec![Block::Image(Image { media_type: "image/png".into(), data: "AAAA".into() })],
+        vec![Block::Image(Image::new(Source::Inline {
+            media_type: "image/png".into(),
+            data: "AAAA".into(),
+        }))],
     ))]);
     assert_unsupported(req, "`image` block in a system message");
 }
@@ -1750,7 +1758,10 @@ fn a_failed_tool_result_without_text_is_sent_with_content() {
 /// The API answers one with a 400: "all content must be type `text` if `is_error` is true".
 #[test]
 fn a_failed_tool_result_with_an_image_is_unsupported() {
-    let image = Block::Image(Image { media_type: "image/png".into(), data: "AAAA".into() });
+    let image = Block::Image(Image::new(Source::Inline {
+        media_type: "image/png".into(),
+        data: "AAAA".into(),
+    }));
     let content = vec![Block::text("boom"), image];
     assert_unsupported(request(vec![failed_result(content.clone())]), "LowerBlocks");
     assert_eq!(messages_sent(vec![tool_result("a", content)]).len(), 1);
@@ -1819,4 +1830,24 @@ fn a_message_id_is_not_sent() {
         serde_json::to_value(wire).unwrap()
     };
     assert_eq!(body(Message::user("hi").with_id("m1")), body(Message::user("hi")));
+}
+
+#[test]
+fn media_the_api_cannot_read_is_unsupported() {
+    let sheet = Source::inline("text/csv", b"a,b");
+    let not_text = Source::inline("text/plain", b"\xff");
+    for (block, needle) in [
+        (Image::new(Source::file("other", "file_1")).into(), "`image` block in a file of `other`"),
+        (Document::new(Source::file("other", "f")).into(), "block in a file of `other`"),
+        (Document::new(sheet).into(), "`attached_document` block of type `text/csv`"),
+        (Document::new(not_text).into(), "is not UTF-8"),
+    ] {
+        let block: Block = block;
+        for message in [
+            Arc::new(Message::new(Role::User, vec![block.clone()])),
+            tool_result("c1", vec![block]),
+        ] {
+            assert_unsupported(request(vec![message]), needle);
+        }
+    }
 }

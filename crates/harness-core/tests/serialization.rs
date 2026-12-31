@@ -39,8 +39,10 @@ fn blocks_round_trip() {
     assert_eq!(v["type"], "text", "got: {v}");
     assert_eq!(v["text"], "hi");
 
-    let t =
-        Block::Image(harness_core::Image { media_type: "image/png".into(), data: "AAAA".into() });
+    let t = Block::Image(harness_core::Image::new(harness_core::Source::Inline {
+        media_type: "image/png".into(),
+        data: "AAAA".into(),
+    }));
     let v = serde_json::to_value(&t).unwrap();
     assert_eq!(v["type"], "image");
 

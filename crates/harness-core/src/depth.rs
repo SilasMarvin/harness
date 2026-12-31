@@ -59,9 +59,11 @@ fn block_fits(block: &Block, levels: usize) -> bool {
             Block::ToolResult(result) => {
                 levels > 1 && result.content.iter().all(|block| block_fits(block, levels - 2))
             }
-            Block::Text(_) | Block::Image(_) | Block::Thinking(_) | Block::RedactedThinking(_) => {
-                true
-            }
+            Block::Text(_)
+            | Block::Image(_)
+            | Block::Document(_)
+            | Block::Thinking(_)
+            | Block::RedactedThinking(_) => true,
         }
 }
 
@@ -101,7 +103,11 @@ fn dismantle_content(content: Content) {
             Block::ToolUse(call) => dismantle(call.input),
             Block::Custom(custom) => dismantle(Value::Object(custom.into_data())),
             Block::ToolResult(result) => left.extend(result.content),
-            Block::Text(_) | Block::Image(_) | Block::Thinking(_) | Block::RedactedThinking(_) => {}
+            Block::Text(_)
+            | Block::Image(_)
+            | Block::Document(_)
+            | Block::Thinking(_)
+            | Block::RedactedThinking(_) => {}
         }
     }
 }
@@ -141,7 +147,11 @@ fn content_fits(content: &[Block], levels: usize) -> bool {
             most > 0 && custom.data().values().all(|field| fits(field, most - 1))
         }
         Block::ToolResult(result) => levels > 1 && content_fits(&result.content, levels - 2),
-        Block::Text(_) | Block::Image(_) | Block::Thinking(_) | Block::RedactedThinking(_) => true,
+        Block::Text(_)
+        | Block::Image(_)
+        | Block::Document(_)
+        | Block::Thinking(_)
+        | Block::RedactedThinking(_) => true,
     })
 }
 

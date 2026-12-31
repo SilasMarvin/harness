@@ -267,6 +267,9 @@ impl StreamingBlock {
             ContentBlock::Image { .. } => {
                 return Err(ProviderError::unsupported("image block in model output"));
             }
+            ContentBlock::Document { .. } => {
+                return Err(ProviderError::unsupported("document block in model output"));
+            }
             ContentBlock::ToolResult { .. } => {
                 return Err(ProviderError::unsupported("tool_result block in model output"));
             }

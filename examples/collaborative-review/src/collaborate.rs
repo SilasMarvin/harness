@@ -181,6 +181,7 @@ fn describe_last(msg: &Message) -> String {
             }
             Block::Text(t) => parts.push(format!("text: {}", clip(t.text.trim()))),
             Block::Image(_)
+            | Block::Document(_)
             | Block::Json(_)
             | Block::ToolResult(_)
             | Block::Thinking(_)

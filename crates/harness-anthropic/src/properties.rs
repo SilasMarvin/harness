@@ -9,6 +9,7 @@ use harness_core::Block;
 use harness_core::Content;
 use harness_core::Custom;
 use harness_core::Delta;
+use harness_core::Document;
 use harness_core::Image;
 use harness_core::Json;
 use harness_core::Message;
@@ -18,6 +19,7 @@ use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::RedactedThinking;
 use harness_core::Role;
+use harness_core::Source;
 use harness_core::StopReason;
 use harness_core::Thinking;
 use harness_core::ToolResult;
@@ -340,14 +342,18 @@ fn damaged_bytes_never_panic(tc: TestCase) {
 /// Any block, holding `mark` once.
 fn draw_marked(tc: &TestCase, mark: &str) -> Block {
     let mark = mark.to_string();
-    match below(tc, 9) {
+    match below(tc, 10) {
         0 => Json { value: json!({"v": mark}) }.into(),
-        1 => Image { media_type: "image/png".into(), data: mark }.into(),
+        1 => Image::new(Source::Inline { media_type: "image/png".into(), data: mark }).into(),
         2 => Thinking { text: mark, signature: None }.into(),
         3 => Thinking { text: mark, signature: Some("sig".into()) }.into(),
         4 => RedactedThinking { data: mark }.into(),
         5 => ToolUse { id: mark, name: "f".into(), input: json!({}) }.into(),
         6 => Custom::new("odd", json!({"v": mark})).unwrap().into(),
+        7 => {
+            let source = Source::Inline { media_type: "application/pdf".into(), data: mark };
+            Document::new(source).into()
+        }
         _ => Block::text(mark),
     }
 }

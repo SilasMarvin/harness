@@ -23,6 +23,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use futures::stream::BoxStream;
 use futures::stream::StreamExt;
 use harness_core::Block;
@@ -34,9 +36,11 @@ use harness_core::ProviderError;
 use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::Role;
+use harness_core::Source;
 use harness_core::ToolChoice;
 use harness_provider_http::stream_reply;
 use harness_provider_http::tool_input_object;
+use harness_provider_http::unsupported_source;
 use reqwest::Client;
 use serde_json::Map;
 use serde_json::Value;
@@ -46,7 +50,7 @@ use crate::streaming::Reply;
 use crate::streaming::is_context_overflow;
 use crate::streaming::is_spend_limit;
 use crate::wire::ContentBlock;
-use crate::wire::ImageSource;
+use crate::wire::MediaSource;
 use crate::wire::ToolChoice as WireToolChoice;
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -99,6 +103,15 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// are messages with nothing else in them. A request that ends in an assistant message, or holds
 /// none, because a user message was left out is unsupported: the API would go on with that
 /// assistant message as if it were the start of its reply.
+///
+/// # Images and documents
+///
+/// A user message and a tool result take an [`Image`](Block::Image) and a
+/// [`Document`](Block::Document), each inline, at a URL, or in a file uploaded to the API
+/// ([`Anthropic::FILES`]). An inline document is an `application/pdf`, or a `text/plain` in UTF-8.
+/// A tool result with `is_error` set takes only text, so with either of them it is unsupported. For
+/// what else the API's documents can do, such as citations, send a [`Custom`](Block::Custom) block
+/// tagged `document` in the API's own form, which a user message takes.
 ///
 /// # Preserved thinking
 ///
@@ -184,6 +197,9 @@ impl std::fmt::Debug for Credential {
 }
 
 impl Anthropic {
+    /// The API of files uploaded to Anthropic, for [`Source::file`].
+    pub const FILES: &str = "anthropic";
+
     /// A builder with nothing set.
     pub fn builder() -> AnthropicBuilder {
         AnthropicBuilder::default()
@@ -607,7 +623,7 @@ fn escape_tool_use_id(id: &str) -> String {
 fn belongs(b: &Block, role: Role) -> bool {
     match b {
         Block::Text(_) => role != Role::Tool,
-        Block::Json(_) | Block::Image(_) | Block::Custom(_) => {
+        Block::Json(_) | Block::Image(_) | Block::Document(_) | Block::Custom(_) => {
             matches!(role, Role::User | Role::Assistant)
         }
         Block::ToolUse(_) | Block::Thinking(_) | Block::RedactedThinking(_) => {
@@ -643,7 +659,9 @@ const FAILED: &str = "The tool failed without a message.";
 
 fn block_to_wire(b: &Block, place: &str, ids: &ToolUseIds) -> Result<ContentBlock, ProviderError> {
     match b {
-        Block::Text(_) | Block::Json(_) | Block::Image(_) => media_to_wire(b, place),
+        Block::Text(_) | Block::Json(_) | Block::Image(_) | Block::Document(_) => {
+            media_to_wire(b, place)
+        }
         Block::ToolResult(tr) => {
             let mut content = tr
                 .content
@@ -652,11 +670,13 @@ fn block_to_wire(b: &Block, place: &str, ids: &ToolUseIds) -> Result<ContentBloc
                 .collect::<Result<Vec<_>, _>>()?;
             content.retain(|b| !is_blank_text(b));
             if tr.is_error {
-                if content.iter().any(|b| matches!(b, ContentBlock::Image { .. })) {
-                    return Err(ProviderError::unsupported(
-                        "Anthropic cannot represent an `image` block in a failed tool result; \
+                let media = |b: &&Block| matches!(b, Block::Image(_) | Block::Document(_));
+                if let Some(media) = tr.content.iter().find(media) {
+                    return Err(ProviderError::unsupported(format!(
+                        "Anthropic cannot represent an `{}` block in a failed tool result; \
                          rewrite it with `harness_middleware::LowerBlocks`",
-                    ));
+                        media.tag()
+                    )));
                 }
                 if content.is_empty() {
                     content.push(ContentBlock::Text { text: FAILED.into() });
@@ -688,22 +708,56 @@ fn block_to_wire(b: &Block, place: &str, ids: &ToolUseIds) -> Result<ContentBloc
     }
 }
 
-/// Text, JSON (as its text) and images: the blocks a `tool_result` may contain.
+/// Text, JSON (as its text), images and documents: the blocks a `tool_result` may contain.
 fn media_to_wire(b: &Block, place: &str) -> Result<ContentBlock, ProviderError> {
     match b {
         Block::Text(t) => Ok(ContentBlock::Text { text: t.text.clone() }),
         Block::Json(json) => Ok(ContentBlock::Text { text: json.value.to_string() }),
-        Block::Image(img) => Ok(ContentBlock::Image {
-            source: ImageSource::Base64 {
-                media_type: img.media_type.clone(),
-                data: img.data.clone(),
+        Block::Image(image) => Ok(ContentBlock::Image {
+            source: match &image.source {
+                Source::Inline { media_type, data } => {
+                    MediaSource::Base64 { media_type: media_type.clone(), data: data.clone() }
+                }
+                source => source_to_wire(source, b)?,
             },
+        }),
+        Block::Document(document) => Ok(ContentBlock::Document {
+            title: document.title.clone(),
+            source: document_to_wire(&document.source, b)?,
         }),
         Block::ToolUse(_)
         | Block::ToolResult(_)
         | Block::Thinking(_)
         | Block::RedactedThinking(_)
         | Block::Custom(_) => Err(unsupported(b, place)),
+    }
+}
+
+/// The `source` of `b`, a document. The API takes a PDF's bytes as they are, and plain text as
+/// text.
+fn document_to_wire(source: &Source, b: &Block) -> Result<MediaSource, ProviderError> {
+    let Source::Inline { media_type, data } = source else { return source_to_wire(source, b) };
+    let media_type = media_type.clone();
+    match media_type.as_str() {
+        "application/pdf" => Ok(MediaSource::Base64 { media_type, data: data.clone() }),
+        "text/plain" => match STANDARD.decode(data).map(String::from_utf8) {
+            Ok(Ok(data)) => Ok(MediaSource::Text { media_type, data }),
+            _ => Err(ProviderError::unsupported("a `text/plain` document is not UTF-8 in base64")),
+        },
+        _ => Err(unsupported_source("Anthropic", b, source)),
+    }
+}
+
+/// A `source` of `b` that is not inline.
+fn source_to_wire(source: &Source, b: &Block) -> Result<MediaSource, ProviderError> {
+    match source {
+        Source::Url { url } => Ok(MediaSource::Url { url: url.clone() }),
+        Source::File { api, file_id } if api == Anthropic::FILES => {
+            Ok(MediaSource::File { file_id: file_id.clone() })
+        }
+        Source::File { .. } | Source::Inline { .. } | Source::Reference { .. } => {
+            Err(unsupported_source("Anthropic", b, source))
+        }
     }
 }
 

@@ -11,6 +11,7 @@ use futures::stream::StreamExt;
 use futures::stream::{self};
 use harness_core::Block;
 use harness_core::Delta;
+use harness_core::Document;
 use harness_core::Image;
 use harness_core::Message;
 use harness_core::ModelParams;
@@ -19,6 +20,7 @@ use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::RedactedThinking;
 use harness_core::Role;
+use harness_core::Source;
 use harness_core::Thinking;
 use harness_core::ToolChoice;
 use harness_core::ToolResult;
@@ -418,7 +420,10 @@ fn reasoning_is_sent_in_the_one_field_that_is_set() {
 /// The API's content parts for an assistant message are `text` and `refusal`.
 #[test]
 fn an_image_in_an_assistant_message_is_unsupported() {
-    let image = Block::Image(Image { media_type: "image/png".into(), data: "AAAA".into() });
+    let image = Block::Image(Image::new(Source::Inline {
+        media_type: "image/png".into(),
+        data: "AAAA".into(),
+    }));
     let drew = message(Role::Assistant, vec![Block::text("Drawn."), image]);
     assert_unsupported(vec![drew], "`image` block in a assistant message");
 }
@@ -437,7 +442,10 @@ fn user_image_emits_image_url_data_block() {
         Role::User,
         vec![
             Block::text("what is in this image?"),
-            Block::Image(Image { media_type: "image/png".into(), data: "AAAA".into() }),
+            Block::Image(Image::new(Source::Inline {
+                media_type: "image/png".into(),
+                data: "AAAA".into(),
+            })),
         ],
     ))]);
     let wire = p.build_wire(&req).unwrap();
@@ -485,7 +493,10 @@ fn multimodal_tool_result_emits_array_content() {
         id: "c1".into(),
         content: vec![
             Block::text("see attached"),
-            Block::Image(Image { media_type: "image/png".into(), data: "BBBB".into() }),
+            Block::Image(Image::new(Source::Inline {
+                media_type: "image/png".into(),
+                data: "BBBB".into(),
+            })),
         ],
         is_error: false,
     };
@@ -907,7 +918,7 @@ fn tool_use_outside_assistant_is_unsupported() {
 
 #[test]
 fn non_text_system_block_is_unsupported() {
-    let img = Image { media_type: "image/png".into(), data: "AAAA".into() };
+    let img = Image::new(Source::Inline { media_type: "image/png".into(), data: "AAAA".into() });
     assert_unsupported(
         vec![message(Role::System, vec![Block::Image(img)])],
         "`image` block in a system",
@@ -1042,7 +1053,10 @@ fn error_tool_result_with_image_gets_a_leading_error_part() {
         id: "c1".into(),
         content: vec![
             Block::text("see"),
-            Block::Image(Image { media_type: "image/png".into(), data: "AAAA".into() }),
+            Block::Image(Image::new(Source::Inline {
+                media_type: "image/png".into(),
+                data: "AAAA".into(),
+            })),
         ],
         is_error: true,
     };
@@ -1389,7 +1403,8 @@ async fn a_reply_cut_off_while_reasoning_is_not_sent_back_without_content() {
 /// "For tool messages, only type `text` is supported."
 #[test]
 fn an_image_in_a_tool_result_is_not_sent_in_a_tool_message() {
-    let image = Image { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() };
+    let image =
+        Image::new(Source::Inline { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() });
     for is_error in [false, true] {
         let content = vec![Block::text("see"), Block::Image(image.clone())];
         let result = ToolResult { id: "c1".into(), content, is_error };
@@ -1537,4 +1552,49 @@ fn a_message_id_is_not_sent() {
         serde_json::to_value(wire).unwrap()
     };
     assert_eq!(body(Message::user("hi").with_id("m1")), body(Message::user("hi")));
+}
+
+#[test]
+fn an_image_and_a_pdf_are_sent_from_where_the_api_can_read_them() {
+    let pdf = Source::inline("application/pdf", b"pdf");
+    let content = vec![
+        Image::new(Source::url("https://example.com/a.png")).into(),
+        Document::new(pdf.clone()).into(),
+        Document::new(pdf).with_title("lease.pdf").into(),
+        Document::new(Source::file(OpenAI::FILES, "file-1")).with_title("lease.pdf").into(),
+    ];
+    let wire = provider().build_wire(&request(vec![message(Role::User, content)])).unwrap();
+    let data = "data:application/pdf;base64,cGRm";
+    assert_eq!(
+        serde_json::to_value(&wire).unwrap()["messages"][0]["content"],
+        json!([
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            {"type": "file", "file": {"filename": "document.pdf", "file_data": data}},
+            {"type": "file", "file": {"filename": "lease.pdf", "file_data": data}},
+            {"type": "file", "file": {"file_id": "file-1"}},
+        ])
+    );
+}
+
+#[test]
+fn media_the_api_cannot_read_is_unsupported() {
+    let url = || Source::url("https://example.com/a");
+    let user = |block: Block| vec![message(Role::User, vec![block])];
+    let file = Source::file("other", "file-1");
+    for (block, needle) in [
+        (Image::new(Source::file(OpenAI::FILES, "file-1")).into(), "`image` block in a file of"),
+        (Image::new(Source::reference("r")).into(), "a reference that nothing resolved"),
+        (Document::new(url()).into(), "`attached_document` block at a URL"),
+        (Document::new(file).into(), "`attached_document` block in a file of `other`"),
+        (Document::new(Source::inline("text/plain", b"t")).into(), "of type `text/plain`"),
+        (Document::new(Source::reference("r")).into(), "a reference that nothing resolved"),
+    ] {
+        assert_unsupported(user(block), needle);
+    }
+    let pdf = || Block::from(Document::new(Source::inline("application/pdf", b"pdf")));
+    assert_unsupported(vec![message(Role::Assistant, vec![pdf()])], "in a assistant message");
+    let result = ToolResult { id: "c1".into(), content: vec![pdf()], is_error: false };
+    let req = request(vec![Arc::new(Message::tool_results(vec![result]))]);
+    let error = provider_with_tool_result_images().build_wire(&req).unwrap_err();
+    assert!(error.message.contains("`attached_document` block in a tool result"), "{error}");
 }
