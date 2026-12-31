@@ -1,7 +1,15 @@
 name: CI
 
 on:
+  pull_request:
+  # Also leaves caches that every pull request can use.
+  push:
+    branches: [main]
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -83,6 +91,7 @@ jobs:
         run: mise run build-guest
       - name: Test code mode against the build
         run: cargo test -p harness-codemode -- --include-ignored
+      # Only a run dispatched on a branch pushes it. Any other fails.
       - name: Commit guest.wasm if the build changed it
         run: |
           if git diff --quiet -- crates/harness-codemode/guest.wasm; then
@@ -91,7 +100,8 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898299+github-actions[bot]@users.noreply.github.com'
           git commit --quiet --message 'Rebuild the code mode guest' -- crates/harness-codemode/guest.wasm
-          if [ "${GITHUB_REF_TYPE}" != branch ] || ! git push origin "HEAD:${GITHUB_REF}"; then
-            echo "::error file=crates/harness-codemode/guest.wasm::guest.wasm is out of date and could not be pushed to ${GITHUB_REF}; rebuild it with mise run build-guest on x86_64 Linux"
+          if [ "${GITHUB_EVENT_NAME}" != workflow_dispatch ] || [ "${GITHUB_REF_TYPE}" != branch ] \
+            || ! git push origin "HEAD:${GITHUB_REF}"; then
+            echo "::error file=crates/harness-codemode/guest.wasm::guest.wasm is out of date and was not pushed to ${GITHUB_REF}; rebuild it with mise run build-guest on x86_64 Linux"
             exit 1
           fi

@@ -1,6 +1,6 @@
 # To do
 
-## CI
+## Policies
 
-- Run the CI workflow on every pull request once the repository is public: add `pull_request` to
-  its triggers. It runs only on manual dispatch until then.
+- `Collaborative`, resumed on a history that ends in a finished, refused or cut-off reply, returns
+  or fails before it reads its inbox, so it never sees a message sent since. Read the inbox first.
