@@ -166,7 +166,9 @@ impl AgentHandle {
     /// been told, and the [tokens](crate::Cx::cancel_token) of its [`Cx`](crate::Cx) and of its
     /// calls in progress are cancelled, whoever else was stopping it: this waits for the wakers
     /// that another is running to cancel them, so hold no lock here that such a waker takes. Only a
-    /// waker that such a token wakes does not wait here for tokens that another is cancelling.
+    /// waker that such a token wakes does not wait here for tokens that another is cancelling. An
+    /// agent or a call that ends while another is stopping it may be gone by now, and its tokens
+    /// are then left to that other.
     pub fn cancel(&self) {
         self.driver.cancel();
     }
