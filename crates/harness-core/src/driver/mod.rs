@@ -498,7 +498,7 @@ impl Driver {
     }
 
     /// Cancel the agent and all below it. They have been told when this returns, and their tokens
-    /// are cancelled, whoever else is stopping them.
+    /// are cancelled, whoever else is stopping them, but for one that ends before this gets to it.
     pub(crate) fn cancel(self: &Arc<Self>) {
         self.with(|inner, after| {
             inner.input(Input::Stop(Cause::Cancelled), after);

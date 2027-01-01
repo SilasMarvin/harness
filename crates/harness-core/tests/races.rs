@@ -420,16 +420,31 @@ impl Wake for Holds {
 }
 
 /// Whoever cancels the child is held as it wakes the first task it has to, and has cancelled the
-/// token of no other agent by then.
+/// token of no other agent by then. The grandchild stays as it is meanwhile: as it went on, it
+/// would find that it is stopped, and could end.
 #[test]
 fn a_cancel_cancels_the_tokens_below_an_agent_that_another_is_stopping() {
     let (harness, _) = harness();
     let (give, tokens) = mpsc::channel();
-    let grandchild = hands_token(&give, None);
+    let (gate, hand) = (Gate::new(), give.clone());
+    let grandchild = policy({
+        let gate = gate.clone();
+        move |session| {
+            hand.send((session.cx().agent_id(), session.cx().cancel_token())).unwrap();
+            let gate = gate.clone();
+            async move {
+                gate.hold().await;
+                Ok(Arc::new(Message::assistant("let go")))
+            }
+            .boxed()
+        }
+    });
+    let grandchild = Agent::new(provider([]), grandchild);
     let parent = hands_token(&give, Some(hands_token(&give, Some(grandchild))));
     let parent = block_on(harness.spawn(parent).execute()).unwrap();
     let [_, (child, child_token), (_, token)] =
         [(); 3].map(|()| tokens.recv_timeout(SOON).unwrap());
+    block_on(gate.reached());
     let (woken, is_woken) = mpsc::channel();
     let (let_go, goes_on) = mpsc::channel();
     let waker = Waker::from(Arc::new(Holds(woken, Mutex::new(goes_on))));
@@ -449,6 +464,7 @@ fn a_cancel_cancels_the_tokens_below_an_agent_that_another_is_stopping() {
         let_go.send(()).unwrap();
         assert!(cancels.join().unwrap(), "it returned before the token was cancelled");
     });
+    gate.open();
     block_on(harness.shutdown());
 }
 
