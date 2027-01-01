@@ -318,6 +318,7 @@ async fn terminal_first_batch(terminal_ok: bool, prior_success: bool) {
                 id: "prior-terminal".into(),
                 content: harness_core::text_content("accepted"),
                 is_error: false,
+                error_kind: None,
             }])),
             Arc::new(Message::user("another turn")),
         ]);

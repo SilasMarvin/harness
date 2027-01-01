@@ -680,7 +680,10 @@ impl DynTool for Outer {
     }
     async fn invoke(&self, _input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
         let quit = cx.invoke_tool(self.tools.clone(), "quit", json!({})).await;
-        assert!(matches!(quit, Err(ToolError::Failed(_))), "nobody cancelled the call: {quit:?}");
+        assert!(
+            matches!(quit, Err(ToolError::Failed { .. })),
+            "nobody cancelled the call: {quit:?}"
+        );
         cx.invoke_tool(self.tools.clone(), "keep", json!({})).await?;
         tokio::task::yield_now().await;
         let nested = self.keep.0.lock().unwrap().clone().expect("keep ran");

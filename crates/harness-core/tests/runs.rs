@@ -174,7 +174,12 @@ async fn run(session: &mut Session, act: Act, number: usize) -> Result<()> {
             let request = calling(session, number).await?;
             session.call(request).await?;
             for ToolUse { id, .. } in session.unanswered_tool_uses() {
-                let result = ToolResult { id, content: text_content("by hand"), is_error: false };
+                let result = ToolResult {
+                    id,
+                    content: text_content("by hand"),
+                    is_error: false,
+                    error_kind: None,
+                };
                 session.push(Message::tool_results(vec![result])).await?;
             }
         }

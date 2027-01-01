@@ -24,6 +24,7 @@ use harness_core::Role;
 use harness_core::Source;
 use harness_core::Thinking;
 use harness_core::ToolChoice;
+use harness_core::ToolErrorKind;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolUse;
@@ -309,8 +310,12 @@ fn user_and_assistant_messages_emit_one_object_each() {
 #[test]
 fn single_tool_result_message_emits_one_flat_object() {
     let p = provider();
-    let tr =
-        ToolResult { id: "c1".into(), content: vec![Block::text("echoed: ping")], is_error: false };
+    let tr = ToolResult {
+        id: "c1".into(),
+        content: vec![Block::text("echoed: ping")],
+        is_error: false,
+        error_kind: None,
+    };
     let req = request(vec![Arc::new(Message::new(Role::Tool, vec![Block::ToolResult(tr)]))]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
@@ -325,10 +330,34 @@ fn single_tool_result_message_emits_one_flat_object() {
 }
 
 #[test]
+fn the_kind_of_a_failed_call_is_not_sent() {
+    let sent = |error_kind| {
+        let content = vec![Block::text("boom")];
+        let result = ToolResult { id: "c1".into(), content, is_error: true, error_kind };
+        let request = request(vec![Arc::new(Message::tool_results(vec![result]))]);
+        serde_json::to_string(&provider().build_wire(&request).unwrap()).unwrap()
+    };
+    let plain = sent(None);
+    for kind in [ToolErrorKind::Cancelled, ToolErrorKind::Other("declined".into())] {
+        assert_eq!(sent(Some(kind)), plain);
+    }
+}
+
+#[test]
 fn multi_tool_result_message_emits_one_object_per_result() {
     let p = provider();
-    let t1 = ToolResult { id: "a".into(), content: vec![Block::text("first")], is_error: false };
-    let t2 = ToolResult { id: "b".into(), content: vec![Block::text("second")], is_error: true };
+    let t1 = ToolResult {
+        id: "a".into(),
+        content: vec![Block::text("first")],
+        is_error: false,
+        error_kind: None,
+    };
+    let t2 = ToolResult {
+        id: "b".into(),
+        content: vec![Block::text("second")],
+        is_error: true,
+        error_kind: None,
+    };
     let req = request(vec![Arc::new(Message::new(
         Role::Tool,
         vec![Block::ToolResult(t1), Block::ToolResult(t2)],
@@ -463,8 +492,12 @@ fn user_image_emits_image_url_data_block() {
 #[test]
 fn text_only_tool_result_keeps_string_content() {
     let p = provider();
-    let tr =
-        ToolResult { id: "c1".into(), content: vec![Block::text("echoed: ping")], is_error: false };
+    let tr = ToolResult {
+        id: "c1".into(),
+        content: vec![Block::text("echoed: ping")],
+        is_error: false,
+        error_kind: None,
+    };
     let req = request(vec![Arc::new(Message::new(Role::Tool, vec![Block::ToolResult(tr)]))]);
     let wire = p.build_wire(&req).unwrap();
     let v = serde_json::to_value(&wire).unwrap();
@@ -481,6 +514,7 @@ fn json_tool_result_is_sent_as_its_json_text() {
             value: serde_json::json!({"sum": 5}),
         })],
         is_error: false,
+        error_kind: None,
     };
     let req = request(vec![Arc::new(Message::new(Role::Tool, vec![Block::ToolResult(tr)]))]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
@@ -500,6 +534,7 @@ fn multimodal_tool_result_emits_array_content() {
             })),
         ],
         is_error: false,
+        error_kind: None,
     };
     let req = request(vec![Arc::new(Message::new(Role::Tool, vec![Block::ToolResult(tr)]))]);
     let wire = p.build_wire(&req).unwrap();
@@ -846,6 +881,7 @@ fn every_role_maps_to_its_wire_role() {
             id: "c1".into(),
             content: vec![Block::text("ok")],
             is_error: false,
+            error_kind: None,
         }])),
     ]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
@@ -898,7 +934,12 @@ fn unknown_block_is_unsupported() {
 #[test]
 fn non_media_tool_result_block_is_unsupported() {
     let nested = ToolUse { id: "x".into(), name: "y".into(), input: json!({}) };
-    let tr = ToolResult { id: "c1".into(), content: vec![Block::ToolUse(nested)], is_error: false };
+    let tr = ToolResult {
+        id: "c1".into(),
+        content: vec![Block::ToolUse(nested)],
+        is_error: false,
+        error_kind: None,
+    };
     assert_unsupported(
         vec![message(Role::Tool, vec![Block::ToolResult(tr)])],
         "`tool_use` block in a tool result message",
@@ -1047,6 +1088,7 @@ fn error_tool_result_is_prefixed_once() {
         id: "c1".into(),
         content: vec![Block::text("boom"), Block::text("!")],
         is_error: true,
+        error_kind: None,
     };
     let req = request(vec![message(Role::Tool, vec![Block::ToolResult(tr)])]);
     let v = serde_json::to_value(provider().build_wire(&req).unwrap()).unwrap();
@@ -1065,6 +1107,7 @@ fn error_tool_result_with_image_gets_a_leading_error_part() {
             })),
         ],
         is_error: true,
+        error_kind: None,
     };
     let req = request(vec![message(Role::Tool, vec![Block::ToolResult(tr)])]);
     let v =
@@ -1413,7 +1456,7 @@ fn an_image_in_a_tool_result_is_not_sent_in_a_tool_message() {
         Image::new(Source::Inline { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() });
     for is_error in [false, true] {
         let content = vec![Block::text("see"), Block::Image(image.clone())];
-        let result = ToolResult { id: "c1".into(), content, is_error };
+        let result = ToolResult { id: "c1".into(), content, is_error, error_kind: None };
         let messages = || vec![message(Role::Tool, vec![Block::ToolResult(result.clone())])];
         assert_unsupported(messages(), "harness_middleware::LowerBlocks");
         assert_unsupported(messages(), "OpenAIBuilder::tool_result_images");
@@ -1599,7 +1642,8 @@ fn media_the_api_cannot_read_is_unsupported() {
     }
     let pdf = || Block::from(Document::new(Source::inline("application/pdf", b"pdf")));
     assert_unsupported(vec![message(Role::Assistant, vec![pdf()])], "in a assistant message");
-    let result = ToolResult { id: "c1".into(), content: vec![pdf()], is_error: false };
+    let result =
+        ToolResult { id: "c1".into(), content: vec![pdf()], is_error: false, error_kind: None };
     let req = request(vec![Arc::new(Message::tool_results(vec![result]))]);
     let error = provider_with_tool_result_images().build_wire(&req).unwrap_err();
     assert!(error.message.contains("`attached_document` block in a tool result"), "{error}");

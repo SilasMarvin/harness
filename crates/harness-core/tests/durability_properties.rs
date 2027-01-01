@@ -39,6 +39,7 @@ use harness_core::Role;
 use harness_core::Session;
 use harness_core::StopReason;
 use harness_core::ToolError;
+use harness_core::ToolErrorKind;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolValue;
@@ -471,7 +472,7 @@ fn check_pairing(
 /// Each tool result reads as its tool returns it, or is an error result that the runtime wrote:
 /// `cancelled` in the batch ending at `cancelled_at` (the dispatch a cancel stopped),
 /// `unknown outcome` where a shutdown stopped a dispatch or in a resume's repair, or a journal
-/// error when the journal failed.
+/// error when the journal failed. Only the first two have a kind.
 fn check_results(
     messages: &[Arc<Message>],
     cancelled_at: Option<usize>,
@@ -487,6 +488,11 @@ fn check_results(
         for result in results_of(message) {
             let tool_use = uses.iter().find(|call| call.id == result.id).expect("paired result");
             let text = render_text(&result.content);
+            let kind = match (text.as_str(), result.is_error) {
+                ("cancelled", true) => Some(ToolErrorKind::Cancelled),
+                (common::UNKNOWN_OUTCOME, true) => Some(ToolErrorKind::UnknownOutcome),
+                _ => None,
+            };
             let ok = match (text.as_str(), result.is_error) {
                 ("cancelled", true) => {
                     cancelled_batch.as_ref().is_some_and(|range| range.contains(&i))
@@ -505,10 +511,10 @@ fn check_results(
                     (t, is_error) == expected
                 }
             };
-            if !ok {
+            if !ok || result.error_kind != kind {
                 return Err(format!(
-                    "message {i}: result {:?} ({text:?}, is_error {}) of `{}`",
-                    result.id, result.is_error, tool_use.name
+                    "message {i}: result {:?} ({text:?}, is_error {}, {:?}) of `{}`",
+                    result.id, result.is_error, result.error_kind, tool_use.name
                 ));
             }
         }
@@ -559,7 +565,8 @@ fn repair(history: &[Arc<Message>]) -> Option<Message> {
         .into_iter()
         .map(|u| {
             let text: harness_core::Block = Block::text(common::UNKNOWN_OUTCOME);
-            ToolResult { id: u.id.clone(), content: vec![text], is_error: true }
+            let error_kind = Some(ToolErrorKind::UnknownOutcome);
+            ToolResult { id: u.id.clone(), content: vec![text], is_error: true, error_kind }
         })
         .collect();
     Some(Message::tool_results(results))

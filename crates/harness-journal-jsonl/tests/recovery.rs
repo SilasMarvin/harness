@@ -294,8 +294,12 @@ async fn a_torn_interrupt_leaves_the_agent_as_it_was_before_it() {
     let agent = AgentId::new();
     let tool_use = ToolUse { id: "a".into(), name: "echo".into(), input: json!({}) };
     let asked = Message::new(harness_core::Role::Assistant, vec![Block::ToolUse(tool_use)]);
-    let cancelled =
-        ToolResult { id: "a".into(), content: text_content("cancelled"), is_error: true };
+    let cancelled = ToolResult {
+        id: "a".into(),
+        content: text_content("cancelled"),
+        is_error: true,
+        error_kind: None,
+    };
     let start = {
         let journal = JsonlJournal::open(&path).await.unwrap();
         let go = message(agent, Message::user("go"), None);

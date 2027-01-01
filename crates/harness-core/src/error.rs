@@ -6,6 +6,8 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::id::AgentId;
+use crate::open_name;
+use crate::open_name::OpenName;
 use crate::provider::ProviderError;
 use crate::provider::ProviderErrorKind;
 use crate::provider::StopReason;
@@ -333,13 +335,50 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// How a tool call failed: the tool failed, and says so to the model, or the call was cancelled.
 #[derive(Clone, Debug)]
 pub enum ToolError {
-    /// The tool failed. The model sees this value as the call's error result, and a program that
-    /// made the call receives it as the error's `value`.
-    Failed(ToolValue),
+    /// The tool failed.
+    Failed {
+        /// What the model sees as the call's error result, and a program that made the call
+        /// receives as the error's `value`.
+        value: Box<ToolValue>,
+        /// Why, if it is worth telling apart; see [`of_kind`](Self::of_kind).
+        kind: Option<ToolErrorKind>,
+    },
     /// The call was cancelled before it finished. If its agent was cancelled or the harness shut
     /// down, the call gets the result the cancel writes; otherwise the model sees what cancelled
     /// it.
     Cancelled(CancelCause),
+}
+
+/// Why a tool call has an error for its result, in [`ToolResult::error_kind`]. Serializes as its
+/// name in snake case; an [`Other`](Self::Other) holding another variant's name, such as
+/// `cancelled`, serializes as `{"other": "cancelled"}`, so every value reads back as itself.
+///
+/// [`ToolResult::error_kind`]: crate::ToolResult::error_kind
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolErrorKind {
+    /// The call was stopped, or never started, because its agent was cancelled or interrupted or
+    /// its policy left it. One that had started may have taken effect.
+    Cancelled,
+    /// The process stopped while the call was open, and it may or may not have taken effect.
+    UnknownOutcome,
+    /// The agent has no tool of that name.
+    UnknownTool,
+    /// The tool does not accept the input, and did nothing.
+    InvalidInput,
+    /// A reason of the application's own, or one this build does not know.
+    #[serde(
+        untagged,
+        serialize_with = "open_name::serialize::<ToolErrorKind, _>",
+        deserialize_with = "open_name::deserialize"
+    )]
+    Other(String),
+}
+
+impl OpenName for ToolErrorKind {
+    fn is_other(&self) -> bool {
+        matches!(self, ToolErrorKind::Other(_))
+    }
 }
 
 /// What stopped an agent or a tool call: a cancel, its parent finishing, or a shutdown. An agent
@@ -362,14 +401,28 @@ impl ToolError {
     /// A failure the model sees as `text`, such as an error's message. Convert a harness
     /// [`Error`](enum@Error) with `?` instead, which keeps a cancellation a cancellation.
     pub fn message(text: impl std::fmt::Display) -> Self {
-        ToolError::Failed(ToolValue::text(text.to_string()))
+        Self::failed(ToolValue::text(text.to_string()))
+    }
+
+    /// A failure the model sees as `value`.
+    pub fn failed(value: ToolValue) -> Self {
+        ToolError::Failed { value: Box::new(value), kind: None }
+    }
+
+    /// This failure, with `kind` for a program to read. A [`Cancelled`](Self::Cancelled) stays as
+    /// it is.
+    pub fn of_kind(self, kind: ToolErrorKind) -> Self {
+        match self {
+            ToolError::Failed { value, .. } => ToolError::Failed { value, kind: Some(kind) },
+            cancelled @ ToolError::Cancelled(_) => cancelled,
+        }
     }
 }
 
 impl std::fmt::Display for ToolError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ToolError::Failed(value) => value.fmt(f),
+            ToolError::Failed { value, .. } => value.fmt(f),
             ToolError::Cancelled(cause) => Error::from(*cause).fmt(f),
         }
     }
@@ -439,7 +492,7 @@ mod tests {
     #[test]
     fn a_recipients_cancel_fails_a_tool_call_rather_than_cancelling_it() {
         let error = ToolError::from(Error::ErrorReply(Arc::new(Error::Cancelled)));
-        assert!(matches!(error, ToolError::Failed(_)), "{error:?}");
+        assert!(matches!(error, ToolError::Failed { .. }), "{error:?}");
         assert_eq!(error.to_string(), "the recipient replied with an error: cancelled");
     }
 }

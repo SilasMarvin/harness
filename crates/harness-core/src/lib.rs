@@ -39,7 +39,7 @@
 //!
 //! - Running agents: [`Harness`], [`Agent`], [`SpawnBuilder`], [`AgentHandle`], [`Lifetime`].
 //! - Writing a policy: [`Policy`], [`Session`], [`Outcome`], [`Cx`].
-//! - Tools: [`Tool`], [`DynTool`], [`ToolValue`], [`ToolError`].
+//! - Tools: [`Tool`], [`DynTool`], [`ToolValue`], [`ToolError`], [`ToolErrorKind`].
 //! - Middleware: the [`middleware`] module, with [`Middleware`](middleware::Middleware),
 //!   [`Next`](middleware::Next), and the four operations and their requests.
 //! - Messaging: [`Endpoint`], [`InboxReservation`], [`Delivery`].
@@ -175,6 +175,7 @@ mod journal;
 mod lineage;
 mod mailbox;
 pub mod middleware;
+mod open_name;
 mod policy;
 mod provider;
 mod router;
@@ -214,6 +215,7 @@ pub use error::ErrorKind;
 pub use error::Limit;
 pub use error::Result;
 pub use error::ToolError;
+pub use error::ToolErrorKind;
 pub use executor::Executor;
 pub use executor::TokioExecutor;
 pub use harness::Harness;

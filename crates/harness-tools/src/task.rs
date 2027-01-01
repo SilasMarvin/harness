@@ -201,7 +201,6 @@ mod tests {
     use harness_core::Policy;
     use harness_core::Session;
     use harness_core::Thinking;
-    use harness_core::ToolValue;
     use harness_core::middleware::Middleware;
     use harness_core::middleware::ModelCall;
     use harness_core::middleware::ModelCallReq;
@@ -460,8 +459,8 @@ mod tests {
     /// The JSON a failed call shows the model.
     fn failure(error: ToolError) -> serde_json::Value {
         match error {
-            ToolError::Failed(ToolValue::Json(value)) => value,
-            error => panic!("expected a JSON failure, got {error:?}"),
+            ToolError::Failed { value, .. } => value.to_json(),
+            error => panic!("expected a failure, got {error:?}"),
         }
     }
 
@@ -723,6 +722,7 @@ mod tests {
                 id: "t1".into(),
                 content: text_content("earlier reply"),
                 is_error: false,
+                error_kind: None,
             };
             let call =
                 ToolUse { id: "t1".into(), name: "task".into(), input: json!({"prompt": "q"}) };

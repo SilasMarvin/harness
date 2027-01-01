@@ -112,8 +112,12 @@ async fn refusal(messages: &[Message]) -> ProviderErrorKind {
 }
 
 fn results(call: &Message, content: Content, is_error: bool) -> Message {
-    let result =
-        |call: &&ToolUse| ToolResult { id: call.id.clone(), content: content.clone(), is_error };
+    let result = |call: &&ToolUse| ToolResult {
+        id: call.id.clone(),
+        content: content.clone(),
+        is_error,
+        error_kind: None,
+    };
     Message::tool_results(call.tool_uses().iter().map(result).collect())
 }
 

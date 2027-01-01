@@ -388,9 +388,7 @@ mod tests {
 
     fn kind(result: Result<String, ToolError>) -> String {
         match result.unwrap_err() {
-            ToolError::Failed(harness_core::ToolValue::Json(value)) => {
-                value["kind"].as_str().unwrap().into()
-            }
+            ToolError::Failed { value, .. } => value.to_json()["kind"].as_str().unwrap().into(),
             other => panic!("{other:?}"),
         }
     }

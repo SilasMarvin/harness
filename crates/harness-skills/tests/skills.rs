@@ -193,11 +193,13 @@ async fn reader_returns_exact_bodies_and_rejects_unknown_or_invalid_arguments() 
         [json!({}), json!({"name": 42}), json!({"name": "review", "extra": true}), json!("review")]
     {
         let error = reader.invoke(invalid, cx.clone()).await.unwrap_err();
-        assert!(matches!(error, ToolError::Failed(_)), "{error:?}");
+        assert!(matches!(error, ToolError::Failed { .. }), "{error:?}");
         assert!(error.to_string().starts_with("invalid arguments:"), "{error}");
     }
     let error = reader.invoke(json!({"name": "Review"}), cx).await.unwrap_err();
-    assert!(matches!(&error, ToolError::Failed(_)) && error.to_string() == "unknown skill: Review");
+    assert!(
+        matches!(&error, ToolError::Failed { .. }) && error.to_string() == "unknown skill: Review"
+    );
     harness.shutdown().await;
 }
 

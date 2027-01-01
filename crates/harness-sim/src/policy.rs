@@ -408,7 +408,8 @@ impl Moves {
             Move::AppendReply(reply) => self.append_reply(session, reply).await?,
             Move::PushOrphanResult => {
                 let content = text_content("orphan");
-                let result = ToolResult { id: "orphan".into(), content, is_error: false };
+                let result =
+                    ToolResult { id: "orphan".into(), content, is_error: false, error_kind: None };
                 self.push_refused(session, Message::tool_results(vec![result])).await;
             }
             Move::PushEmptyResults => {

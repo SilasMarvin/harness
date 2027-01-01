@@ -308,7 +308,7 @@ fn encode(
             let message = truncated(format_args!("{error}"), cap.min(diagnostics));
             // A failure's value goes with its message when the bridge has room for both.
             let value = match &error {
-                ToolError::Failed(value) => value.to_json(),
+                ToolError::Failed { value, .. } => value.to_json(),
                 ToolError::Cancelled(_) => Value::Null,
             };
             let room = cap.saturating_sub(message.len() * 6 + 64);

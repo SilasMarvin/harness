@@ -132,8 +132,12 @@ async fn last(provider: &impl Provider, messages: Vec<Message>) -> ProviderEvent
 async fn a_conversation_moves_to_gemini_only_at_a_user_message() {
     let apis = Apis::start().await;
     let call = ToolUse { id: "toolu_1".into(), name: "look".into(), input: serde_json::json!({}) };
-    let result =
-        ToolResult { id: "toolu_1".into(), content: vec![Block::text("2")], is_error: false };
+    let result = ToolResult {
+        id: "toolu_1".into(),
+        content: vec![Block::text("2")],
+        is_error: false,
+        error_kind: None,
+    };
     let mut messages = vec![
         Message::user("look"),
         Message::new(Role::Assistant, vec![call.into()]),

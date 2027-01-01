@@ -9,6 +9,8 @@ use serde_json::Map;
 use serde_json::Value;
 
 use crate::content::Message;
+use crate::open_name;
+use crate::open_name::OpenName;
 
 /// Why the model stopped generating. Serializes as the string [`as_str`](Self::as_str) returns,
 /// except that an [`Other`](Self::Other) holding another variant's name, such as `end_turn`,
@@ -36,40 +38,17 @@ pub enum StopReason {
     /// streamed until then. Providers never report it.
     Interrupted,
     /// A stop reason this crate has no variant for, verbatim from the provider.
-    #[serde(untagged, with = "other_stop")]
+    #[serde(
+        untagged,
+        serialize_with = "open_name::serialize::<StopReason, _>",
+        deserialize_with = "open_name::deserialize"
+    )]
     Other(String),
 }
 
-/// [`StopReason::Other`] as its string, or as `{"other": string}` when the string alone would read
-/// back as another variant.
-mod other_stop {
-    use serde::Deserialize;
-    use serde::Deserializer;
-    use serde::Serialize;
-    use serde::Serializer;
-    use serde::de::IntoDeserializer;
-    use serde::de::value::Error;
-
-    use super::StopReason;
-
-    #[derive(Serialize, Deserialize)]
-    #[serde(untagged)]
-    enum Wire<S> {
-        Plain(S),
-        Marked { other: S },
-    }
-
-    pub(super) fn serialize<S: Serializer>(stop: &str, ser: S) -> Result<S::Ok, S::Error> {
-        let plain: Result<_, Error> = StopReason::deserialize(stop.into_deserializer());
-        match plain {
-            Ok(StopReason::Other(_)) => Wire::Plain(stop),
-            _ => Wire::Marked { other: stop },
-        }
-        .serialize(ser)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<String, D::Error> {
-        Wire::deserialize(de).map(|(Wire::Plain(stop) | Wire::Marked { other: stop })| stop)
+impl OpenName for StopReason {
+    fn is_other(&self) -> bool {
+        matches!(self, StopReason::Other(_))
     }
 }
 

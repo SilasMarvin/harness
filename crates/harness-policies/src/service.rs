@@ -11,6 +11,7 @@ use harness_core::Message;
 use harness_core::Policy;
 use harness_core::Result;
 use harness_core::Session;
+use harness_core::ToolErrorKind;
 use harness_core::ToolResult;
 use harness_core::text_content;
 
@@ -206,6 +207,7 @@ impl Service {
                 id: call.id,
                 content: text_content("cancelled"),
                 is_error: true,
+                error_kind: Some(ToolErrorKind::Cancelled),
             });
             let cancelled: Vec<ToolResult> = open_calls.collect();
             if !cancelled.is_empty() {

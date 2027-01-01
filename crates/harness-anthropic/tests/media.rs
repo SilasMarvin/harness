@@ -135,7 +135,7 @@ impl Tool for Read {
     }
     async fn call(&self, _: Empty, _: Cx) -> Result<ToolValue, ToolError> {
         let parts = ToolValue::Parts(self.media.clone().map(Part::Block).into());
-        if self.fails { Err(ToolError::Failed(parts)) } else { Ok(parts) }
+        if self.fails { Err(ToolError::failed(parts)) } else { Ok(parts) }
     }
 }
 

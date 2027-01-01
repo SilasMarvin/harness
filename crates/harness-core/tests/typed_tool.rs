@@ -127,7 +127,7 @@ async fn arguments_that_do_not_deserialize_fail_before_the_tool_runs() {
     let tool = SearchTool::default();
     let input = json!({"query": 1, "filter": {"language": "rust"}});
     let error = tool.invoke(input, Cx::for_test(&harness)).await.unwrap_err();
-    assert!(matches!(&error, ToolError::Failed(_)), "{error:?}");
+    assert!(matches!(&error, ToolError::Failed { .. }), "{error:?}");
     assert!(error.to_string().starts_with("invalid arguments: "), "{error}");
     assert!(!tool.ran.load(Ordering::SeqCst));
 
@@ -287,7 +287,7 @@ impl Tool for Shows {
             media_type: "image/png".into(),
             data: "iVBORw0KGgo=".into(),
         });
-        Err(ToolError::Failed(ToolValue::Parts(vec![Part::text("it broke"), image.into()])))
+        Err(ToolError::failed(ToolValue::Parts(vec![Part::text("it broke"), image.into()])))
     }
 }
 
@@ -391,7 +391,7 @@ fn runtime_errors_stop_a_call_only_when_it_was_cancelled_or_shut_down() {
         ToolError::Cancelled(CancelCause::ShutDown)
     ));
     let journal = ToolError::from(Error::Journal("disk full".into()));
-    assert!(matches!(&journal, ToolError::Failed(_)), "{journal:?}");
+    assert!(matches!(&journal, ToolError::Failed { .. }), "{journal:?}");
     assert!(journal.to_string().contains("disk full"));
 }
 
@@ -536,6 +536,7 @@ async fn an_empty_input_is_an_object_without_fields() {
 #[test]
 fn any_error_becomes_a_failure_showing_its_message() {
     let error = "rust".parse::<u32>().map_err(ToolError::message).unwrap_err();
-    assert!(matches!(&error, ToolError::Failed(ToolValue::Json(Value::String(_)))), "{error:?}");
+    let ToolError::Failed { value, .. } = &error else { panic!("{error:?}") };
+    assert!(matches!(**value, ToolValue::Json(Value::String(_))), "{error:?}");
     assert_eq!(error.to_string(), "invalid digit found in string");
 }

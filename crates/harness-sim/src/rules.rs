@@ -58,8 +58,12 @@ fn is_good(history: &[Arc<Message>]) -> bool {
     let open = open_calls(history);
     let mut answered = history.to_vec();
     if !open.is_empty() {
-        let result =
-            |id: &&str| ToolResult { id: (*id).into(), content: Vec::new(), is_error: false };
+        let result = |id: &&str| ToolResult {
+            id: (*id).into(),
+            content: Vec::new(),
+            is_error: false,
+            error_kind: None,
+        };
         let results = open.iter().map(|id| Block::from(result(id))).collect();
         answered.push(Arc::new(Message::new(Role::Tool, results)));
     }
@@ -139,7 +143,7 @@ mod tests {
         });
         let results = results.iter().map(|id| {
             let (id, content) = (id.to_string(), text_content("ok"));
-            Block::from(ToolResult { id, content, is_error: false })
+            Block::from(ToolResult { id, content, is_error: false, error_kind: None })
         });
         Arc::new(Message::new(role, calls.chain(results).collect()))
     }

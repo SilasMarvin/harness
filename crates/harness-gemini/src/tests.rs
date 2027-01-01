@@ -22,6 +22,7 @@ use harness_core::Source;
 use harness_core::StopReason;
 use harness_core::Thinking;
 use harness_core::ToolChoice;
+use harness_core::ToolErrorKind;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolUse;
@@ -75,7 +76,7 @@ fn call(id: &str, name: &str) -> Block {
 }
 
 fn result(id: &str, content: Content, is_error: bool) -> Message {
-    Message::tool_results(vec![ToolResult { id: id.into(), content, is_error }])
+    Message::tool_results(vec![ToolResult { id: id.into(), content, is_error, error_kind: None }])
 }
 
 fn thought(api: Option<&str>) -> Block {
@@ -89,6 +90,20 @@ fn text(text: &str) -> Value {
 
 fn user(said: &str) -> Value {
     json!({"type": "user_input", "content": [text(said)]})
+}
+
+#[test]
+fn the_kind_of_a_failed_call_is_not_sent() {
+    let sent = |error_kind| {
+        let content = vec![Block::text("boom")];
+        let result = ToolResult { id: "c1".into(), content, is_error: true, error_kind };
+        let call = assistant(vec![call("c1", "echo")]);
+        input(vec![call, Message::tool_results(vec![result])]).to_string()
+    };
+    let plain = sent(None);
+    for kind in [ToolErrorKind::Cancelled, ToolErrorKind::Other("declined".into())] {
+        assert_eq!(sent(Some(kind)), plain);
+    }
 }
 
 #[test]

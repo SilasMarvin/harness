@@ -61,10 +61,12 @@ use crate::attempt::Replied;
 use crate::content::Content;
 use crate::content::Message;
 use crate::content::Role;
+use crate::content::text_content;
 use crate::depth::checked_content;
 use crate::error::Error;
 use crate::error::ErrorKind;
 use crate::error::Result;
+use crate::error::ToolErrorKind;
 use crate::event::AgentSpawned;
 use crate::event::DeliveryDropped;
 use crate::event::DropReason;
@@ -241,7 +243,18 @@ struct ModelCallRun {
 }
 
 /// What a tool call returned: its content, and whether it is an error.
-type Answer = (Content, bool);
+#[derive(Clone)]
+pub(crate) struct Answer {
+    pub(crate) content: Content,
+    pub(crate) is_error: bool,
+    pub(crate) error_kind: Option<ToolErrorKind>,
+}
+
+impl Answer {
+    fn error(text: impl Into<String>, error_kind: Option<ToolErrorKind>) -> Self {
+        Self { content: text_content(text), is_error: true, error_kind }
+    }
+}
 
 struct Inner {
     me: Weak<Driver>,

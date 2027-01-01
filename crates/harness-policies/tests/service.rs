@@ -258,6 +258,7 @@ async fn a_service_resumed_mid_tool_finishes_its_seed_and_serves_past_it_if_that
             id: "c1".into(),
             content: text("interrupted"),
             is_error: true,
+            error_kind: None,
         }])),
     ];
     let provider = Arc::new(ScriptedProvider::new(vec![Step::text("seed answered")]));

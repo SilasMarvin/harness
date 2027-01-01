@@ -4,6 +4,7 @@ use std::fmt::Display;
 use std::path::PathBuf;
 
 use harness_core::ToolError;
+use harness_core::ToolErrorKind;
 use harness_core::ToolValue;
 use serde_json::Value;
 
@@ -32,12 +33,12 @@ pub enum BuildError {
 /// A structured failure the model can branch on by its `kind`, such as
 /// `{"kind":"file_not_found","path":"/tmp/x"}`.
 pub(crate) fn failed(value: Value) -> ToolError {
-    ToolError::Failed(ToolValue::Json(value))
+    ToolError::failed(ToolValue::Json(value))
 }
 
 /// A call whose input the tool does not accept.
 pub(crate) fn invalid_arguments(message: impl Display) -> ToolError {
-    ToolError::message(format!("invalid arguments: {message}"))
+    ToolError::message(format!("invalid arguments: {message}")).of_kind(ToolErrorKind::InvalidInput)
 }
 
 /// A call the tool could not carry out.

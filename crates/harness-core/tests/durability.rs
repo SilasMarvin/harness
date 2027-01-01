@@ -895,7 +895,12 @@ fn tool_uses(ids: &[&str]) -> Message {
 fn answered(ids: &[&str]) -> Message {
     let results = ids
         .iter()
-        .map(|id| ToolResult { id: (*id).into(), content: Vec::new(), is_error: false })
+        .map(|id| ToolResult {
+            id: (*id).into(),
+            content: Vec::new(),
+            is_error: false,
+            error_kind: None,
+        })
         .collect();
     Message::tool_results(results)
 }
@@ -1624,7 +1629,12 @@ async fn a_call_recovers_no_sub_agent_of_an_earlier_call_with_its_id() {
 #[tokio::test]
 async fn a_call_recovers_its_sub_agents_of_every_run() {
     let journal = Arc::new(MemoryJournal::new());
-    let result = ToolResult { id: "a".into(), content: text_content("ok"), is_error: false };
+    let result = ToolResult {
+        id: "a".into(),
+        content: text_content("ok"),
+        is_error: false,
+        error_kind: None,
+    };
     let answered = vec![Message::user("go"), calls(&[("a", "delegate")])];
     let parent = crashed_run(&journal, answered).await;
     let spawned = |agent: AgentId, lineage: &Lineage, resumed| {

@@ -365,11 +365,13 @@ async fn recent_suffix_extends_over_parallel_tool_results_and_preserves_all_syst
             id: "a".into(),
             content: text_content("one"),
             is_error: false,
+            error_kind: None,
         }])),
         Arc::new(Message::tool_results(vec![ToolResult {
             id: "b".into(),
             content: text_content("two"),
             is_error: false,
+            error_kind: None,
         }])),
     ]);
     let handle = h
@@ -718,8 +720,10 @@ async fn aged_images_and_nested_tool_images_are_omitted_but_recent_native_images
                     id: "nested".into(),
                     is_error: false,
                     content: vec![image()],
+                    error_kind: None,
                 }),
             ],
+            error_kind: None,
         }])),
         Arc::new(Message::system("later system")),
         Arc::new(Message::new(

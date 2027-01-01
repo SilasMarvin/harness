@@ -62,7 +62,8 @@ impl LowerBlocks {
             let lowered = (self.lower)(block).or_else(|| match block {
                 Block::ToolResult(result) => self.content(&result.content).map(|content| {
                     let (id, is_error) = (result.id.clone(), result.is_error);
-                    vec![Block::ToolResult(ToolResult { id, content, is_error })]
+                    let error_kind = result.error_kind.clone();
+                    vec![Block::ToolResult(ToolResult { id, content, is_error, error_kind })]
                 }),
                 Block::Text(_)
                 | Block::Image(_)

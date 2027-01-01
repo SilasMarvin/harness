@@ -259,6 +259,7 @@ use harness_core::Image;
 use harness_core::Part;
 use harness_core::Tool;
 use harness_core::ToolError;
+use harness_core::ToolErrorKind;
 use harness_core::ToolOutput;
 use harness_core::ToolSet;
 use harness_core::ToolValue;
@@ -428,6 +429,7 @@ impl Tool for CodeTool {
                         "invalid arguments: `timeout_ms` is not an integer from 1 to {}",
                         max.as_millis()
                     ))
+                    .of_kind(ToolErrorKind::InvalidInput)
                 })?,
         };
         self.vm.run(&input.source, &self.names, &self.tools, cx, timeout).await.map(CodeOutput)

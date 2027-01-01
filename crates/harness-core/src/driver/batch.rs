@@ -22,9 +22,9 @@ use crate::content::Message;
 use crate::content::Role;
 use crate::content::ToolResult;
 use crate::content::ToolUse;
-use crate::content::text_content;
 use crate::content::without_bound_thinking;
 use crate::error::Error;
+use crate::error::ToolErrorKind;
 use crate::event::AgentFinished;
 use crate::event::AgentInterrupted;
 use crate::event::ContextCheckpoint;
@@ -46,6 +46,10 @@ use crate::subscription::Event;
 /// unanswered. Either way the call may have run.
 const UNKNOWN_OUTCOME: &str =
     "unknown outcome: the process stopped while this call ran; it may or may not have taken effect";
+
+fn unknown_outcome() -> Answer {
+    Answer::error(UNKNOWN_OUTCOME, Some(ToolErrorKind::UnknownOutcome))
+}
 
 /// What a request brings to be written.
 pub(crate) enum Body {
@@ -236,12 +240,13 @@ impl Inner {
             }
             Source::Cancelled => {
                 for call in results {
-                    self.append_result(*call, (text_content("cancelled"), true), batch)?;
+                    let answer = Answer::error("cancelled", Some(ToolErrorKind::Cancelled));
+                    self.append_result(*call, answer, batch)?;
                 }
             }
             Source::Unknown => {
                 for call in results {
-                    self.append_result(*call, (text_content(UNKNOWN_OUTCOME), true), batch)?;
+                    self.append_result(*call, unknown_outcome(), batch)?;
                 }
             }
             Source::Recovered | Source::Agent => return Err(Missing("a message")),
@@ -306,12 +311,17 @@ impl Inner {
     fn append_result(
         &mut self,
         call: CallId,
-        (content, is_error): Answer,
+        Answer { content, is_error, error_kind }: Answer,
         batch: &mut Batch,
     ) -> Result<(), Missing> {
         let agent = self.id;
         let ToolUse { id, name, .. } = self.tool_use(call).ok_or(Missing("a tool use"))?.clone();
-        let result = ToolResult { id: id.clone(), content: content.clone(), is_error };
+        let result = ToolResult {
+            id: id.clone(),
+            content: content.clone(),
+            is_error,
+            error_kind: error_kind.clone(),
+        };
         let message = Arc::new(Message::tool_results(vec![result]));
         let appended = message.clone();
         batch.add(MessageAppended {
@@ -323,7 +333,15 @@ impl Inner {
         });
         self.changes.push(Change::Append(message, None));
         let origin = ToolCallOrigin::Model;
-        batch.add(ToolCallCompleted { agent, tool_use: id, name, content, is_error, origin });
+        batch.add(ToolCallCompleted {
+            agent,
+            tool_use: id,
+            name,
+            content,
+            is_error,
+            error_kind,
+            origin,
+        });
         Ok(())
     }
 
@@ -332,10 +350,9 @@ impl Inner {
         for call in calls {
             // Without one its tool recovered nothing.
             let answer = self.recovered.remove(call);
-            let (content, is_error) =
-                answer.unwrap_or_else(|| (text_content(UNKNOWN_OUTCOME), true));
+            let Answer { content, is_error, error_kind } = answer.unwrap_or_else(unknown_outcome);
             let id = self.name(*call)?;
-            results.push(ToolResult { id, content, is_error });
+            results.push(ToolResult { id, content, is_error, error_kind });
         }
         let message = Arc::new(Message::tool_results(results));
         let appended = message.clone();

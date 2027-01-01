@@ -34,6 +34,7 @@ use crate::error::CancelCause;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
+use crate::error::ToolErrorKind;
 use crate::event::Custom;
 use crate::event::CustomEvent;
 use crate::event::ToolCallCompleted;
@@ -578,7 +579,8 @@ impl Cx {
             dismantle(input);
             return Err(ToolError::message(format!(
                 "invalid arguments: they nest more than {MAX_DEPTH} levels deep"
-            )));
+            ))
+            .of_kind(ToolErrorKind::InvalidInput));
         }
         let driver = &self.inner.driver;
         let Ok(_held) = driver.hold(self.scope) else { return Err(Error::Cancelled.into()) };
@@ -611,6 +613,7 @@ impl Cx {
                 name: name.to_string(),
                 content: text_content("cancelled"),
                 is_error: true,
+                error_kind: Some(ToolErrorKind::Cancelled),
                 origin,
             }),
         };
@@ -711,7 +714,11 @@ struct InvokeCompletion {
 impl InvokeCompletion {
     fn finish(&mut self, result: &Result<ToolValue, ToolError>) {
         let Some(mut event) = self.event.take() else { return };
-        (event.content, event.is_error) = answer(result.clone());
+        let answer = answer(result.clone());
+        (event.content, event.is_error) = (answer.content, answer.is_error);
+        if !matches!(result, Err(ToolError::Cancelled(_))) {
+            event.error_kind = answer.error_kind;
+        }
         self.driver.publish(event);
     }
 }

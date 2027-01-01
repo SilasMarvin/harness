@@ -61,7 +61,8 @@ fn finished(agent: AgentId, error: Option<&str>) -> Arc<Event> {
 /// Batches of events for three agents, appended one batch per `append` call.
 fn batches([a, b, c]: [AgentId; 3]) -> Vec<Vec<Arc<Event>>> {
     let tool_use = ToolUse { id: "t1".into(), name: "read".into(), input: json!({"path": "ä"}) };
-    let tool_result = ToolResult { id: "t1".into(), content: Vec::new(), is_error: false };
+    let tool_result =
+        ToolResult { id: "t1".into(), content: Vec::new(), is_error: false, error_kind: None };
     vec![
         vec![spawned(a, Lineage::root())],
         vec![spawned(b, Lineage::root().child(a)), appended(a, Message::user("héllo — 日本語 🦀"))],

@@ -36,7 +36,6 @@ use crate::after::After;
 use crate::content::Message;
 use crate::content::Role;
 use crate::content::ToolUse;
-use crate::content::text_content;
 use crate::cx::Cx;
 use crate::depth::MAX_DEPTH;
 use crate::depth::dismantle_tool_value;
@@ -477,7 +476,7 @@ impl RecoveryGuard {
         let answer = match recovered {
             Ok(None | Some(Err(ToolError::Cancelled(_)))) => return,
             Ok(Some(result)) => answer(checked_value(result)),
-            Err(panic) => (text_content(format!("tool panicked while recovering: {panic}")), true),
+            Err(panic) => Answer::error(format!("tool panicked while recovering: {panic}"), None),
         };
         self.driver.with(|inner, _| inner.recovered.insert(self.call, answer));
     }
@@ -493,7 +492,9 @@ impl Drop for RecoveryGuard {
 pub(crate) fn checked_value(result: Result<ToolValue, ToolError>) -> Result<ToolValue, ToolError> {
     let (value, refused) = match result {
         Ok(value) if !tool_value_fits(&value, MAX_DEPTH) => (value, "result"),
-        Err(ToolError::Failed(value)) if !tool_value_fits(&value, MAX_DEPTH) => (value, "error"),
+        Err(ToolError::Failed { value, .. }) if !tool_value_fits(&value, MAX_DEPTH) => {
+            (*value, "error")
+        }
         result => return result,
     };
     dismantle_tool_value(value);
@@ -503,8 +504,11 @@ pub(crate) fn checked_value(result: Result<ToolValue, ToolError>) -> Result<Tool
 /// `result` as a tool result holds it.
 pub(crate) fn answer(result: Result<ToolValue, ToolError>) -> Answer {
     match result {
-        Ok(value) => (value.into_content(), false),
-        Err(ToolError::Failed(value)) => (value.into_content(), true),
-        Err(error @ ToolError::Cancelled(_)) => (text_content(error.to_string()), true),
+        Ok(value) => Answer { content: value.into_content(), is_error: false, error_kind: None },
+        Err(ToolError::Failed { value, kind }) => {
+            Answer { content: value.into_content(), is_error: true, error_kind: kind }
+        }
+        // What the tool heard of another agent: a call that is stopped itself has no answer.
+        Err(error @ ToolError::Cancelled(_)) => Answer::error(error.to_string(), None),
     }
 }
