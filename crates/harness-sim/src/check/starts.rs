@@ -399,7 +399,14 @@ impl Checker<'_> {
                     && life.started_by.is_some_and(|(at, how)| at < from && how == "returned")
                     && life.finish.is_none_or(|finish| finish > i)
             };
-            let most = asked.iter().filter(may_live).count();
+            // One that `Cx::call_agent` starts is seen to be asked for only after this.
+            let runs = self.between(0, i).filter(|(run, what)| {
+                let ended = |(_, what): (usize, &What)| matches!(what, What::CallAgentEnded { run: r, .. } if r == run);
+                matches!(what, What::CallAgent { runtime: r, .. } if *r == runtime)
+                    && self.w.seen[*run].phase == seen.phase
+                    && !self.between(*run, i).any(ended)
+            });
+            let most = asked.iter().filter(may_live).count() + runs.count();
             let least = 1 + self.lives.iter().filter(must_live).count();
             if !(least..=most).contains(&live) {
                 let detail = format!("#{i} is told that {live} live, of {least} to {most}");

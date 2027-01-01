@@ -469,8 +469,8 @@ impl RecoveryGuard {
             (tool, tool_use, inner.recovery.clone())
         };
         let (Some(tool), Some(tool_use)) = (tool, tool_use) else { return };
-        let call =
-            UnansweredCall { agent: self.driver.id, tool_use, journal: self.driver.rt.journal() };
+        let (agent, journal) = (self.driver.id, self.driver.rt.journal());
+        let call = UnansweredCall { agent, turn: self.driver.turn(), tool_use, journal };
         let recover = || tool.recover(call);
         let Some(recovered) = foreign::run_until(stop.signal(), recover).await else { return };
         let answer = match recovered {

@@ -340,6 +340,24 @@ pub enum What {
         resume: usize,
         result: Outcome<()>,
     },
+    /// `Cx::call_agent` gave the sub-agent `key` of call `call` this id, and it is to run.
+    CallAgent {
+        runtime: usize,
+        agent: AgentId,
+        call: Option<u64>,
+        key: u8,
+        id: AgentId,
+    },
+    /// The resume seen at `start` is of a sub-agent that is run so.
+    CallAgentResumed {
+        start: usize,
+    },
+    /// How that sub-agent ended: the text of its answer or of its failure.
+    CallAgentEnded {
+        /// Where it was seen to begin.
+        run: usize,
+        result: Outcome<Result<String, String>>,
+    },
     /// `Harness::abandon` is called.
     Abandoning {
         runtime: usize,
@@ -1470,6 +1488,14 @@ impl What {
             }
             What::Resumed { resume, result } => {
                 format!("resume #{resume} returned: {}", result.line(|()| "ok".into()))
+            }
+            What::CallAgent { agent, call, key, id, .. } => {
+                let call = call.map_or(String::new(), |c| format!(" in call {c}"));
+                format!("run     {id}, sub-agent {key} of {}{call}", name(agent))
+            }
+            What::CallAgentResumed { start } => format!("resume #{start} goes on with it"),
+            What::CallAgentEnded { run, result } => {
+                format!("run #{run} ended: {}", result.line(|r| format!("{r:?}")))
             }
             What::Abandoning { runtime, agent } => {
                 format!("abandon {} in runtime {runtime}", name(agent))

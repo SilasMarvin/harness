@@ -138,6 +138,35 @@ pub fn agent(
     agent
 }
 
+/// An agent for `layers`, which replace it, to start.
+pub fn nobody(layers: Vec<Arc<dyn Middleware<Spawn>>>) -> Agent {
+    let agent = Agent::new(Arc::new(Nobody), Arc::new(Nobody));
+    layers.into_iter().fold(agent, Agent::layer_spawn)
+}
+
+struct Nobody;
+
+impl Provider for Nobody {
+    fn model(&self) -> &str {
+        "nobody"
+    }
+
+    fn complete(&self, _: ModelRequest) -> BoxStream<'static, ProviderEvent> {
+        unreachable!("it is never started")
+    }
+}
+
+#[async_trait]
+impl Policy for Nobody {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "Nobody".into()
+    }
+
+    async fn run(&self, _: &mut harness_core::Session) -> Result<Arc<Message>> {
+        unreachable!("it is never started")
+    }
+}
+
 /// The system message of version `version`.
 pub fn instructions(version: u8) -> Arc<Message> {
     Arc::new(Message::system(format!("instructions {version}")))

@@ -19,6 +19,7 @@ use serde::Serialize;
 use crate::after::After;
 use crate::agent::Agent;
 use crate::agent::AgentHandle;
+use crate::call_agent::Ended;
 use crate::content::Message;
 use crate::cx::Cx;
 use crate::depth::checked_messages;
@@ -352,6 +353,7 @@ pub(crate) async fn start(req: SpawnReq) -> Result<AgentHandle> {
         name: agent.name.clone(),
         lineage: lineage.clone(),
         lifetime,
+        keep_parked: agent.keep_parked_calls,
         usage: Arc::new(UsageMeter::new(parent_usage.as_ref())),
         tools,
         tool_chain: compose(&runtime.tool_mw, &agent.tool_mw, runtime.tool_terminal.clone()),
@@ -376,7 +378,6 @@ pub(crate) async fn start(req: SpawnReq) -> Result<AgentHandle> {
         facts: facts.clone(),
         start: Start { policy: agent.policy, session: Guarded::new(session), brought },
         spawned,
-        keep_parked: agent.keep_parked_calls,
         seed,
         resumed,
         live,
@@ -510,6 +511,12 @@ pub struct ResumeBuilder<'a> {
     first: Option<Vec<Arc<Message>>>,
 }
 
+/// What a resume came to.
+pub(crate) enum Started {
+    Runs(AgentHandle),
+    Ended(Ended),
+}
+
 impl<'a> ResumeBuilder<'a> {
     pub(crate) fn root(harness: &'a Harness, id: AgentId, agent: Agent) -> Self {
         Self::new(Spawner::Harness(harness), id, agent)
@@ -580,6 +587,15 @@ impl<'a> ResumeBuilder<'a> {
     /// nothing; [`Tool::recover`](crate::Tool::recover) is stopped. Dropped later, the agent starts
     /// and runs as it would have.
     pub async fn execute(self) -> Result<AgentHandle> {
+        match self.start(false).await? {
+            Started::Runs(handle) => Ok(handle),
+            Started::Ended(_) => unreachable!("only asked for with `unless_ended`"),
+        }
+    }
+
+    /// Resume the agent, or with `unless_ended` return how its last run ended, if it has and was
+    /// not stopped.
+    pub(crate) async fn start(self, unless_ended: bool) -> Result<Started> {
         let Self { spawner, id, agent, mut seed, first } = self;
         let (shared, mut parent) = match spawner {
             Spawner::Harness(harness) => (&harness.shared, Parent::runtime(Lineage::root())),
@@ -615,7 +631,7 @@ impl<'a> ResumeBuilder<'a> {
         }
         if records.is_empty() {
             let spawned = run_spawn(shared, agent, seed, None, parent, Some(reservation)).await;
-            return spawned.map_err(|error| match error {
+            return spawned.map(Started::Runs).map_err(|error| match error {
                 Error::AlreadyJournaled(at) if at == id => Error::StaleResume(id),
                 error => error,
             });
@@ -628,8 +644,12 @@ impl<'a> ResumeBuilder<'a> {
             }
             parent.lineage = lineage;
         }
+        if unless_ended && let Some(ended) = Ended::of(id, &records)? {
+            return Ok(Started::Ended(ended));
+        }
         let after = records.last().map(|record| record.seq);
         let resume = Resume { replay: replay(&records, Some(id))?, after };
-        run_spawn(shared, agent, seed, Some(resume), parent, Some(reservation)).await
+        let resumed = run_spawn(shared, agent, seed, Some(resume), parent, Some(reservation)).await;
+        resumed.map(Started::Runs)
     }
 }

@@ -46,6 +46,7 @@ use crate::world::What;
 use crate::world::event;
 use crate::world::message;
 
+mod call_agents;
 mod calls;
 mod errors;
 mod interrupts;
@@ -361,6 +362,7 @@ pub fn all(
     checker.calls();
     checker.parks();
     checker.sub_agents();
+    checker.call_agents();
     checker.subscriptions();
     checker.usage();
     checker.usage_of_trees();

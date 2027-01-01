@@ -601,7 +601,6 @@ mod tests {
                 brought: 0,
             },
             spawned,
-            keep_parked: false,
             seed: Vec::new(),
             resumed: None,
             live: rt.reserve_live().0,

@@ -4,6 +4,7 @@ use crate::content::Content;
 use crate::content::Message;
 use crate::driver::Driver;
 use crate::driver::Facts;
+use crate::error::CancelCause;
 use crate::error::Result;
 use crate::foreign::Shared;
 use crate::id::AgentId;
@@ -150,6 +151,11 @@ pub struct AgentHandle {
 impl AgentHandle {
     pub(crate) fn new(driver: Arc<Driver>, facts: Arc<Facts>) -> Self {
         Self { driver, facts }
+    }
+
+    /// What stopped the agent, if anything did.
+    pub(crate) fn stop_cause(&self) -> Option<CancelCause> {
+        self.driver.stop_cause().map(Into::into)
     }
 
     /// The agent's id.
