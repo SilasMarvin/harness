@@ -18,6 +18,7 @@ use harness_core::Role;
 use harness_core::Source;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
+use harness_core::json_content;
 use harness_middleware::ResolveMedia;
 use serde_json::json;
 
@@ -100,4 +101,41 @@ async fn a_reference_that_cannot_be_resolved_fails_the_call() {
     let mut unchanged = request(messages());
     resolve().apply(&mut unchanged).await.unwrap_err();
     assert_eq!(unchanged.messages, messages());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn blocks_take_the_place_of_the_image_or_document_wherever_it_is() {
+    let found = |reference: &str| match reference {
+        "a" => [vec![Block::text("a.txt:")], json_content([1, 2]).unwrap()].concat(),
+        _ => vec![image(Source::inline("image/png", b"b"))],
+    };
+    let resolve = ResolveMedia::blocks(move |reference| async move { Ok(found(&reference)) });
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let terminal = Arc::new(Recorder::default());
+    let req = request(messages());
+    common::call(&harness, Arc::new(resolve), terminal.clone(), req).await.unwrap();
+
+    let sent = terminal.requests().remove(0).messages;
+    let rest = messages()[0].content[1..].to_vec();
+    assert_eq!(sent[0].content, [found("a"), rest].concat());
+    let result = sent[2].content[0].as_tool_result().unwrap();
+    assert_eq!(result.content, [found("a"), found("b")].concat());
+}
+
+#[tokio::test]
+async fn a_reference_is_not_resolved_to_nothing_or_to_what_is_no_input() {
+    let call = ToolUse { id: "c2".into(), name: "t".into(), input: json!({}) };
+    for (content, expected) in [
+        (vec![], "no blocks"),
+        (vec![Block::text("fine"), Block::ToolUse(call)], "a `tool_use` block"),
+    ] {
+        let resolve = ResolveMedia::blocks(move |_| {
+            let content = content.clone();
+            async move { Ok(content) }
+        });
+        let mut request = request(messages());
+        let error = resolve.apply(&mut request).await.unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(request.messages, messages());
+    }
 }
