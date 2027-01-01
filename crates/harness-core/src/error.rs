@@ -54,6 +54,17 @@ pub enum Error {
     #[error("{0}")]
     Failed(String),
 
+    /// A failure of a kind that the application or an extension defines, for programs to tell apart
+    /// where the message alone would not do: an agent that finishes with it journals the kind.
+    #[error("{message}")]
+    Custom {
+        /// The name of the kind, as it is journaled. Another crate's errors share the namespace,
+        /// so prefix it, as in `"my_app.queue_unavailable"`.
+        kind: String,
+        /// What went wrong.
+        message: String,
+    },
+
     /// A spawn request that cannot be carried out as configured.
     #[error("invalid spawn: {0}")]
     InvalidSpawn(String),
@@ -216,6 +227,7 @@ impl Error {
             Error::BudgetExceeded { .. } => ErrorKind::BudgetExceeded,
             Error::UnexpectedStop(_) => ErrorKind::UnexpectedStop,
             Error::Journal(_) | Error::HeldElsewhere(_) => ErrorKind::Journal,
+            Error::Custom { kind, .. } => ErrorKind::Custom(kind.clone()),
             _ => ErrorKind::Other,
         }
     }
@@ -246,8 +258,11 @@ impl Error {
 
 /// The kind of an [`Error`](enum@Error) an agent finished with
 /// ([`AgentFinished::error_kind`](crate::event::AgentFinished::error_kind)), by which a program
-/// that did not see the error can decide whether to resume the agent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// that did not see the error can decide whether to resume the agent. Serializes as its name in
+/// snake case, and a [`Provider`](Self::Provider) as `{"provider": "rate_limited"}`. A
+/// [`Custom`](Self::Custom) holding another variant's name, such as `journal`, serializes as
+/// `{"other": "journal"}`, so every value reads back as itself.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
     /// An [`Error::Provider`] of this kind. The same request may succeed later if the kind
@@ -265,9 +280,21 @@ pub enum ErrorKind {
     UnexpectedStop,
     /// An [`Error::Journal`] or an [`Error::HeldElsewhere`].
     Journal,
-    /// Any other error, or a kind that a later build journaled.
-    #[serde(other)]
+    /// Any other error, or a kind in a form this build does not know.
     Other,
+    /// An [`Error::Custom`] of this kind, or a kind whose name this build does not know.
+    #[serde(
+        untagged,
+        serialize_with = "open_name::serialize::<ErrorKind, _>",
+        deserialize_with = "open_name::deserialize"
+    )]
+    Custom(String),
+}
+
+impl OpenName for ErrorKind {
+    fn is_open(&self) -> bool {
+        matches!(self, ErrorKind::Custom(_))
+    }
 }
 
 /// Which resource limit an [`Error::BudgetExceeded`] reports.
@@ -376,7 +403,7 @@ pub enum ToolErrorKind {
 }
 
 impl OpenName for ToolErrorKind {
-    fn is_other(&self) -> bool {
+    fn is_open(&self) -> bool {
         matches!(self, ToolErrorKind::Other(_))
     }
 }

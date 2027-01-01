@@ -319,7 +319,8 @@ fn a_finish_loads_whatever_kind_of_error_another_build_gave_it() {
         (json!({"provider": "rate_limited"}), Some(provider(ProviderErrorKind::RateLimited))),
         (json!("shut_down"), Some(ErrorKind::ShutDown)),
         (json!({"provider": "later"}), Some(provider(ProviderErrorKind::Other))),
-        (json!("later"), Some(ErrorKind::Other)),
+        (json!("other"), Some(ErrorKind::Other)),
+        (json!("later"), Some(ErrorKind::Custom("later".into()))),
         (json!({"later": {"a": 1}}), Some(ErrorKind::Other)),
         (json!(null), None),
     ] {
@@ -335,6 +336,30 @@ fn a_finish_loads_whatever_kind_of_error_another_build_gave_it() {
         event.as_object_mut().unwrap().remove("error_kind");
         let Event::AgentFinished(old) = serde_json::from_value(event).unwrap() else { panic!() };
         assert_eq!(old.error_kind, None);
+    }
+}
+
+#[test]
+fn error_kinds_round_trip_whatever_the_application_calls_its_own() {
+    let custom = |name: &str| ErrorKind::Custom(name.into());
+    for (kind, v) in [
+        (ErrorKind::Provider(ProviderErrorKind::Server), json!({"provider": "server"})),
+        (ErrorKind::Cancelled, json!("cancelled")),
+        (ErrorKind::Interrupted, json!("interrupted")),
+        (ErrorKind::ShutDown, json!("shut_down")),
+        (ErrorKind::BudgetExceeded, json!("budget_exceeded")),
+        (ErrorKind::UnexpectedStop, json!("unexpected_stop")),
+        (ErrorKind::Journal, json!("journal")),
+        (ErrorKind::Other, json!("other")),
+        (custom("my_app.queue"), json!("my_app.queue")),
+        (custom("journal"), json!({"other": "journal"})),
+        (custom("other"), json!({"other": "other"})),
+        (custom("provider"), json!("provider")),
+        (custom("custom"), json!("custom")),
+        (custom(""), json!("")),
+    ] {
+        assert_eq!(serde_json::to_value(&kind).unwrap(), v);
+        assert_eq!(serde_json::from_value::<ErrorKind>(v).unwrap(), kind);
     }
 }
 

@@ -47,7 +47,7 @@ pub enum StopReason {
 }
 
 impl OpenName for StopReason {
-    fn is_other(&self) -> bool {
+    fn is_open(&self) -> bool {
         matches!(self, StopReason::Other(_))
     }
 }

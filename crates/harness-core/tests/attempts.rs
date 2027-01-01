@@ -65,7 +65,7 @@ async fn told(journal: &MemoryJournal, handle: &AgentHandle) -> Vec<String> {
                 lost.attempt,
                 lost.usage.input_tokens,
                 if lost.partial { "+" } else { "" },
-                lost.error_kind.map(|kind| format!(", {kind:?}")).unwrap_or_default(),
+                lost.error_kind.as_ref().map(|kind| format!(", {kind:?}")).unwrap_or_default(),
             ))
         }
         _ => None,
