@@ -224,6 +224,54 @@ fn a_later_system_message_goes_where_the_api_takes_it() {
 }
 
 #[test]
+fn the_user_says_to_continue_where_the_model_takes_over_from_another() {
+    let own = || thought(Some(Gemini::API));
+    let calls = |id: &str| assistant(vec![thought(Some("anthropic")), call(id, "f")]);
+    let goes_on = |id: &str| assistant(vec![own(), call(id, "f"), call("parallel", "f")]);
+    let done = |id: &str| result(id, vec![Block::text("ok")], false);
+    let (q, s) = (|| Message::user("q"), || Message::system("s"));
+    let answer = || Message::assistant("a");
+    let users = |messages: Vec<Message>, system_in_place: bool| -> Vec<(usize, String)> {
+        let provider = builder().system_messages_in_place(system_in_place).build().unwrap();
+        let wire = sent(&provider, &request(messages));
+        let steps = wire["input"].as_array().unwrap().iter().enumerate();
+        steps
+            .filter(|(_, step)| step["type"] == "user_input")
+            .map(|(at, step)| (at, step["content"][0]["text"].as_str().unwrap().into()))
+            .collect()
+    };
+    let says = |messages: Vec<Message>, expected: &[(usize, &str)]| {
+        let expected: Vec<_> = expected.iter().map(|(at, said)| (*at, said.to_string())).collect();
+        assert_eq!(users(messages, true), expected);
+    };
+    const ON: &str = "Continue from here.";
+
+    let taken_over = vec![q(), calls("1"), done("1"), calls("2"), done("2")];
+    says(taken_over.clone(), &[(0, "q"), (5, ON)]);
+    // It stays where it is as the conversation goes on.
+    let more = [goes_on("3"), done("3"), done("parallel")];
+    let went_on: Vec<_> = taken_over.iter().cloned().chain(more).collect();
+    says(went_on.clone(), &[(0, "q"), (5, ON)]);
+    let next = went_on.into_iter().chain([assistant(vec![own(), Block::text("a")]), q()]);
+    says(next.collect(), &[(0, "q"), (5, ON), (13, "q")]);
+
+    // A turn another model finished needs none, and neither does one of this model's own.
+    says(vec![q(), calls("1"), done("1"), answer(), q()], &[(0, "q"), (4, "q")]);
+    says(vec![q(), goes_on("1"), done("1"), done("parallel")], &[(0, "q")]);
+    // A user message after the result is enough, also for what follows, and so is a system message
+    // sent as one.
+    let asked = vec![q(), calls("1"), done("1"), q(), goes_on("2"), done("2"), done("parallel")];
+    says(asked, &[(0, "q"), (3, "q")]);
+    says(vec![q(), calls("1"), done("1"), s()], &[(0, "q"), (3, "s")]);
+    let system_first = vec![q(), calls("1"), done("1"), s()];
+    assert_eq!(users(system_first, false), [(0, "q".into()), (3, ON.into())]);
+    // An empty message says nothing.
+    says(vec![q(), calls("1"), done("1"), Message::user("")], &[(0, "q"), (3, ON)]);
+    // The result may have been answered in another model's words.
+    says(vec![q(), calls("1"), done("1"), answer(), goes_on("2")], &[(0, "q"), (4, ON)]);
+}
+
+#[test]
 fn the_models_that_take_system_input_are_known_by_name() {
     for model in ["gemini-4-carbon", "gemini-4-neon-preview", "models/gemini-helium"] {
         assert!(takes_system_input(model), "{model}");

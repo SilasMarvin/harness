@@ -89,10 +89,19 @@ fn request(messages: &[Message]) -> ModelRequest {
 
 type Reply = (Message, StopReason, Usage);
 
+/// The first thought of `reply` that comes before any call.
+fn thought(reply: &Message) -> Option<&Thinking> {
+    let before = reply.content.iter().take_while(|block| block.as_tool_use().is_none());
+    before.filter_map(Block::as_thinking).next()
+}
+
 async fn send(provider: &Gemini, request: ModelRequest) -> Result<Reply, ProviderError> {
     match provider.complete(request).collect::<Vec<_>>().await.pop().unwrap() {
         ProviderEvent::Done { content, stop, usage } => {
-            Ok((Message::new(Role::Assistant, content), stop, usage))
+            let message = Message::new(Role::Assistant, content);
+            // The provider takes a call without one for another model's.
+            assert!(message.tool_uses().is_empty() || thought(&message).is_some(), "{message:?}");
+            Ok((message, stop, usage))
         }
         ProviderEvent::Error(error) => Err(error),
         ProviderEvent::Delta(_) | ProviderEvent::Usage(_) => panic!("no end"),
@@ -136,7 +145,6 @@ async fn called() -> Vec<Message> {
 #[ignore = "calls the API"]
 async fn a_turn_with_a_call_and_what_follows_it() {
     let mut messages = called().await;
-    let thought = |m: &Message| m.content.iter().find_map(Block::as_thinking).cloned();
     let signed = thought(&messages[1]).expect("a thought before the call");
     assert!(signed.signature.is_some() && !signed.is_bound());
 
@@ -161,7 +169,7 @@ async fn what_came_before_a_thought_may_change() {
 
 #[tokio::test]
 #[ignore = "calls the API"]
-async fn a_call_without_its_thought_needs_a_user_message_after_it() {
+async fn the_model_goes_on_from_the_result_of_a_call_without_a_thought() {
     let call =
         ToolUse { id: "toolu_01A".into(), name: "read_code".into(), input: json!({"door": "red"}) };
     let foreign = Thinking {
@@ -171,13 +179,16 @@ async fn a_call_without_its_thought_needs_a_user_message_after_it() {
         unbound: false,
     };
     let mut messages = vec![
-        Message::user("What is the code of the red door?"),
+        Message::user("What are the codes of the red and the blue door? Read one at a time."),
         Message::new(Role::Assistant, vec![foreign.into(), call.into()]),
     ];
     messages.push(results(&messages[1], vec![Block::text("4182")], false));
-    assert_eq!(refusal(&messages).await, ProviderErrorKind::InvalidRequest);
-    messages.push(Message::user("Continue from here."));
-    assert!(reply(&messages).await.text().contains("4182"));
+    let next = reply(&messages).await;
+    assert!(!next.tool_uses().is_empty(), "{next:?}");
+    messages.push(next);
+    messages.push(results(&messages[3], vec![Block::text("5530")], false));
+    let answer = reply(&messages).await.text();
+    assert!(answer.contains("4182") && answer.contains("5530"), "{answer}");
 }
 
 #[tokio::test]

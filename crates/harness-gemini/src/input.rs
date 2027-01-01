@@ -22,10 +22,18 @@ use crate::wire::Step;
 /// What a failed tool result with no content of its own says.
 const FAILED: &str = "The tool failed without a message.";
 
+/// What the user says where the model takes over from another one.
+const CONTINUE: &str = "Continue from here.";
+
 /// The `system_instruction` and the `input` that `messages` are sent as.
 ///
 /// System messages before the first other message are joined with blank lines into the instruction,
 /// and so are the later ones unless `system_in_place`.
+///
+/// The API refuses a call since the last user input that has no thought before it, as one that
+/// another provider's model made has none. So [`CONTINUE`] is sent as the user's where nothing else
+/// of theirs comes between such a call and this API's next thought or the end. A later request with
+/// more messages sends it in the same place.
 pub(crate) fn steps(
     messages: &[Arc<Message>],
     system_in_place: bool,
@@ -38,6 +46,8 @@ pub(crate) fn steps(
     let mut called: HashMap<&str, &str> = HashMap::new();
     // Whether a user message with nothing to send came after everything in `given`.
     let mut user_left_out = false;
+    // Whether a call since the last user input has no thought before it.
+    let mut unsigned = false;
     for message in messages {
         match message.role {
             Role::System => {
@@ -65,7 +75,11 @@ pub(crate) fn steps(
             Role::Assistant => {
                 let output = output(message)?;
                 if !output.is_empty() {
-                    place(&mut steps, &mut given);
+                    let is_thought = |step: &Step| matches!(step, Step::Thought { .. });
+                    let thought = output.iter().position(is_thought);
+                    place(&mut steps, &mut given, &mut unsigned, thought.is_some());
+                    let call = output.iter().position(|s| matches!(s, Step::FunctionCall { .. }));
+                    unsigned |= call.is_some_and(|call| thought.is_none_or(|at| call < at));
                     steps.extend(output);
                     user_left_out = false;
                 }
@@ -78,7 +92,7 @@ pub(crate) fn steps(
             "Gemini cannot represent an empty user message at the end of a request",
         ));
     }
-    place(&mut steps, &mut given);
+    place(&mut steps, &mut given, &mut unsigned, true);
     Ok(((!instruction.is_empty()).then(|| instruction.join("\n\n")), steps))
 }
 
@@ -88,12 +102,13 @@ enum Given {
     Step(Step),
 }
 
-/// Moves what was `given` to the end of `steps`.
+/// Moves what was `given` to the end of `steps`, and [`CONTINUE`] after it if a call is `unsigned`,
+/// the user gave nothing, and this API's model goes on from there.
 ///
 /// The API takes one `system_input` between two outputs, directly before the user's input, and none
 /// beside function results. Where there is no place for one, system messages are sent as the
 /// user's.
-fn place(steps: &mut Vec<Step>, given: &mut Vec<Given>) {
+fn place(steps: &mut Vec<Step>, given: &mut Vec<Given>, unsigned: &mut bool, goes_on: bool) {
     let holds = |is: fn(&Step) -> bool| given.iter().any(|g| matches!(g, Given::Step(s) if is(s)));
     let in_place = holds(|step| matches!(step, Step::UserInput { .. }))
         && !holds(|step| matches!(step, Step::FunctionResult { .. }));
@@ -111,6 +126,12 @@ fn place(steps: &mut Vec<Step>, given: &mut Vec<Given>) {
     if !system.is_empty() {
         let content = vec![Content::text(system.join("\n\n"))];
         steps.insert(at, Step::SystemInput { content });
+    }
+    if steps[at..].iter().any(|step| matches!(step, Step::UserInput { .. })) {
+        *unsigned = false;
+    } else if *unsigned && goes_on {
+        steps.push(Step::UserInput { content: vec![Content::text(CONTINUE)] });
+        *unsigned = false;
     }
 }
 

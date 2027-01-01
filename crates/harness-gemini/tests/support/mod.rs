@@ -170,7 +170,9 @@ pub fn gemini(body: &Value) -> Result<Vec<Value>, String> {
             _ => {}
         }
     }
-    let last = steps.last().unwrap();
+    // The provider says it where the model takes over.
+    let asks = |step: &&Value| step["content"][0]["text"] != "Continue from here.";
+    let last = steps.iter().rfind(asks).unwrap();
     let said = last["content"][0]["text"].as_str().or(last["result"][0]["text"].as_str()).unwrap();
     let signature = format!("gemini-{}", steps.len());
     let (step, status) = if calls(said) {

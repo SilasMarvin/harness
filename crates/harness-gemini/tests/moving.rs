@@ -15,7 +15,6 @@ use harness_core::Message;
 use harness_core::ModelParams;
 use harness_core::ModelRequest;
 use harness_core::Provider;
-use harness_core::ProviderErrorKind;
 use harness_core::ProviderEvent;
 use harness_core::Role;
 use harness_core::ToolResult;
@@ -129,12 +128,12 @@ async fn last(provider: &impl Provider, messages: Vec<Message>) -> ProviderEvent
 }
 
 #[tokio::test]
-async fn a_conversation_moves_to_gemini_only_at_a_user_message() {
+async fn a_conversation_moves_to_gemini_after_the_result_of_a_call() {
     let apis = Apis::start().await;
     let call = ToolUse { id: "toolu_1".into(), name: "look".into(), input: serde_json::json!({}) };
     let result = ToolResult {
         id: "toolu_1".into(),
-        content: vec![Block::text("2")],
+        content: vec![Block::text("look again")],
         is_error: false,
         error_kind: None,
     };
@@ -143,12 +142,21 @@ async fn a_conversation_moves_to_gemini_only_at_a_user_message() {
         Message::new(Role::Assistant, vec![call.into()]),
         Message::tool_results(vec![result]),
     ];
-    let ProviderEvent::Error(error) = last(&apis.gemini(), messages.clone()).await else {
-        panic!()
-    };
-    assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
-    messages.push(Message::user("Continue from here."));
-    assert!(matches!(last(&apis.gemini(), messages).await, ProviderEvent::Done { .. }));
+    for _ in 0..2 {
+        let event = last(&apis.gemini(), messages.clone()).await;
+        let ProviderEvent::Done { content, .. } = event else { panic!("{event:?}") };
+        let reply = Message::new(Role::Assistant, content);
+        let uses = reply.tool_uses();
+        assert_eq!(uses.len(), 1);
+        let results = uses.iter().map(|call| ToolResult {
+            id: call.id.clone(),
+            content: vec![Block::text("look again")],
+            is_error: false,
+            error_kind: None,
+        });
+        let results = Message::tool_results(results.collect());
+        messages.extend([reply, results]);
+    }
 }
 
 #[tokio::test]
