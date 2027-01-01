@@ -258,9 +258,9 @@ impl AgentHandle {
     /// What the model calls of this agent and of every sub-agent spawned below it in this run
     /// have used, counted as [`usage`](Self::usage) counts: detached sub-agents included, since
     /// they keep their lineage, and helpers a middleware spawned, such as a summarizer, included.
-    /// An agent resumed into this runtime counts toward no ancestor, as it runs under the
-    /// runtime. A detached descendant still running after [`join`](Self::join) returns keeps
-    /// adding to it.
+    /// An agent that [`Harness::resume`](crate::Harness::resume) resumed counts toward no ancestor,
+    /// as it runs under the runtime. A detached descendant still running after [`join`](Self::join)
+    /// returns keeps adding to it.
     pub fn usage_with_descendants(&self) -> AgentUsage {
         self.facts.usage.with_descendants()
     }

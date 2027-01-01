@@ -198,8 +198,8 @@ pub struct LiveAgent {
     pub name: Option<String>,
     /// Its ancestors, nearest first; [`Lineage::parent`] is its parent.
     pub lineage: Lineage,
-    /// What ends it. A root agent and a resumed agent run under the runtime and report
-    /// [`Lifetime::Detached`].
+    /// What ends it. An agent that a `Harness` spawned or resumed runs under the runtime and
+    /// reports [`Lifetime::Detached`].
     pub lifetime: Lifetime,
     /// Whether its policy is waiting for input: blocked in
     /// [`Session::recv`](crate::Session::recv) or its own
@@ -274,9 +274,10 @@ impl Harness {
     /// [`ResumeBuilder`](crate::ResumeBuilder). Give it new input with
     /// [`prompt`](crate::ResumeBuilder::prompt) or [`seed`](crate::ResumeBuilder::seed), and say
     /// with [`or_spawn`](crate::ResumeBuilder::or_spawn) what starts it if the journal does not
-    /// hold it, then [`execute`](crate::ResumeBuilder::execute) it.
+    /// hold it, then [`execute`](crate::ResumeBuilder::execute) it. A sub-agent resumed so runs on
+    /// without its parent; [`Cx::resume`](crate::Cx::resume) resumes it under it.
     pub fn resume(&self, id: AgentId, agent: Agent) -> crate::spawn::ResumeBuilder<'_> {
-        crate::spawn::ResumeBuilder::new(self, id, agent)
+        crate::spawn::ResumeBuilder::root(self, id, agent)
     }
 
     /// Abandon agent `id`, open in the journal but not running, without running it: journal an

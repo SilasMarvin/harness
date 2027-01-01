@@ -31,7 +31,7 @@ The types first, then the words the docs use for what they do.
 | run | One `Policy::run`, from a spawn or resume to the agent's finish. |
 | turn | One model reply appended to the history. `Cx::turn` counts them over the agent's life, and `TurnLimit` caps them. |
 | step | One model call and the tool calls its reply asks for (`Session::step`). |
-| parked | A tool call is parked while it waits, in `Cx::parked`, for something outside its agent, such as a person's approval. An agent with `keep_parked_calls` leaves it unanswered when a shutdown ends the run, and a resumed agent runs it again. |
+| parked | A tool call is parked while it waits, in `Cx::parked`, for something outside its agent, such as a person's approval or a sub-agent it can go on with (`Cx::resume`). An agent with `keep_parked_calls` leaves it unanswered when a shutdown ends the run, and a resumed agent runs it again. |
 | loop | One pass of a reference policy's turn loop (`TurnLoop`), stepping until the model answers. `Turns::max_turns` caps the model calls in one pass. |
 | answer | A reply with no tool uses, which the model stops with `EndTurn`. Reaching it may take many turns. |
 | tool use, tool call | A tool use is the block the model writes to ask for a tool; a tool call is running it. |
@@ -186,8 +186,9 @@ any model middleware sees the reply; after a retry, the reply's `MessageAppended
 
 A tool or policy spawns a sub-agent with `Cx::spawn` and a `Lifetime`, as `TaskTool` does. The
 sub-agent records its parent in its lineage and gets a cancel token derived from its parent's, so
-cancelling an agent cancels its subtree, detached sub-agents aside. A resumed agent runs under the
-runtime, whatever its lineage.
+cancelling an agent cancels its subtree, detached sub-agents aside. An agent resumed with
+`Harness::resume` runs under the runtime, whatever its lineage. `Cx::resume` resumes an agent's own
+sub-agent under it again, with a `Lifetime`, as `Cx::spawn` spawns one.
 
 Agents address each other by `AgentId`; code outside any agent uses an `Endpoint` from
 `Harness::endpoint`. The verbs are on `Cx`, `Endpoint` and `AgentHandle`, whose rustdoc is the
@@ -222,9 +223,12 @@ ever started. Then:
   before it appends it. After a crash it looks for each id it has not marked as taken among the
   agent's journaled messages, and appends those that are missing. The journal's records show every
   message; the history leaves out those a checkpoint replaced.
-- **Sub-agents are resumed one by one.** To keep a crashed sub-agent's work, resume it first, let
-  it finish, then resume the parent; `TaskTool` answers its call from the sub-agent's
-  `AgentFinished`.
+- **No sub-agent is resumed with its parent.** A tool can keep its sub-agent's work: it parks its
+  call and resumes the sub-agent in it with `Cx::resume`, at an id it finds again, so that when the
+  parent runs the call again it goes on with the sub-agent, and whatever stops the call stops both.
+  The program then resumes only the parent. For other tools, `TaskTool` included, resume the
+  sub-agent first, let it finish, then resume the parent; `TaskTool` answers its call from the
+  sub-agent's `AgentFinished`.
 - **Orphans stay open.** An agent the crash stopped stays open in the journal (`is_open`) until
   the program resumes it or abandons it with `Harness::abandon(id)`, and a new spawn at its id fails
   with `AlreadyJournaled`.

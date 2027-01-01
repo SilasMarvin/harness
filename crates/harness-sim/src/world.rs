@@ -330,6 +330,11 @@ pub enum What {
         /// The text of the instructions and of the prompt it is resumed with.
         instructions: Option<String>,
         prompt: Option<String>,
+        /// As for a spawn: none of these for one through the harness.
+        parent: Option<AgentId>,
+        run: usize,
+        lifetime: Lifetime,
+        call: Option<u64>,
     },
     Resumed {
         resume: usize,
@@ -1219,6 +1224,16 @@ impl State {
         }
     }
 
+    /// Whether the journal holds `agent` as one spawned without a parent.
+    pub fn is_root(&self, agent: AgentId) -> bool {
+        self.records.iter().find_map(|record| match &*record.event {
+            Event::AgentSpawned(spawned) if spawned.agent == agent => {
+                Some(spawned.lineage.parent().is_none())
+            }
+            _ => None,
+        }) == Some(true)
+    }
+
     pub fn open_agents(&self) -> Vec<AgentId> {
         let mut open: Vec<(AgentId, bool)> = Vec::new();
         for record in &self.records {
@@ -1445,8 +1460,13 @@ impl What {
             What::Spawned { spawn, result } => {
                 format!("spawn #{spawn} returned: {}", result.line(name))
             }
-            What::Resuming { runtime, agent, .. } => {
-                format!("resume  {} in runtime {runtime}", name(agent))
+            What::Resuming { runtime, agent, parent, lifetime, call, .. } => {
+                let by = parent.map_or(String::new(), |p| format!(" by {}", name(&p)));
+                let call = call.map_or(String::new(), |c| format!(" in call {c}"));
+                format!(
+                    "resume  {} in runtime {runtime}{by}{call}, lifetime {lifetime:?}",
+                    name(agent)
+                )
             }
             What::Resumed { resume, result } => {
                 format!("resume #{resume} returned: {}", result.line(|()| "ok".into()))

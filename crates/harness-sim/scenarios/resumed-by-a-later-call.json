@@ -1,0 +1,12 @@
+{
+  "agents": [
+    {"policy": "Chat",
+     "replies": [{"calls": [{"acts": [{"Resume": {"agent": 1, "under": "call", "join": 1000}}]}]},
+                 {"calls": [{"acts": [{"Resume": {"agent": 1, "under": "call", "prompt": true, "join": 1000}}]}]}]},
+    {"policy": "Chat", "replies": [{"calls": [{"acts": [{"Resume": {"agent": 0, "under": "agent"}}, {"Wait": 10}]}]}]}
+  ],
+  "clients": [
+    [{"Spawn": {"agent": 0, "lifetime": "detached"}}, {"Join": {"agent": 0, "wait": 5000}}]
+  ],
+  "recovery": {"roots": true}
+}

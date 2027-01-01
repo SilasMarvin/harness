@@ -667,12 +667,9 @@ impl Checker<'_> {
         })
     }
 
-    /// The call of a tool or of a middleware `life` was spawned under.
+    /// The call of a tool or of a middleware `life` was started under.
     pub(super) fn spawned_under(&self, life: &Life) -> Option<u64> {
-        match &self.w.seen[life.asked].what {
-            What::Spawning { call, .. } => *call,
-            _ => None,
-        }
+        self.place(life.asked)?.call
     }
 
     /// Whether the policy of `life` started, and it had not finished by `at`.

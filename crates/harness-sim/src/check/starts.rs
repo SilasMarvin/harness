@@ -62,6 +62,12 @@ impl Checker<'_> {
             })
             .collect();
         let mut wrong = |tag, detail| found.push(("start", tag, format!("{name}: {detail}")));
+        let tool_use_of = |call: Option<u64>| {
+            self.w.seen.iter().find_map(|seen| match &seen.what {
+                What::ToolStarted { call: c, tool_use, .. } if Some(*c) == call => tool_use.clone(),
+                _ => None,
+            })
+        };
         match &self.w.seen[life.asked].what {
             What::Spawning { runtime, parent, lifetime, call, seed, into, .. } => {
                 if into.is_some_and(|into| into != life.agent) {
@@ -79,14 +85,7 @@ impl Checker<'_> {
                         format!("it starts with {:?}, not {:?}", texts(&history), texts(seed));
                     wrong("seed", detail);
                 }
-                let ancestors = match parent.map(|parent| (parent, self.lineage(parent))) {
-                    Some((parent, Some(mut lineage))) => {
-                        lineage.insert(0, parent);
-                        lineage
-                    }
-                    Some((parent, None)) => vec![parent],
-                    None => Vec::new(),
-                };
+                let ancestors = self.ancestors_under(*parent);
                 if spawned.lineage.ancestors() != ancestors {
                     let detail = format!(
                         "its ancestors are {:?}, not {:?}",
@@ -95,14 +94,7 @@ impl Checker<'_> {
                     );
                     wrong("lineage", detail);
                 }
-                let tool_use = call.and_then(|call| {
-                    self.w.seen.iter().find_map(|seen| match &seen.what {
-                        What::ToolStarted { call: c, tool_use, .. } if *c == call => {
-                            tool_use.clone()
-                        }
-                        _ => None,
-                    })
-                });
+                let tool_use = tool_use_of(*call);
                 if spawned.lifetime != Some(*lifetime)
                     || spawned.tool_use != tool_use
                     || spawned.resumed
@@ -123,18 +115,27 @@ impl Checker<'_> {
                     );
                 }
             }
-            What::Resuming { instructions, prompt, .. } => {
+            What::Resuming { instructions, prompt, parent, lifetime, call, .. } => {
                 let earlier: Vec<_> = of(&self.w.records, life.agent)
                     .filter(|record| record.append < life.from)
                     .collect();
                 let newest = earlier.last().map(|record| record.seq);
-                let lineage = self.lineage(life.agent).unwrap_or_default();
+                let lineage = match parent {
+                    Some(_) => self.ancestors_under(*parent),
+                    None => self.lineage(life.agent).unwrap_or_default(),
+                };
+                let tool_use = tool_use_of(*call);
                 if !spawned.resumed
-                    || spawned.lifetime != Some(Lifetime::Detached)
+                    || spawned.lifetime != Some(*lifetime)
+                    || spawned.tool_use != tool_use
                     || spawned.after != newest && !self.shared.contains(&life.agent)
                     || spawned.lineage.ancestors() != lineage
                 {
-                    wrong("resumed", format!("{spawned:?}, after {newest:?}"));
+                    let detail = format!(
+                        "{spawned:?}, after {newest:?}, asked for with {lifetime:?} by tool use \
+                         {tool_use:?}"
+                    );
+                    wrong("resumed", detail);
                 }
                 if self.shared.contains(&life.agent)
                     || !life.kept
@@ -244,6 +245,17 @@ impl Checker<'_> {
             .find_map(|append| append.starts().map(|spawned| spawned.lineage.ancestors().to_vec()))
     }
 
+    /// The ancestors of a sub-agent of `parent`, or of a root agent.
+    fn ancestors_under(&self, parent: Option<AgentId>) -> Vec<AgentId> {
+        let above = parent.and_then(|parent| self.lineage(parent)).unwrap_or_default();
+        parent.into_iter().chain(above).collect()
+    }
+
+    /// Whether `agent` is journaled as another's sub-agent than `parent`'s, or as a root agent.
+    fn is_anothers(&self, agent: AgentId, parent: AgentId) -> bool {
+        self.lineage(agent).is_some_and(|lineage| lineage != self.ancestors_under(Some(parent)))
+    }
+
     /// An agent runs once at a time in a runtime.
     fn runs_alone(&self, life: &Life, found: &mut Found) {
         let Some(started) = life.started else { return };
@@ -267,14 +279,14 @@ impl Checker<'_> {
     /// when what they belong to is stopped.
     fn late_starts(&self, found: &mut Found) {
         for (asked, what) in self.between(0, self.w.seen.len()) {
-            let (runtime, parent) = match what {
-                // Nothing but a shutdown ends a detached one.
-                What::Spawning { runtime, parent, lifetime, .. } => {
-                    (*runtime, parent.filter(|_| *lifetime != Lifetime::Detached))
-                }
-                What::Resuming { runtime, .. } => (*runtime, None),
-                _ => continue,
+            let (What::Spawning { runtime, parent, lifetime, .. }
+            | What::Resuming { runtime, parent, lifetime, .. }) = what
+            else {
+                continue;
             };
+            let runtime = *runtime;
+            // Nothing but a shutdown ends a detached one.
+            let parent = parent.filter(|_| *lifetime != Lifetime::Detached);
             let Some((returned, how)) = self.returned(asked) else { continue };
             if how == "dropped" || self.polled_late(asked, Some(returned)) {
                 continue;
@@ -330,12 +342,12 @@ impl Checker<'_> {
         }
     }
 
-    /// The life of the agent that asked for the spawn seen at `asked`, which may be over.
+    /// The life of the agent that asked for the spawn or resume seen at `asked`, which may be over.
     fn spawner(&self, asked: usize) -> Option<&Life> {
-        let What::Spawning { parent, run, .. } = self.w.seen[asked].what else { return None };
-        let parent = parent?;
+        let place = self.place(asked)?;
+        let parent = place.parent?;
         let mut lives = self.lives.iter();
-        let ran = lives.find(|life| life.agent == parent && life.started == Some(run));
+        let ran = lives.find(|life| life.agent == parent && life.started == Some(place.run));
         ran.or_else(|| self.life_of(parent, asked))
     }
 
@@ -414,6 +426,9 @@ impl Checker<'_> {
                     let What::Resuming { runtime, agent, .. } = &self.w.seen[*resume].what else {
                         continue;
                     };
+                    if self.spawner(*resume).is_some_and(|life| !self.is_sound(life)) {
+                        continue;
+                    }
                     (*resume, Some(*agent), *runtime, error)
                 }
                 What::Abandoned { agent, result: Outcome::Ok(()), .. } => {
@@ -435,7 +450,8 @@ impl Checker<'_> {
             let good = match error {
                 Error::ShutDown => self.is_going_down(runtime, seen.phase, i),
                 Error::Cancelled => match &self.w.seen[asked].what {
-                    What::Spawning { parent: Some(_), lifetime, .. } => {
+                    What::Spawning { parent: Some(_), lifetime, .. }
+                    | What::Resuming { parent: Some(_), lifetime, .. } => {
                         self.spawner(asked).is_none_or(|life| {
                             let stopped = self.cause_of(life).and_then(|(_, cause, _)| cause);
                             let down = self.shutting_down(runtime, seen.phase);
@@ -490,16 +506,22 @@ impl Checker<'_> {
                             || seed.iter().any(|message| rules::is_too_deep(message))
                     }
                     // It cannot follow a call that was open when the journal was read.
-                    What::Resuming { agent, prompt, .. } => {
+                    What::Resuming { agent, prompt, parent, lifetime, call, .. } => {
                         // Another runtime's write that is under way is not read yet.
                         let writes = self.appends.range(..asked).filter(|(_, append)| {
                             append.agent == *agent
                                 && append.done.is_none_or(|(done, _)| done > asked)
                         });
                         let from = writes.map(|(at, _)| at.saturating_sub(1)).min();
-                        prompt.is_some()
-                            && (from.unwrap_or(asked)..=i)
-                                .any(|at| !self.kept_parked(*agent, at).is_empty())
+                        let misplaced = parent.is_some_and(|parent| {
+                            let of_policy = *lifetime == Lifetime::Call && call.is_none();
+                            of_policy && !self.is_test_agent(parent)
+                                || self.is_anothers(*agent, parent)
+                        });
+                        misplaced
+                            || prompt.is_some()
+                                && (from.unwrap_or(asked)..=i)
+                                    .any(|at| !self.kept_parked(*agent, at).is_empty())
                     }
                     _ => false,
                 },

@@ -483,10 +483,27 @@ impl Actor {
                 Act::Fail => return Err(Halt::Failed),
                 Act::Panic if self.cx.is_some() => panic!("sim: an act panicked"),
                 Act::Panic => {}
-                Act::Resume { agent, give_up, instructions, prompt, elsewhere } => {
-                    if let (None, Some(id)) = (&self.cx, self.agent(To::Agent(*agent))) {
-                        let runtime = if *elsewhere { 1 } else { self.runtime };
-                        self.resume(runtime, id, *give_up, *instructions, *prompt).await;
+                Act::Resume { agent, give_up, instructions, prompt, elsewhere, under, join } => {
+                    let found = self.agent(To::Agent(*agent));
+                    let started = match (&self.cx, under, found) {
+                        (None, _, Some(id)) => {
+                            let runtime = if *elsewhere { 1 } else { self.runtime };
+                            let by = Actor { runtime, ..self.clone() };
+                            let lifetime = Lifetime::Detached;
+                            by.resume(id, lifetime, *give_up, *instructions, *prompt).await;
+                            found
+                        }
+                        (Some(_), Some(lifetime), Some(id)) => {
+                            self.resume(id, *lifetime, *give_up, *instructions, *prompt).await;
+                            found
+                        }
+                        (Some(_), Some(lifetime), None) => {
+                            self.spawn(*agent, *lifetime, *give_up, Inbox::Fresh).await
+                        }
+                        (None, _, None) | (Some(_), None, _) => None,
+                    };
+                    if let (Some(id), Some(wait)) = (started, join) {
+                        self.join(id, *wait).await;
                     }
                 }
                 Act::Abandon { agent } => {
@@ -815,24 +832,41 @@ impl Actor {
 
     async fn resume(
         &self,
-        runtime: usize,
         id: AgentId,
+        lifetime: Lifetime,
         give_up: Option<Micros>,
         instructions: Option<u8>,
         prompt: bool,
     ) {
-        let world = &self.world;
-        let (Some(harness), Some(entry)) = (world.harness(runtime), self.entry(id)) else { return };
+        let (world, runtime) = (&self.world, self.runtime);
+        let harness = world.harness(runtime);
+        let Some(entry) = self.entry(id) else { return };
+        if self.cx.is_none() && harness.is_none() {
+            return;
+        }
         let label = world.name(id);
         let version = instructions.or(world.plan.agents[entry].instructions);
         let instructions = version.map(|version| agent::instructions(version).text());
         let prompt = prompt.then(|| format!("prompt {}", world.number()));
-        let resuming = What::Resuming { runtime, agent: id, instructions, prompt: prompt.clone() };
+        let resuming = What::Resuming {
+            runtime,
+            agent: id,
+            instructions,
+            prompt: prompt.clone(),
+            parent: self.cx.as_ref().map(Cx::agent_id),
+            run: self.run,
+            lifetime,
+            call: self.call,
+        };
         let resume = world.saw(resuming);
         let agent = agent::agent(world, runtime, entry, &label, resume, version);
         let dropped = What::Resumed { resume, result: Outcome::Dropped };
         let waiting = Waiting { world, dropped: Some(dropped), gone: None };
-        let mut builder = harness.resume(id, agent);
+        let mut builder = match (&self.cx, &harness) {
+            (Some(cx), _) => cx.resume(id, agent, lifetime),
+            (None, Some(harness)) => harness.resume(id, agent),
+            (None, None) => unreachable!("a client resumes through a harness"),
+        };
         if let Some(prompt) = prompt {
             builder = builder.prompt(prompt);
         }
@@ -872,8 +906,9 @@ impl Actor {
         for id in self.world.with(|w| w.open_agents()) {
             if recovery.abandon {
                 self.abandon(id).await;
-            } else {
-                self.resume(self.runtime, id, None, recovery.instructions, recovery.prompt).await;
+            } else if !recovery.roots || self.world.with(|w| w.is_root(id)) {
+                let (instructions, prompt) = (recovery.instructions, recovery.prompt);
+                self.resume(id, Lifetime::Detached, None, instructions, prompt).await;
             }
         }
     }

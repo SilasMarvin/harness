@@ -45,12 +45,14 @@ pub struct AgentSpawned {
     /// `None` for a new agent, and for a resume journaled without the check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<u64>,
-    /// The parent's tool use whose call spawned the agent, if a tool spawned it.
+    /// The parent's tool use whose call spawned the agent, or resumed it with
+    /// [`Cx::resume`](crate::Cx::resume), if a tool did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_use: Option<String>,
-    /// What ends the agent in this run: the [`Lifetime`] a sub-agent was spawned with, and
-    /// [`Lifetime::Detached`] for a root agent and for a resumed one, which run under the
-    /// runtime. `None` in records journaled before lifetimes were recorded.
+    /// What ends the agent in this run: the [`Lifetime`] a sub-agent was spawned or resumed with
+    /// through a [`Cx`](crate::Cx), and [`Lifetime::Detached`] for an agent that a
+    /// [`Harness`](crate::Harness) spawned or resumed, which runs under the runtime. `None` in
+    /// records journaled before lifetimes were recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifetime: Option<Lifetime>,
 }

@@ -54,6 +54,7 @@ use crate::provider::UsageMeter;
 use crate::router::AGENT_TASK;
 use crate::router::Route;
 use crate::spawn::Lifetime;
+use crate::spawn::ResumeBuilder;
 use crate::spawn::SpawnBuilder;
 use crate::subscription::Event;
 use crate::terminal::run_tool_chain;
@@ -477,7 +478,8 @@ impl Cx {
         self.inner.driver.record(body)?.await.map(drop)
     }
 
-    /// Run `wait`, a wait for something outside the agent, such as a person's approval, with the
+    /// Run `wait`, a wait for something outside the agent, such as a person's approval or a
+    /// sub-agent that is [resumed](Self::resume) if it was started before, with the
     /// tool call this `Cx` was handed to parked: a shutdown of the harness, or the end of the
     /// process, then leaves the call unanswered, and a resumed agent runs it again from the start
     /// when it dispatches its open calls, rather than answering it with `unknown outcome`. A
@@ -647,6 +649,66 @@ impl Cx {
     /// [`execute`](crate::SpawnBuilder::execute) it.
     pub fn spawn(&self, agent: Agent, lifetime: Lifetime) -> SpawnBuilder<'_> {
         SpawnBuilder::sub_agent(self, agent, lifetime)
+    }
+
+    /// Begin resuming `id`, a sub-agent of this agent, from the journal as `agent`, under
+    /// `lifetime`, which says what ends it, as for [`spawn`](Self::spawn). So a tool call that a
+    /// resumed agent runs again can go on with the sub-agent it started before, and whatever stops
+    /// the call stops the sub-agent. Any call of this agent may resume it, also to give it a new
+    /// [`prompt`](crate::ResumeBuilder::prompt).
+    ///
+    /// Fails at [`execute`](crate::ResumeBuilder::execute) as `spawn` does for the lifetime, and
+    /// with [`Error::InvalidSpawn`], journaling nothing, when the journal holds `id` with another
+    /// lineage than a sub-agent of this agent has, such as a root agent's.
+    ///
+    /// For a call to go on with its sub-agent after a shutdown or a crash:
+    ///
+    /// - Give the sub-agent an id that the call finds again, such as a UUIDv5 of this agent's id
+    ///   and [`tool_use_id`](Self::tool_use_id), and say with
+    ///   [`or_spawn`](crate::ResumeBuilder::or_spawn) what starts it.
+    /// - Resume it inside [`parked`](Self::parked), and join it there. Otherwise the call is
+    ///   answered with `unknown outcome` instead of running again. What the sub-agent does
+    ///   meanwhile is journaled as its own, so the wait for it can be started again.
+    /// - Where several runtimes share the journal, try again after an [`Error::StaleResume`], a
+    ///   bounded number of times: the runtime that had the sub-agent before may have written to it
+    ///   as this one read it.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use harness_core::Agent;
+    /// use harness_core::AgentId;
+    /// use harness_core::Cx;
+    /// use harness_core::Error;
+    /// use harness_core::Lifetime;
+    /// use harness_core::Message;
+    /// use harness_core::Result;
+    ///
+    /// /// Called by a tool of an agent with `keep_parked_calls`.
+    /// async fn delegate(cx: &Cx, id: AgentId, agent: Agent, task: &str) -> Result<Arc<Message>> {
+    ///     cx.parked(async {
+    ///         let mut tries = 0;
+    ///         let sub_agent = loop {
+    ///             let first = vec![Arc::new(Message::user(task))];
+    ///             let resume = cx.resume(id, agent.clone(), Lifetime::Call).or_spawn(first);
+    ///             match resume.execute().await {
+    ///                 Err(Error::StaleResume(_)) if tries < 3 => tries += 1,
+    ///                 started => break started?,
+    ///             }
+    ///         };
+    ///         sub_agent.join().await
+    ///     })
+    ///     .await?
+    /// }
+    /// ```
+    ///
+    /// A sub-agent that has finished is resumed like any other, and its policy decides what it then
+    /// does: `harness_policies::Chat` returns the answer it finds without calling the model. One
+    /// that finished with [`Error::Cancelled`] is no exception. While its parent's call is
+    /// unanswered that is not final: it also finishes so when its parent fails, as when another
+    /// runtime has taken the parent over. What stopped the call for good is in the call's result.
+    pub fn resume(&self, id: AgentId, agent: Agent, lifetime: Lifetime) -> ResumeBuilder<'_> {
+        ResumeBuilder::sub_agent(self, id, agent, lifetime)
     }
 
     /// Build a `Cx` for testing a `Tool` outside an agent. The returned `Cx` belongs to a "test

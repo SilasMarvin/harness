@@ -316,6 +316,67 @@ async fn the_calls_of_sub_agents_finish_unless_the_agent_is_cancelled() {
     }
 }
 
+/// An agent whose policy answers its open calls first, and whose call `c`, parked, runs the
+/// sub-agent `id`.
+fn goes_on(id: AgentId, child: impl Fn() -> Agent + Send + Sync + 'static) -> Agent {
+    let delegate = tool("delegate", move |_, cx| {
+        let child = child();
+        async move {
+            let resume = cx.resume(id, child, Lifetime::Call);
+            let first = vec![Arc::new(Message::user("go"))];
+            let run = async { resume.or_spawn(first).execute().await?.join().await };
+            Ok(ToolValue::text(cx.parked(run).await??.text()))
+        }
+        .boxed()
+    });
+    let answers_first = policy(|session| {
+        async move {
+            session.dispatch(ONE).await?;
+            ToolLoop.run(session).await
+        }
+        .boxed()
+    });
+    Agent::new(provider([calls("delegate", &["c"])]), answers_first)
+        .tool(delegate)
+        .keep_parked_calls()
+}
+
+#[tokio::test]
+async fn an_interrupt_waits_for_the_call_of_a_resumed_sub_agent() {
+    let (id, document) = (AgentId::new(), Document::new());
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    // The first run is shut down with the sub-agent at work.
+    let waits = || looping([calls("hang", &["h"])]).tool(hang());
+    let agent = goes_on(id, waits);
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    while !brief(&journal.events_of(id)).contains(&"model_call_completed".into()) {
+        tokio::task::yield_now().await;
+    }
+    harness.shutdown().await;
+
+    let harness = Harness::builder(journal.clone()).build();
+    let write = document.clone();
+    let writes = move || looping(writes()).tool(write.writer());
+    let handle = harness.resume(handle.id(), goes_on(id, writes)).execute().await.unwrap();
+    document.half.reached().await;
+    handle.interrupt(None).unwrap();
+    yields().await;
+    let events = || {
+        let records = journal.records().into_iter();
+        brief(&records.map(|record| record.event).collect::<Vec<_>>())
+    };
+    assert!(!events().contains(&"interrupted".to_string()));
+    document.half.open();
+    assert!(matches!(handle.join().await, Err(Error::Interrupted)));
+    assert!(document.is_whole());
+    let events = events();
+    let at = |what: &str| events.iter().position(|e| e.contains(what)).expect(what);
+    assert!(at(r#"tool a="wrote""#) < at(r#"tool c="cancelled""#), "{events:?}");
+    assert!(at(r#"tool c="cancelled""#) < at("interrupted"), "{events:?}");
+    check_settled(&harness, &journal).await;
+}
+
 #[tokio::test]
 async fn a_dropped_dispatch_and_the_end_of_the_policy_wait_for_the_call() {
     for returns in [false, true] {

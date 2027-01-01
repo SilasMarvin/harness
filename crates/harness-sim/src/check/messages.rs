@@ -667,12 +667,17 @@ impl Checker<'_> {
         })
     }
 
-    /// The spawns by `agent` of sub-agents that belong to a call of it: where each was
+    /// The spawns and resumes by `agent` of sub-agents that belong to a call of it: where each was
     /// asked for, and where it failed or the sub-agent finished.
     fn spawns(&self, agent: AgentId) -> impl Iterator<Item = (usize, Option<usize>)> {
         self.between(0, self.w.seen.len()).filter_map(move |(i, what)| {
-            let What::Spawning { label, parent, lifetime, .. } = what else { return None };
-            if *parent != Some(agent) || *lifetime != Lifetime::Call {
+            let label = match what {
+                What::Spawning { label, .. } => label.clone(),
+                What::Resuming { agent, .. } => self.name(*agent),
+                _ => return None,
+            };
+            let place = self.place(i)?;
+            if place.parent != Some(agent) || place.lifetime != Lifetime::Call {
                 return None;
             }
             let life = self.lives.iter().find(|life| life.asked == i);
@@ -680,7 +685,8 @@ impl Checker<'_> {
                 Some(life) => life.finish.and_then(|at| self.appends[&at].done).map(|(at, _)| at),
                 None => {
                     let returned = self.returned(i).map(|(at, _)| at);
-                    let mine = self.appends.values().filter(|a| self.name(a.agent) == *label);
+                    let appends = self.appends.range(i..).map(|(_, append)| append);
+                    let mine = appends.filter(|append| self.name(append.agent) == label);
                     let done = mine.map(|append| append.done.map(|(done, _)| done));
                     // One that never ends comes first, as nothing does.
                     done.chain([returned])
