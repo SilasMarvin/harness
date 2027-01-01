@@ -449,7 +449,7 @@ impl Inner {
             agent: self.id,
             message: result.as_ref().ok().cloned(),
             error: result.as_ref().err().map(|failure| failure.text.clone()),
-            error_kind: result.as_ref().err().map(|failure| failure.kind),
+            error_kind: result.as_ref().err().map(|failure| failure.kind.clone()),
             cancel_cause: cause.map(Into::into),
         };
         self.result = Some(result);

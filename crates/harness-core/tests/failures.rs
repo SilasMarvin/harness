@@ -302,7 +302,7 @@ async fn what_an_api_sent_with_an_error_reaches_the_caller_but_no_event() {
         let json = serde_json::to_string(&event).unwrap();
         assert!(!json.contains(SENT) && !format!("{event:?}").contains(SENT), "{json}");
         if let Event::AgentFinished(finished) = &*event {
-            finish = Some((finished.error.clone().unwrap(), finished.error_kind));
+            finish = Some((finished.error.clone().unwrap(), finished.error_kind.clone()));
         }
     }
     let (text, kind) = finish.unwrap();
@@ -310,4 +310,26 @@ async fn what_an_api_sent_with_an_error_reaches_the_caller_but_no_event() {
     assert_eq!(kind, Some(ErrorKind::Provider(ProviderErrorKind::RateLimited)));
     let records = serde_json::to_string(&journal.records()).unwrap();
     assert!(records.contains("rate_limit_error") && !records.contains(SENT), "{records}");
+}
+
+#[tokio::test]
+async fn a_policy_fails_with_a_kind_of_its_own() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let down = || Error::Custom {
+        kind: "my_app.queue_unavailable".into(),
+        message: "the queue cannot be read".into(),
+    };
+    let fails = policy(move |_| async move { Err(down()) }.boxed());
+    let handle = harness.spawn(Agent::new(provider([]), fails)).prompt("go").execute().await;
+    let handle = handle.unwrap();
+    let Err(error) = handle.join().await else { panic!() };
+    assert!(matches!(&error, Error::Custom { kind, .. } if kind == "my_app.queue_unavailable"));
+    harness.shutdown().await;
+
+    let records = serde_json::to_string(&journal.records()).unwrap();
+    let records: Vec<Record> = serde_json::from_str(&records).unwrap();
+    let Event::AgentFinished(finished) = &*records.last().unwrap().event else { panic!() };
+    assert_eq!(finished.error.as_deref(), Some("the queue cannot be read"));
+    assert_eq!(finished.error_kind, Some(ErrorKind::Custom("my_app.queue_unavailable".into())));
 }

@@ -112,7 +112,7 @@ pub struct AgentFinished {
 }
 
 /// Reads a kind of any shape, which a later build may have journaled, as [`ErrorKind::Other`] if
-/// this build does not know it.
+/// this build does not know the shape.
 fn any_error_kind<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<ErrorKind>, D::Error> {
     let kind = Option::<Value>::deserialize(de)?;
     Ok(kind.map(|kind| ErrorKind::deserialize(kind).unwrap_or(ErrorKind::Other)))
