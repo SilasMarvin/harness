@@ -162,6 +162,19 @@ impl Session {
         self.cx.runtime().journal().load(self.cx.agent_id())
     }
 
+    /// The [`records`](Self::records) from this agent's newest context checkpoint on, that
+    /// checkpoint first, as [`Journal::load_resume`](crate::Journal::load_resume) returns them: all
+    /// of them if it has none. A journal can read these without what the checkpoint replaced.
+    ///
+    /// A custom event recorded before the checkpoint is not among them. Besides
+    /// [`checkpoint_context`](Self::checkpoint_context), context middleware that changes the
+    /// history writes a checkpoint, and so does a resume with changed
+    /// [`instructions`](crate::Agent::instructions). So use this for an event that stops mattering
+    /// then, or that can be recorded again.
+    pub fn records_since_checkpoint(&self) -> BoxStream<'static, Result<Record>> {
+        self.cx.runtime().journal().load_resume(self.cx.agent_id())
+    }
+
     /// The agent's tools.
     pub fn tools(&self) -> &Arc<ToolSet> {
         &self.cx.facts().tools
@@ -422,7 +435,7 @@ impl Session {
     async fn call_model(&self, request: ModelRequest, call: Request) -> Result<Outcome> {
         let request = checked_request(request)?;
         let waiting = self.begin(Asked::Call, Vec::new(), call);
-        self.run_model_chain(waiting, request, true).await
+        self.run_model_chain(waiting, &self.provider, request, true).await
     }
 
     /// Append `outcome`, a [`sample`](Self::sample) to keep, or the reply of a model call made
@@ -476,9 +489,24 @@ impl Session {
     /// answers tool uses the history left unanswered. Dropping the future stops the call; one that
     /// has its reply is still journaled and counted.
     pub async fn sample(&self, request: ModelRequest) -> Result<Outcome> {
+        self.sample_from(&self.provider, request).await
+    }
+
+    /// [`sample`](Self::sample) from `provider` in place of the agent's own, as for a summary by a
+    /// cheaper model. The agent's model middleware runs around the call, finds `provider` in
+    /// [`ModelCallReq::provider`] and may replace it. The events of the call name the model it
+    /// requested.
+    ///
+    /// The [`params`](ModelRequest::params) of a request from
+    /// [`build_request`](Self::build_request) are the agent's. Set those that `provider` needs.
+    pub async fn sample_from(
+        &self,
+        provider: &Arc<dyn Provider>,
+        request: ModelRequest,
+    ) -> Result<Outcome> {
         let request = checked_request(request)?;
         let waiting = self.begin(Asked::Sample, Vec::new(), Request::Sample);
-        let sampled = self.run_model_chain(waiting, request, false).await;
+        let sampled = self.run_model_chain(waiting, provider, request, false).await;
         self.view.show(self.driver().live());
         sampled
     }
@@ -489,6 +517,7 @@ impl Session {
     async fn run_model_chain(
         &self,
         mut waiting: Waiting,
+        provider: &Arc<dyn Provider>,
         request: ModelRequest,
         appends: bool,
     ) -> Result<Outcome> {
@@ -499,7 +528,7 @@ impl Session {
         let turn = appends.then(|| self.cx.turn() + 1);
         let (cx, call) = self.cx.for_chain(scope.id(), stop.clone()).for_call(turn);
         self.driver().model_call_started(waiting.op(), call.id(), turn);
-        let req = ModelCallReq { request, provider: Arc::clone(&self.provider), turn, cx };
+        let req = ModelCallReq { request, provider: Arc::clone(provider), turn, cx };
         let ended = until_stopped(&stop, self.model_chain.clone().run(req)).await;
         scope.close().await;
         let ended = ended.and_then(|outcome| {

@@ -233,4 +233,5 @@ ever started. Then:
   the program resumes it or abandons it with `Harness::abandon(id)`, and a new spawn at its id fails
   with `AlreadyJournaled`.
 - **Policy state outside the history is lost**, unless the policy recorded it with `Cx::record`; a
-  resumed policy reads it back with `Session::records`.
+  resumed policy reads it back with `Session::records`, or with `Session::records_since_checkpoint`
+  if it needs nothing from before the newest context checkpoint.

@@ -3,8 +3,10 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use async_trait::async_trait;
+use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentId;
 use harness_core::Block;
@@ -13,9 +15,12 @@ use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Message;
+use harness_core::ModelRequest;
 use harness_core::NoopJournal;
 use harness_core::Outcome;
 use harness_core::Policy;
+use harness_core::Provider;
+use harness_core::ProviderEvent;
 use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
@@ -716,4 +721,79 @@ async fn restored_counts_the_journaled_history_and_its_repair_but_not_new_input(
     let prompted = harness.resume(id, report()).prompt("again").execute().await.unwrap();
     assert_eq!(prompted.join().await.unwrap().text(), "4 of 5", "the prompt is new input");
     harness.shutdown().await;
+}
+
+/// A scripted provider that gives its model another name.
+struct Named(&'static str, ScriptedProvider);
+
+impl Provider for Named {
+    fn model(&self) -> &str {
+        self.0
+    }
+
+    fn complete(&self, request: ModelRequest) -> BoxStream<'static, ProviderEvent> {
+        self.1.complete(request)
+    }
+}
+
+/// Samples from the provider it holds, then calls the agent's.
+struct SampleElsewhere(Arc<Named>);
+
+#[async_trait]
+impl Policy for SampleElsewhere {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "SampleElsewhere".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let request = session.build_request().await?;
+        let mut aside = request.clone();
+        aside.params.temperature = Some(0.5);
+        let other: Arc<dyn Provider> = self.0.clone();
+        let sampled = session.sample_from(&other, aside).await?;
+        assert_eq!(sampled.message.text(), "aside");
+        assert_eq!(session.history().len(), 1);
+        Ok(session.call(request).await?.message)
+    }
+}
+
+/// Keeps the model each call was about to request.
+struct Models(Mutex<Vec<String>>);
+
+#[async_trait]
+impl Middleware<ModelCall> for Models {
+    async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
+        self.0.lock().unwrap().push(req.provider.model().to_string());
+        next.run(req).await
+    }
+}
+
+#[tokio::test]
+async fn a_sample_from_another_provider_runs_the_agents_layers_and_names_its_model() {
+    let other = Arc::new(Named("other", ScriptedProvider::new([Step::text("aside")])));
+    let own = Arc::new(Named("own", ScriptedProvider::new([Step::text("answer")])));
+    let models = Arc::new(Models(Mutex::default()));
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let agent = Agent::new(own.clone(), Arc::new(SampleElsewhere(other.clone())))
+        .layer_model(models.clone());
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "answer");
+    harness.shutdown().await;
+
+    assert_eq!(*models.0.lock().unwrap(), ["other", "own"]);
+    let temperatures = |named: &Named| -> Vec<Option<f32>> {
+        named.1.requests().iter().map(|request| request.params.temperature).collect()
+    };
+    assert_eq!(temperatures(&other), [Some(0.5)]);
+    assert_eq!(temperatures(&own), [None]);
+    let completed: Vec<_> = journal
+        .records()
+        .iter()
+        .filter_map(|record| match &*record.event {
+            Event::ModelCallCompleted(e) => Some((e.turn, e.model.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed, [(None, Some("other".into())), (Some(1), Some("own".into()))]);
 }

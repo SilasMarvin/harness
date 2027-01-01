@@ -4,6 +4,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use harness_core::Event;
 use harness_core::NoopJournal;
@@ -688,5 +689,62 @@ async fn cancellation_does_not_drop_preparation_and_durable_write_settles_before
         .unwrap();
     h.join().await.unwrap();
     assert!(h.snapshot().history.iter().any(|m| m.text() == "summary"));
+    harness.shutdown().await;
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Mark(String);
+
+impl CustomEvent for Mark {
+    const KIND: &'static str = "checkpoints.mark";
+}
+
+/// The marks in `records`, and the type of the first record.
+async fn marks(records: BoxStream<'static, Result<Record>>) -> (Vec<String>, String) {
+    let records: Vec<Record> = records.try_collect().await.unwrap();
+    let marks = records.iter().filter_map(Record::custom::<Mark>).map(|m| m.unwrap().0).collect();
+    let first = serde_json::to_value(&*records[0].event).unwrap();
+    (marks, first["event"].as_str().unwrap().into())
+}
+
+/// Records a mark before and after a checkpoint. Resumed, it reads them back.
+struct MarksAroundACheckpoint;
+
+#[async_trait]
+impl Policy for MarksAroundACheckpoint {
+    fn name(&self) -> std::borrow::Cow<'static, str> {
+        "MarksAroundACheckpoint".into()
+    }
+
+    async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
+        let owned = |marks: &[&str]| marks.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+        if session.restored_len() == 0 {
+            session.cx().record(&Mark("before".into())).await?;
+            let whole = marks(session.records()).await;
+            assert_eq!(whole.0, ["before"]);
+            assert_eq!(marks(session.records_since_checkpoint()).await, whole);
+            let replaced = replacement(session);
+            session.checkpoint_context(replaced).await?;
+            session.cx().record(&Mark("after".into())).await?;
+        }
+        assert_eq!(marks(session.records()).await.0, ["before", "after"]);
+        let since = marks(session.records_since_checkpoint()).await;
+        assert_eq!(since, (owned(&["after"]), "context_checkpoint".into()));
+        Ok(Arc::new(Message::assistant("read")))
+    }
+}
+
+#[tokio::test]
+async fn a_policy_reads_its_records_since_the_checkpoint() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal).build();
+    let agent = || {
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        Agent::new(provider, Arc::new(MarksAroundACheckpoint)).instructions("trusted")
+    };
+    let first = harness.spawn(agent()).seed(seed()).execute().await.unwrap();
+    first.join().await.unwrap();
+    let resumed = harness.resume(first.id(), agent()).execute().await.unwrap();
+    resumed.join().await.unwrap();
     harness.shutdown().await;
 }
