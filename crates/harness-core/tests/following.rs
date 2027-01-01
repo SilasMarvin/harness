@@ -6,22 +6,38 @@ mod common;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use common::Fault;
 use common::FaultyJournal;
 use common::looping;
 use common::policy;
 use common::provider;
 use futures::FutureExt;
+use futures::StreamExt;
 use futures::TryStreamExt;
+use futures::stream::BoxStream;
 use harness_core::Agent;
 use harness_core::AgentId;
+use harness_core::Delta;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Harness;
 use harness_core::Journal;
 use harness_core::Message;
+use harness_core::ModelRequest;
+use harness_core::Outcome;
+use harness_core::Provider;
+use harness_core::ProviderError;
+use harness_core::ProviderEvent;
+use harness_core::Result;
 use harness_core::Role;
+use harness_core::event::ModelAttemptFailed;
+use harness_core::event::ModelAttemptStarted;
 use harness_core::history;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::ModelCall;
+use harness_core::middleware::ModelCallReq;
+use harness_core::middleware::Next;
 use harness_testing::MemoryJournal;
 use harness_testing::Step;
 
@@ -81,8 +97,9 @@ impl Viewer {
                 self.draft =
                     turn.map(|turn| Draft { call: started.call, turn, text: String::new() });
             }
-            Event::ModelAttemptStarted(attempt) => {
-                if let Some(draft) = self.draft.as_mut().filter(|d| d.call == attempt.call) {
+            Event::ModelAttemptStarted(ModelAttemptStarted { call, .. })
+            | Event::ModelAttemptFailed(ModelAttemptFailed { call, .. }) => {
+                if let Some(draft) = self.draft.as_mut().filter(|draft| draft.call == *call) {
                     draft.text.clear();
                 }
             }
@@ -207,6 +224,56 @@ async fn a_viewer_shows_each_reply_once() {
         assert!(late.draft.is_none(), "no text of a call whose reply it holds: {event:?}");
     }
     assert_eq!(late.messages, viewer.messages);
+}
+
+/// Streams `half`, then fails.
+struct FailsHalfway;
+
+impl Provider for FailsHalfway {
+    fn model(&self) -> &str {
+        "fails-halfway"
+    }
+
+    fn complete(&self, _: ModelRequest) -> BoxStream<'static, ProviderEvent> {
+        let half = ProviderEvent::Delta(Delta::Text("half".into()));
+        let failed = ProviderEvent::Error(ProviderError::stream("the connection was lost"));
+        futures::stream::iter([half, failed]).boxed()
+    }
+}
+
+/// Never makes the next attempt after one that failed.
+struct BacksOff;
+
+#[async_trait]
+impl Middleware<ModelCall> for BacksOff {
+    async fn handle(&self, req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
+        assert!(next.run(req).await.is_err());
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn the_text_of_a_failed_attempt_is_gone_while_the_next_is_waited_for() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
+    let agent = Agent::new(Arc::new(FailsHalfway), Arc::new(common::ToolLoop))
+        .layer_model(Arc::new(BacksOff));
+    let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
+    let mut viewer = Viewer::new(journal, handle.id());
+    let mut text = String::new();
+    loop {
+        let event = events.recv().await.unwrap();
+        viewer.on(&event).await;
+        let shown = viewer.draft.as_ref().map(|draft| draft.text.clone()).unwrap_or_default();
+        if matches!(&*event, Event::ModelAttemptFailed(_)) {
+            assert_eq!((&*text, &*shown), ("half", ""));
+            break;
+        }
+        text = shown;
+    }
+    handle.cancel();
+    harness.shutdown().await;
 }
 
 /// The records hold a reply that no event announced.

@@ -74,9 +74,14 @@ impl Collaborative {
     /// Also end once a call to the tool `name` has returned a result that is not an error. A
     /// failed call is shown to the model like any other, so it can try again.
     ///
+    /// The other calls of that reply run too, but the model sees none of their results, a failure
+    /// included.
+    ///
     /// The agent's result is then the assistant message that made the call, which often has no
     /// text. The tool's result follows it in the agent's history, as
-    /// [`AgentHandle::snapshot`](harness_core::AgentHandle::snapshot) shows.
+    /// [`AgentHandle::snapshot`](harness_core::AgentHandle::snapshot) shows. A tool that returns a
+    /// sub-agent's final text, such as `harness_tools::TaskTool`, fails for a sub-agent that ends
+    /// without any.
     pub fn finish_on_tool(mut self, name: impl Into<String>) -> Self {
         self.finish_on_tool = Some(name.into());
         self

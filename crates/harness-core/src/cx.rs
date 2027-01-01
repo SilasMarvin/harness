@@ -663,9 +663,10 @@ impl Cx {
     ///
     /// For a call to go on with its sub-agent after a shutdown or a crash:
     ///
-    /// - Give the sub-agent an id that the call finds again, such as a UUIDv5 of this agent's id
-    ///   and [`tool_use_id`](Self::tool_use_id), and say with
-    ///   [`or_spawn`](crate::ResumeBuilder::or_spawn) what starts it.
+    /// - Give the sub-agent an id that the call finds again, such as a UUIDv5 of this agent's id,
+    ///   [`turn`](Self::turn) and [`tool_use_id`](Self::tool_use_id), and say with
+    ///   [`or_spawn`](crate::ResumeBuilder::or_spawn) what starts it. The turn is needed since a
+    ///   provider may use a tool use id again in a later reply.
     /// - Resume it inside [`parked`](Self::parked), and join it there. Otherwise the call is
     ///   answered with `unknown outcome` instead of running again. What the sub-agent does
     ///   meanwhile is journaled as its own, so the wait for it can be started again.
