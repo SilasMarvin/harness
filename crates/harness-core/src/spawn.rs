@@ -4,7 +4,7 @@
 //! collects the seed (a prompt or messages) and an optional inbox, then spawns at `execute()`
 //! time. The two differ in the lineage and scope they give the new agent.
 //! `Harness::resume(id, agent)` returns a [`ResumeBuilder`], which continues an agent from its
-//! journal.
+//! journal, or spawns it if it is told to and the journal holds no such agent.
 
 use std::mem::discriminant;
 use std::sync::Arc;
@@ -457,10 +457,8 @@ impl<'a> SpawnBuilder<'a> {
     ///
     /// Fails with [`Error::Journal`] when writing the agent's start fails. The journal may hold it
     /// nevertheless, seed included. As it may, an `AgentFinished` is then written, which the
-    /// journal can hold without the start. To go on with an id you chose, reserve it again and
-    /// spawn again. If that fails with `AlreadyJournaled`, the journal holds one of the two, so
-    /// [resume](Harness::resume) the agent. If its [`history`](crate::history) in the journal is
-    /// empty, the start was not kept, and the resume has to bring the seed.
+    /// journal can hold without the start. To go on with an id you chose, resume it with the seed
+    /// given to [`or_spawn`](ResumeBuilder::or_spawn), which uses it if the start was not kept.
     ///
     /// Dropping the future before the agent's `AgentSpawned` is being journaled gives the spawn up
     /// and journals nothing. Dropped later, the agent starts and runs as it would have.
@@ -494,6 +492,8 @@ impl<'a> SpawnBuilder<'a> {
 /// restored independently of the number of messages retained in checkpoint context. It reads the
 /// journal with `Journal::load_resume`, and runs under the runtime, whatever its lineage.
 ///
+/// With [`or_spawn`](Self::or_spawn), an agent that the journal does not hold is spawned instead.
+///
 /// Give it the tools it had, in the same order. A provider that
 /// [binds reasoning](crate::without_bound_thinking) to what came before it, the tools included,
 /// refuses a request in which they differ, unless it is told to drop that reasoning.
@@ -502,11 +502,12 @@ pub struct ResumeBuilder<'a> {
     id: AgentId,
     agent: Agent,
     seed: Vec<Arc<Message>>,
+    first: Option<Vec<Arc<Message>>>,
 }
 
 impl<'a> ResumeBuilder<'a> {
     pub(crate) fn new(harness: &'a Harness, id: AgentId, agent: Agent) -> Self {
-        Self { harness, id, agent, seed: Vec::new() }
+        Self { harness, id, agent, seed: Vec::new(), first: None }
     }
 
     /// Append a user message built from `prompt` to the seed.
@@ -518,6 +519,24 @@ impl<'a> ResumeBuilder<'a> {
     /// Append `messages` to the seed.
     pub fn seed(mut self, messages: Vec<Arc<Message>>) -> Self {
         self.seed.extend(messages);
+        self
+    }
+
+    /// If the journal holds no start of the agent, start it as a new root agent at this id, whose
+    /// history begins with `first`, after the agent's [`instructions`](crate::Agent::instructions)
+    /// and before what [`prompt`](Self::prompt) and [`seed`](Self::seed) bring. `first` is not used
+    /// for an agent that is resumed. Given again, it is appended to.
+    ///
+    /// An agent whose start failed to be written has none, though the journal may hold an
+    /// `AgentFinished` of it; see [`SpawnBuilder::execute`].
+    ///
+    /// [`execute`](Self::execute) then does not fail with [`Error::NotJournaled`], and fails with
+    /// [`Error::StaleResume`] also when the agent was started after the journal was read. That is
+    /// the last write of a process that has died, or another runtime that runs the agent. Only the
+    /// program can know which: with a journal that lets the newest resume take an agent, as the
+    /// PostgreSQL one does, executing this again takes the agent from that runtime.
+    pub fn or_spawn(mut self, first: Vec<Arc<Message>>) -> Self {
+        self.first.get_or_insert_default().extend(first);
         self
     }
 
@@ -547,13 +566,30 @@ impl<'a> ResumeBuilder<'a> {
     /// nothing; [`Tool::recover`](crate::Tool::recover) is stopped. Dropped later, the agent starts
     /// and runs as it would have.
     pub async fn execute(self) -> Result<AgentHandle> {
-        let Self { harness, id, agent, seed } = self;
+        let Self { harness, id, agent, mut seed, first } = self;
         let shared = &harness.shared;
         // Claim the id before reading its journal, so nothing in this runtime appends to it
         // between the read and the claim. The journal refuses the resume's `AgentSpawned` if
         // another runtime has appended since.
         let reservation = claim(shared, id).await?;
-        let records = load_records(shared, id).await?;
+        let records = match load_records(shared, id).await {
+            Err(Error::NotJournaled(_)) if first.is_some() => Vec::new(),
+            records => records?,
+        };
+        if let Some(mut first) = first
+            && records.iter().all(|record| matches!(&*record.event, Event::AgentFinished(_)))
+        {
+            first.append(&mut seed);
+            seed = first;
+        }
+        if records.is_empty() {
+            let parent = Parent::runtime(Lineage::root());
+            let spawned = run_spawn(shared, agent, seed, None, parent, Some(reservation)).await;
+            return spawned.map_err(|error| match error {
+                Error::AlreadyJournaled(at) if at == id => Error::StaleResume(id),
+                error => error,
+            });
+        }
         let parent = Parent::runtime(first_lineage(&records));
         let after = records.last().map(|record| record.seq);
         let resume = Resume { replay: replay(&records, Some(id))?, after };

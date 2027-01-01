@@ -272,8 +272,9 @@ impl Harness {
 
     /// Begin resuming agent `id` from the journal as `agent`; see
     /// [`ResumeBuilder`](crate::ResumeBuilder). Give it new input with
-    /// [`prompt`](crate::ResumeBuilder::prompt) or [`seed`](crate::ResumeBuilder::seed), then
-    /// [`execute`](crate::ResumeBuilder::execute) it.
+    /// [`prompt`](crate::ResumeBuilder::prompt) or [`seed`](crate::ResumeBuilder::seed), and say
+    /// with [`or_spawn`](crate::ResumeBuilder::or_spawn) what starts it if the journal does not
+    /// hold it, then [`execute`](crate::ResumeBuilder::execute) it.
     pub fn resume(&self, id: AgentId, agent: Agent) -> crate::spawn::ResumeBuilder<'_> {
         crate::spawn::ResumeBuilder::new(self, id, agent)
     }

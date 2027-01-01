@@ -206,7 +206,9 @@ PostgreSQL journal has none, and lets the newest resume take the agent. A resume
 if the agent has no record newer than the ones it read; otherwise it fails with `StaleResume` and
 journals nothing, and resuming again reads the newer ones. So of several programs sharing a journal
 that resume one agent from the same records, one does. A resume whose write fails otherwise may
-leave the agent open, and can be made again. Then:
+leave the agent open, and can be made again. `ResumeBuilder::or_spawn` starts an agent that the
+journal does not hold, for a program that gives an agent an id of its own and cannot tell whether it
+ever started. Then:
 
 - **A tool call may have run.** A call whose result was not journaled, and that its tool cannot
   recover (`Tool::recover`), is answered on resume with `unknown outcome: the process stopped while
