@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use harness_core::DynTool;
 use harness_core::Result;
 use harness_core::ToolError;
+use harness_core::ToolErrorKind;
 use harness_core::ToolValue;
 use harness_core::depth::MAX_DEPTH;
 use harness_core::depth::dismantle;
@@ -282,13 +283,15 @@ impl Middleware<ToolCall> for SchemaValidation {
             dismantle(req.input);
             return Err(ToolError::message(format!(
                 "invalid input for tool `{name}`:\n- /: it nests more than {MAX_DEPTH} levels deep"
-            )));
+            ))
+            .of_kind(ToolErrorKind::InvalidInput));
         }
         let input = validator(&self.inputs, &name, "input", &spec.input_schema)?;
         if let Some(errors) = violations(&input, &req.input)
             && !accepts_without_nulls(&input, &req.input, &mut { MAX_TRIES })
         {
-            return Err(ToolError::message(format!("invalid input for tool `{name}`:\n{errors}")));
+            return Err(ToolError::message(format!("invalid input for tool `{name}`:\n{errors}"))
+                .of_kind(ToolErrorKind::InvalidInput));
         }
         let output = output_validator(&self.outputs, &name, &tool)?;
         let value = next.run(req).await?;

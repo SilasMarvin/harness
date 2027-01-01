@@ -15,6 +15,7 @@ use serde_json::json;
 
 use crate::error::Error;
 use crate::error::Result;
+use crate::error::ToolErrorKind;
 
 /// The content of a message or tool result: an ordered list of blocks.
 pub type Content = Vec<Block>;
@@ -462,6 +463,11 @@ pub struct ToolResult {
     pub content: Content,
     /// Whether the call failed.
     pub is_error: bool,
+    /// Why it failed, for a program to read. The model sees only the content. `None` for a call
+    /// that succeeded, one whose tool gave no kind, and a result journaled before there were
+    /// kinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<ToolErrorKind>,
 }
 
 /// Model reasoning. `signature` is the provider's opaque integrity token, which must be sent back
@@ -760,6 +766,7 @@ mod tests {
             id: id.into(),
             content: text_content(text),
             is_error: false,
+            error_kind: None,
         };
         let message = Message::tool_results(vec![result("a", "first"), result("b", "second")]);
         assert_eq!(message.text(), "first\nsecond");

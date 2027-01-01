@@ -15,6 +15,7 @@ use crate::content::Content;
 use crate::content::Message;
 use crate::error::CancelCause;
 use crate::error::ErrorKind;
+use crate::error::ToolErrorKind;
 use crate::id::AgentId;
 use crate::lineage::Lineage;
 use crate::provider::StopReason;
@@ -307,6 +308,9 @@ pub struct ToolCallCompleted {
     pub content: Content,
     /// Whether the result is an error.
     pub is_error: bool,
+    /// Why the call failed, as in [`ToolResult::error_kind`](crate::ToolResult::error_kind).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<ToolErrorKind>,
     /// Where the call came from, as in its [`ToolCallStarted`].
     pub origin: ToolCallOrigin,
 }

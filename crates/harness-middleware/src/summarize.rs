@@ -220,6 +220,7 @@ fn source_content(content: &Content, path: &str) -> Content {
                 id: result.id.clone(),
                 content: source_content(&result.content, &path),
                 is_error: result.is_error,
+                error_kind: result.error_kind.clone(),
             }),
             Block::Text(_)
             | Block::Json(_)

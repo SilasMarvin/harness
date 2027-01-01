@@ -217,7 +217,8 @@ mod tests {
         let inner =
             ScriptedProvider::new(steps.into_iter().chain((0..9).map(|_| Step::text("ok"))));
         let provider = PreservedThinking::new(Arc::new(inner));
-        let result = ToolResult { id: "a".into(), content: vec![], is_error: false };
+        let result =
+            ToolResult { id: "a".into(), content: vec![], is_error: false, error_kind: None };
         let mut request = ModelRequest {
             messages: vec![Arc::new(Message::system("be brief")), Arc::new(Message::user("go"))],
             tools: vec![tool("Echo")],

@@ -38,6 +38,7 @@ fn messages() -> Vec<Arc<Message>> {
         id: "c1".into(),
         content: vec![image(Source::reference("a")), document(Source::reference("b"))],
         is_error: false,
+        error_kind: None,
     };
     vec![
         Arc::new(Message::new(Role::User, content).with_id("m")),

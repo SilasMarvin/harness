@@ -15,6 +15,7 @@ use crate::driver::checked_value;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
+use crate::error::ToolErrorKind;
 use crate::foreign;
 use crate::foreign::Guarded;
 use crate::middleware::ContextUpdate;
@@ -121,18 +122,20 @@ impl Terminal<ToolCall> for ToolCallTerminal {
             dismantle(req.input);
             return Err(ToolError::message(format!(
                 "invalid arguments: they nest more than {MAX_DEPTH} levels deep"
-            )));
+            ))
+            .of_kind(ToolErrorKind::InvalidInput));
         }
         if !req.input.is_object() {
             return Err(ToolError::message(format!(
                 "invalid arguments: expected a JSON object, got: {}",
                 truncated_raw(&req.input)
-            )));
+            ))
+            .of_kind(ToolErrorKind::InvalidInput));
         }
-        let tool = req
-            .tools
-            .get(&req.name)
-            .ok_or_else(|| ToolError::message(unknown_tool(&req.name, &req.tools)))?;
+        let tool = req.tools.get(&req.name).ok_or_else(|| {
+            ToolError::message(unknown_tool(&req.name, &req.tools))
+                .of_kind(ToolErrorKind::UnknownTool)
+        })?;
         if tool.must_finish() {
             req.cx.must_finish()?;
         }

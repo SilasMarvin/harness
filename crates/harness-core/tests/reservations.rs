@@ -158,7 +158,12 @@ fn spawning_into_each_others_reservations_fails() {
 async fn a_failed_spawn_does_not_make_the_next_agent_keep_parked_calls() {
     let harness = Harness::builder(Arc::new(NoopJournal)).build();
     let inbox = harness.reserve_inbox();
-    let result = ToolResult { id: "nobody".into(), content: text_content("x"), is_error: false };
+    let result = ToolResult {
+        id: "nobody".into(),
+        content: text_content("x"),
+        is_error: false,
+        error_kind: None,
+    };
     let orphan = Arc::new(Message::new(Role::Tool, vec![Block::from(result)]));
     let keeps = looping([]).keep_parked_calls();
     let refused = harness.spawn(keeps).seed(vec![orphan]).inbox(&inbox).execute().await;
@@ -188,7 +193,12 @@ async fn a_failed_spawn_leaves_its_reservation_as_it_was() {
     let inbox = harness.reserve_inbox();
     let first = sender.send(inbox.id(), text_content("first")).unwrap();
     for failures in 1..4 {
-        let result = ToolResult { id: "x".into(), content: text_content("x"), is_error: false };
+        let result = ToolResult {
+            id: "x".into(),
+            content: text_content("x"),
+            is_error: false,
+            error_kind: None,
+        };
         let orphan = Arc::new(Message::new(Role::Tool, vec![Block::from(result)]));
         let agent = looping([]).instructions("others").name("other").keep_parked_calls();
         let refused = harness.spawn(agent).seed(vec![orphan]).inbox(&inbox).execute().await;
@@ -224,7 +234,12 @@ async fn a_failed_spawn_does_not_tie_its_reservation_to_the_spawner() {
     let spawner = policy(move |session| {
         let own = own.clone();
         async move {
-            let result = ToolResult { id: "x".into(), content: text_content("x"), is_error: false };
+            let result = ToolResult {
+                id: "x".into(),
+                content: text_content("x"),
+                is_error: false,
+                error_kind: None,
+            };
             let orphan = Arc::new(Message::new(Role::Tool, vec![Block::from(result)]));
             let spawn = session.cx().spawn(looping([]), Lifetime::Agent).seed(vec![orphan]);
             assert!(matches!(spawn.inbox(&own).execute().await, Err(Error::InvalidSpawn(_))));

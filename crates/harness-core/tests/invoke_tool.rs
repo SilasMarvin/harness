@@ -154,6 +154,7 @@ async fn invoked_completions(events: &mut Events) -> Vec<ToolCallCompleted> {
                 content: e.content.clone(),
                 is_error: e.is_error,
                 origin: e.origin.clone(),
+                error_kind: None,
             });
         }
     }

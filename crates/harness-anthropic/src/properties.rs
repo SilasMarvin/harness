@@ -376,7 +376,9 @@ fn draw_history(tc: &TestCase) -> (Vec<Arc<Message>>, Vec<Marks>) {
                 let parts = ["a", "b"].map(mark);
                 let result = parts.iter().map(|mark| draw_marked(tc, mark)).collect();
                 let is_error = tc.draw(gs::booleans());
-                content.push(ToolResult { id: mark(""), content: result, is_error }.into());
+                content.push(
+                    ToolResult { id: mark(""), content: result, is_error, error_kind: None }.into(),
+                );
                 held.push(mark(""));
                 held.extend(parts);
             } else {

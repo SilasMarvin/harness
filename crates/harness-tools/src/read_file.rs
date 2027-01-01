@@ -269,7 +269,6 @@ fn split_lines(contents: &str) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
-    use harness_core::ToolValue;
     use hegel::generators as gs;
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
@@ -356,7 +355,8 @@ mod tests {
             .await
             .expect_err("relative path must be rejected");
         match err {
-            ToolError::Failed(ToolValue::Json(value)) => {
+            ToolError::Failed { value, .. } => {
+                let value = value.to_json();
                 assert_eq!(value["kind"], "path_not_absolute");
             }
             other => panic!("expected a structured failure, got {other:?}"),
@@ -371,7 +371,8 @@ mod tests {
         let err =
             call(json!({ "file_path": path })).await.expect_err("missing file must be rejected");
         match err {
-            ToolError::Failed(ToolValue::Json(value)) => {
+            ToolError::Failed { value, .. } => {
+                let value = value.to_json();
                 assert_eq!(value["kind"], "file_not_found")
             }
             other => panic!("expected a structured failure, got {other:?}"),
@@ -384,7 +385,10 @@ mod tests {
         let err =
             call(json!({ "file_path": dir.path() })).await.expect_err("directory must be rejected");
         match err {
-            ToolError::Failed(ToolValue::Json(value)) => assert_eq!(value["kind"], "is_directory"),
+            ToolError::Failed { value, .. } => {
+                let value = value.to_json();
+                assert_eq!(value["kind"], "is_directory")
+            }
             other => panic!("expected a structured failure, got {other:?}"),
         }
     }
@@ -397,7 +401,10 @@ mod tests {
 
         let err = call(json!({ "file_path": path })).await.expect_err("non-utf8 must be rejected");
         match err {
-            ToolError::Failed(ToolValue::Json(value)) => assert_eq!(value["kind"], "not_utf8"),
+            ToolError::Failed { value, .. } => {
+                let value = value.to_json();
+                assert_eq!(value["kind"], "not_utf8")
+            }
             other => panic!("expected a structured failure, got {other:?}"),
         }
     }
@@ -412,7 +419,8 @@ mod tests {
         let err =
             call(json!({ "file_path": path })).await.expect_err("large file must be rejected");
         match err {
-            ToolError::Failed(ToolValue::Json(value)) => {
+            ToolError::Failed { value, .. } => {
+                let value = value.to_json();
                 assert_eq!(value["kind"], "file_too_large");
                 assert_eq!(value["max_bytes"], MAX_FILE_BYTES);
                 assert!(value["size_bytes"].as_u64().expect("size_bytes") > MAX_FILE_BYTES);
@@ -431,7 +439,8 @@ mod tests {
             .await
             .expect_err("offset > line_count must be rejected");
         match err {
-            ToolError::Failed(ToolValue::Json(value)) => {
+            ToolError::Failed { value, .. } => {
+                let value = value.to_json();
                 assert_eq!(value["kind"], "invalid_offset");
                 assert_eq!(value["offset"], 99);
                 assert_eq!(value["line_count"], 3);

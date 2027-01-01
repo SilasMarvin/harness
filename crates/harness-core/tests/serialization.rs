@@ -56,6 +56,7 @@ fn blocks_round_trip() {
         id: "c1".into(),
         content: vec![Block::text("out")],
         is_error: false,
+        error_kind: None,
     });
     let v = serde_json::to_value(&t).unwrap();
     assert_eq!(v["type"], "tool_result");
@@ -152,6 +153,7 @@ fn events_round_trip_with_stable_tags() {
                 content: vec![harness_core::Block::text("ok")],
                 is_error: false,
                 origin: ToolCallOrigin::Invoked { parent_call: Some("c0".into()) },
+                error_kind: None,
             }),
         ),
         (

@@ -27,6 +27,7 @@ use crate::depth::to_value;
 use crate::error::Error;
 use crate::error::Result;
 use crate::error::ToolError;
+use crate::error::ToolErrorKind;
 use crate::foreign::Shared;
 use crate::id::AgentId;
 use crate::journal::Journal;
@@ -578,8 +579,10 @@ impl<T: Tool> DynTool for T {
         T::Output::schema()
     }
     async fn invoke(&self, input: Value, cx: Cx) -> Result<ToolValue, ToolError> {
-        let input = serde_json::from_value(input)
-            .map_err(|e| ToolError::message(format!("invalid arguments: {e}")))?;
+        let input = serde_json::from_value(input).map_err(|e| {
+            ToolError::message(format!("invalid arguments: {e}"))
+                .of_kind(ToolErrorKind::InvalidInput)
+        })?;
         self.call(input, cx).await?.into_value()
     }
     fn must_finish(&self) -> bool {

@@ -116,7 +116,7 @@ impl DynTool for FixtureTool {
             "journal_fail" => Err(Error::Journal("synthetic journal failure".into()).into()),
             "deny" => Err(ToolError::message("denied tool was executed")),
             "fail" => Err(ToolError::message("fixture failed")),
-            "fail_json" => Err(ToolError::Failed(ToolValue::Json(
+            "fail_json" => Err(ToolError::failed(ToolValue::Json(
                 json!({"kind": "file_not_found", "path": "/x"}),
             ))),
             "slow" => {
@@ -939,7 +939,7 @@ impl DynTool for Nests {
     }
     async fn invoke(&self, input: Value, _: Cx) -> harness_core::Result<ToolValue, ToolError> {
         let value = ToolValue::Json(nested(input["levels"].as_u64().unwrap_or(1) as usize));
-        if input["fail"] == true { Err(ToolError::Failed(value)) } else { Ok(value) }
+        if input["fail"] == true { Err(ToolError::failed(value)) } else { Ok(value) }
     }
 }
 
@@ -1115,7 +1115,7 @@ impl DynTool for Echoes {
         let fails = input.get("fail").is_some();
         self.inputs.lock().unwrap().push(input);
         let value = ToolValue::Json(self.value.clone());
-        if fails { Err(ToolError::Failed(value)) } else { Ok(value) }
+        if fails { Err(ToolError::failed(value)) } else { Ok(value) }
     }
 }
 

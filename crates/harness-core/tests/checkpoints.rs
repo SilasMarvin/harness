@@ -220,6 +220,7 @@ impl Policy for InvalidReplacements {
                 id: "orphan".into(),
                 content: text_content("x"),
                 is_error: false,
+                error_kind: None,
             }])),
         );
         assert!(session.checkpoint_context(bad).await.is_err());
@@ -517,6 +518,7 @@ async fn newest_unsupported_or_malformed_checkpoint_fails_instead_of_falling_bac
                 id: "orphan".into(),
                 content: text_content("x"),
                 is_error: false,
+                error_kind: None,
             }])));
         }
         journal

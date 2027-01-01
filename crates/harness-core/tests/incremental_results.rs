@@ -171,6 +171,7 @@ async fn resume_preserves_an_out_of_order_partial_result_and_repairs_only_missin
             id: "b".into(),
             content: text_content("b survived"),
             is_error: false,
+            error_kind: None,
         }]),
     ];
     let mut events: Vec<Arc<Event>> = vec![Arc::new(Event::from(AgentSpawned {

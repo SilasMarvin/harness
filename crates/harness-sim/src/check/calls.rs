@@ -11,6 +11,7 @@ use harness_core::Lifetime;
 use harness_core::Message;
 use harness_core::Role;
 use harness_core::StopReason;
+use harness_core::ToolErrorKind;
 use harness_core::ToolUse;
 use harness_core::render_text;
 use serde_json::Value;
@@ -394,8 +395,9 @@ impl Checker<'_> {
                     };
                     (stops.iter().any(shut), stops.iter().any(|stop| !shut(stop)))
                 };
+                let kind = result.error_kind.as_ref();
                 let good = match &*text {
-                    "orphan" => self.is_moves(life.agent),
+                    "orphan" => kind.is_none() && self.is_moves(life.agent),
                     "cancelled" => {
                         let (_, cancelled) = stopped();
                         let by_other = cancelled
@@ -408,20 +410,29 @@ impl Checker<'_> {
                         // The policy dropped its work, or returned with the call open.
                         let left = append.finishes() || self.drops_since_reply(life, at);
                         result.is_error
-                            && (interrupted || by_other || left || ran("cancelled", false))
+                            && match kind {
+                                Some(ToolErrorKind::Cancelled) => interrupted || by_other || left,
+                                Some(_) => false,
+                                None => ran("cancelled", false),
+                            }
                     }
                     text if text.starts_with("unknown outcome: ") => {
-                        result.is_error && !interrupted && stopped().0
+                        result.is_error
+                            && kind == Some(&ToolErrorKind::UnknownOutcome)
+                            && !interrupted
+                            && stopped().0
                     }
                     text if text.starts_with("tool panicked: sim: ") => {
-                        result.is_error && ran("panicked", false)
+                        result.is_error && kind.is_none() && ran("panicked", false)
                     }
-                    text if text.starts_with("unknown tool: ") => result.is_error && is_missing,
-                    text => ran(text, !result.is_error),
+                    text if text.starts_with("unknown tool: ") => {
+                        result.is_error && kind == Some(&ToolErrorKind::UnknownTool) && is_missing
+                    }
+                    text => kind.is_none() && ran(text, !result.is_error),
                 };
                 if !good {
                     let detail = format!(
-                        "{name}: append #{at} answers {} with `{text}`, an error: {}",
+                        "{name}: append #{at} answers {} with `{text}`, an error: {}, {kind:?}",
                         result.id, result.is_error
                     );
                     let cause = self.cause_of(life).and_then(|(_, cause, _)| cause);
@@ -826,7 +837,10 @@ impl Checker<'_> {
                 && tool_use.input.get("recovers").and_then(Value::as_bool) == Some(true);
             let good = match &*text {
                 "recovered" => recovers && !result.is_error,
-                text if text.starts_with("unknown outcome: ") => !recovers && result.is_error,
+                text if text.starts_with("unknown outcome: ") => {
+                    let kind = result.error_kind.as_ref();
+                    !recovers && result.is_error && kind == Some(&ToolErrorKind::UnknownOutcome)
+                }
                 text if text.starts_with("tool panicked while recovering: sim: ") => {
                     panicked && result.is_error
                 }

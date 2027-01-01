@@ -269,8 +269,14 @@ mod tests {
     #[test]
     fn a_tool_value_is_as_deep_as_the_json_a_program_receives() {
         let json = || Block::Json(Json { value: nested(3) });
-        let result =
-            |content| Block::ToolResult(ToolResult { id: "a".into(), content, is_error: false });
+        let result = |content| {
+            Block::ToolResult(ToolResult {
+                id: "a".into(),
+                content,
+                is_error: false,
+                error_kind: None,
+            })
+        };
         let values = [
             ToolValue::Json(nested(4)),
             ToolValue::Block(json()),
@@ -287,8 +293,14 @@ mod tests {
 
     #[test]
     fn a_message_holds_whatever_a_provider_parses_or_a_tool_returns() {
-        let result =
-            |content| Block::ToolResult(ToolResult { id: "a".into(), content, is_error: false });
+        let result = |content| {
+            Block::ToolResult(ToolResult {
+                id: "a".into(),
+                content,
+                is_error: false,
+                error_kind: None,
+            })
+        };
         let json = |levels| Block::Json(Json { value: deep(levels) });
         let results = |levels| (0..levels).fold(vec![Block::text("x")], |c, _| vec![result(c)]);
         let kept = |content| checked_content(content, "it").is_ok();
@@ -314,7 +326,12 @@ mod tests {
             Part::Json(deep(1_000_000)),
         ]));
         let results = (0..100_000).fold(Vec::new(), |content, _| {
-            vec![Block::ToolResult(ToolResult { id: "a".into(), content, is_error: false })]
+            vec![Block::ToolResult(ToolResult {
+                id: "a".into(),
+                content,
+                is_error: false,
+                error_kind: None,
+            })]
         });
         assert!(checked_content(results, "it").is_err());
     }

@@ -36,7 +36,8 @@ async fn lower_blocks_rewrites_matching_blocks_inside_tool_results_too() {
             data: "AA".into(),
         }))
     };
-    let result = ToolResult { id: "c1".into(), content: vec![image()], is_error: false };
+    let result =
+        ToolResult { id: "c1".into(), content: vec![image()], is_error: false, error_kind: None };
     let messages = vec![
         Arc::new(Message::new(Role::User, vec![image(), Block::text("hi")]).with_id("m")),
         uses(&["c1"]),

@@ -14,6 +14,7 @@ use harness_core::RedactedThinking;
 use harness_core::Role;
 use harness_core::Source;
 use harness_core::Thinking;
+use harness_core::ToolErrorKind;
 use harness_core::ToolResult;
 use harness_core::ToolUse;
 use serde::Deserialize;
@@ -70,15 +71,18 @@ fn blocks() -> Vec<Block> {
 #[test]
 fn blocks_built_now_are_written_as_the_journaled_ones() {
     let mut nested = blocks();
-    nested.push(ToolResult { id: "inner".into(), content: blocks(), is_error: true }.into());
+    nested.push(
+        ToolResult { id: "inner".into(), content: blocks(), is_error: true, error_kind: None }
+            .into(),
+    );
     let messages = [
         Message::new(Role::System, blocks()),
         Message::new(Role::User, blocks()),
         Message::new(Role::Assistant, blocks()),
         Message::new(Role::User, Vec::new()),
         Message::tool_results(vec![
-            ToolResult { id: "c1".into(), content: nested, is_error: false },
-            ToolResult { id: "c2".into(), content: Vec::new(), is_error: true },
+            ToolResult { id: "c1".into(), content: nested, is_error: false, error_kind: None },
+            ToolResult { id: "c2".into(), content: Vec::new(), is_error: true, error_kind: None },
         ]),
     ];
     for (message, line) in messages.iter().zip(MESSAGES.lines()) {
@@ -109,7 +113,24 @@ fn a_field_added_since_is_written_only_when_it_is_set() {
     let url = "https://a.b/c";
     let api = || Some("gemini".to_string());
     let thinking = Thinking { text: "hm".into(), signature: None, api: api(), unbound: true };
-    let blocks: [(Block, &str); 5] = [
+    let result = |error_kind| {
+        ToolResult { id: "t".into(), content: Vec::new(), is_error: true, error_kind }.into()
+    };
+    let other = |name: &str| Some(ToolErrorKind::Other(name.into()));
+    let blocks: [(Block, &str); 9] = [
+        (result(None), r#"{"type":"tool_result","id":"t","content":[],"is_error":true}"#),
+        (
+            result(Some(ToolErrorKind::UnknownOutcome)),
+            r#"{"type":"tool_result","id":"t","content":[],"is_error":true,"error_kind":"unknown_outcome"}"#,
+        ),
+        (
+            result(other("declined")),
+            r#"{"type":"tool_result","id":"t","content":[],"is_error":true,"error_kind":"declined"}"#,
+        ),
+        (
+            result(other("cancelled")),
+            r#"{"type":"tool_result","id":"t","content":[],"is_error":true,"error_kind":{"other":"cancelled"}}"#,
+        ),
         (Image::new(Source::url(url)).into(), r#"{"type":"image","url":"https://a.b/c"}"#),
         (
             Image::new(Source::typed_url("image/png", url)).into(),

@@ -24,6 +24,7 @@ use harness_core::Role;
 use harness_core::Source;
 use harness_core::Thinking;
 use harness_core::ToolChoice;
+use harness_core::ToolErrorKind;
 use harness_core::ToolResult;
 use harness_core::ToolSpec;
 use harness_core::ToolUse;
@@ -484,6 +485,7 @@ fn tool_result_emits_tool_use_id_with_is_error() {
             id: "c1".into(),
             is_error: true,
             content: vec![Block::text("boom")],
+            error_kind: None,
         })],
     ))]);
     let wire = p.build_wire(&req).unwrap();
@@ -493,6 +495,20 @@ fn tool_result_emits_tool_use_id_with_is_error() {
     assert_eq!(block["tool_use_id"], "c1");
     assert_eq!(block["is_error"], true);
     assert_eq!(block["content"][0]["text"], "boom");
+}
+
+#[test]
+fn the_kind_of_a_failed_call_is_not_sent() {
+    let sent = |error_kind| {
+        let content = vec![Block::text("boom")];
+        let result = ToolResult { id: "c1".into(), content, is_error: true, error_kind };
+        let request = request(vec![Arc::new(Message::tool_results(vec![result]))]);
+        serde_json::to_string(&provider().build_wire(&request).unwrap()).unwrap()
+    };
+    let plain = sent(None);
+    for kind in [ToolErrorKind::Cancelled, ToolErrorKind::Other("declined".into())] {
+        assert_eq!(sent(Some(kind)), plain);
+    }
 }
 
 #[test]
@@ -773,7 +789,12 @@ fn custom() -> Block {
 }
 
 fn tool_result(id: &str, content: harness_core::Content) -> Arc<Message> {
-    Arc::new(Message::tool_results(vec![ToolResult { id: id.into(), content, is_error: false }]))
+    Arc::new(Message::tool_results(vec![ToolResult {
+        id: id.into(),
+        content,
+        is_error: false,
+        error_kind: None,
+    }]))
 }
 
 fn assert_unsupported(req: ModelRequest, needle: &str) {
@@ -1746,7 +1767,7 @@ async fn a_blank_text_block_the_model_wrote_is_not_sent_back() {
 }
 
 fn failed_result(content: harness_core::Content) -> Arc<Message> {
-    let failed = ToolResult { id: "a".into(), content, is_error: true };
+    let failed = ToolResult { id: "a".into(), content, is_error: true, error_kind: None };
     Arc::new(Message::tool_results(vec![failed]))
 }
 
@@ -1810,8 +1831,14 @@ fn a_request_that_ends_without_its_blank_user_message_is_unsupported() {
 
 #[test]
 fn a_block_in_a_message_its_role_cannot_send_is_unsupported() {
-    let result =
-        || Block::ToolResult(ToolResult { id: "a".into(), content: ok(), is_error: false });
+    let result = || {
+        Block::ToolResult(ToolResult {
+            id: "a".into(),
+            content: ok(),
+            is_error: false,
+            error_kind: None,
+        })
+    };
     let text = || Block::text("loose");
     for (role, block, needle) in [
         (Role::Tool, text(), "`text` block in a tool message"),

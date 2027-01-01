@@ -172,7 +172,7 @@ impl Vm {
         let items = output.render(started.elapsed(), error.as_deref());
         match error {
             None => Ok(items),
-            Some(_) => Err(ToolError::Failed(ToolValue::Parts(items))),
+            Some(_) => Err(ToolError::failed(ToolValue::Parts(items))),
         }
     }
 

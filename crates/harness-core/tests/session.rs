@@ -623,6 +623,7 @@ impl Policy for AnswerThreeWays {
             id: "p".into(),
             content: harness_core::text_content("pushed"),
             is_error: false,
+            error_kind: None,
         };
         session.push(Message::tool_results(vec![pushed])).await?;
         assert_eq!(results(session, &outcome), [("p".into(), "pushed".into(), false)]);

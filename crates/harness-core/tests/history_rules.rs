@@ -59,7 +59,7 @@ fn tool_use(id: &str) -> Block {
 }
 
 fn result(id: &str) -> ToolResult {
-    ToolResult { id: id.into(), content: text_content("ok"), is_error: false }
+    ToolResult { id: id.into(), content: text_content("ok"), is_error: false, error_kind: None }
 }
 
 fn harness() -> (Harness, Arc<MemoryJournal>) {

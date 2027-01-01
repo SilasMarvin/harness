@@ -196,7 +196,12 @@ pub fn seed(world: &World, seed: Seed) -> Vec<Arc<Message>> {
     };
     let result = |id: &str| {
         let content = text_content("seeded result");
-        Message::tool_results(vec![ToolResult { id: id.into(), content, is_error: false }])
+        Message::tool_results(vec![ToolResult {
+            id: id.into(),
+            content,
+            is_error: false,
+            error_kind: None,
+        }])
     };
     let messages = match seed {
         Seed::Prompt => vec![user()],

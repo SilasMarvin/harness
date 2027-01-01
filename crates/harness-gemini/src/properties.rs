@@ -275,7 +275,9 @@ fn a_history_is_sent_whole_or_refused(tc: TestCase) {
                 let mark = format!("<{m}.{b}r>");
                 let (block, own) = draw_marked(&tc, &mark);
                 let is_error = tc.draw(gs::booleans());
-                content.push(ToolResult { id, content: vec![block], is_error }.into());
+                content.push(
+                    ToolResult { id, content: vec![block], is_error, error_kind: None }.into(),
+                );
                 marks.push((mark, own));
             }
         } else {

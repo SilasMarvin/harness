@@ -339,7 +339,7 @@ async fn a_value_nested_too_deep_fails_the_call_that_makes_it_alone() {
             assert!(matches!(cx.record(&Deep).await, Err(Error::Serde(_))));
             assert!(matches!(cx.emit(&Deep), Err(Error::Serde(_))));
             let value = ToolValue::Json(far_too_deep());
-            if input["fails"] == true { Err(ToolError::Failed(value)) } else { Ok(value) }
+            if input["fails"] == true { Err(ToolError::failed(value)) } else { Ok(value) }
         }
         .boxed()
     });
@@ -731,7 +731,7 @@ async fn a_nested_call_that_heard_of_another_shutdown_is_not_cancelled() {
         let tools = tools.clone();
         async move {
             let invoked = session.cx().invoke_tool(tools, "inner", json!({})).await;
-            let Err(ToolError::Failed(why)) = invoked else { panic!("{invoked:?}") };
+            let Err(ToolError::Failed { value: why, .. }) = invoked else { panic!("{invoked:?}") };
             Ok(Arc::new(Message::assistant(why.to_string())))
         }
         .boxed()

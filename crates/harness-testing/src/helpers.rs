@@ -167,7 +167,12 @@ mod tests {
     fn results(ids: &[&str]) -> Arc<Message> {
         let results = ids
             .iter()
-            .map(|id| ToolResult { id: (*id).into(), content: Vec::new(), is_error: false })
+            .map(|id| ToolResult {
+                id: (*id).into(),
+                content: Vec::new(),
+                is_error: false,
+                error_kind: None,
+            })
             .collect();
         Arc::new(Message::tool_results(results))
     }
