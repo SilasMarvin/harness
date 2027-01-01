@@ -70,10 +70,14 @@ const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 /// [`without_bound_thinking`](harness_core::without_bound_thinking) keeps the block.
 ///
 /// Reasoning marked as another API's, or as none's, is left out, and so is a message that held
-/// nothing else. A conversation begun with another provider goes on here only from a user message:
-/// while the last thing in it is the result of a call that provider's model made, the API refuses
-/// the request with a 400 for the thought the call lacks. A user message added after the result,
-/// such as "Continue from here.", is enough.
+/// nothing else.
+///
+/// The API refuses a request in which a call since the last user message has no thought, as one
+/// that another provider's model made has none. So that a conversation can move here at any point,
+/// also between the result of such a call and the next reply, the request then says "Continue from
+/// here." as the user after the result, unless a user or system message there is sent as the
+/// user's anyway. Only the request does: the history does not hold it. Later requests say it in the
+/// same place.
 ///
 /// # System messages
 ///
