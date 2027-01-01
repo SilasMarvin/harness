@@ -73,11 +73,9 @@ async fn a_spawn_at_a_chosen_id_whose_write_failed_can_be_gone_on_with() {
         });
         let harness = Harness::builder(faulty).build();
         let id = AgentId::new();
-        let spawn = async || {
-            let reservation = harness.reserve_inbox_at(id).unwrap();
-            harness.spawn(counts()).inbox(&reservation).prompt("go").execute().await
-        };
-        let failed = spawn().await.err();
+        let reservation = harness.reserve_inbox_at(id).unwrap();
+        let spawn = harness.spawn(counts()).inbox(&reservation).prompt("go");
+        let failed = spawn.execute().await.err();
         assert!(matches!(failed, Some(Error::Journal(_))), "{failed:?}");
         let journaled = brief(&journal.events_of(id));
         let kept: &[&str] = match (start, finish) {
@@ -87,22 +85,8 @@ async fn a_spawn_at_a_chosen_id_whose_write_failed_can_be_gone_on_with() {
         };
         assert_eq!(journaled, kept);
 
-        let agent = match spawn().await {
-            Err(Error::AlreadyJournaled(at)) => {
-                assert!(finish && at == id);
-                let resume = harness.resume(id, counts());
-                let resume = if common::journaled(&journal, id).await.is_empty() {
-                    resume.prompt("go")
-                } else {
-                    resume
-                };
-                resume.execute().await.unwrap()
-            }
-            spawned => {
-                assert!(!finish);
-                spawned.unwrap()
-            }
-        };
+        let first = vec![Arc::new(Message::user("go"))];
+        let agent = harness.resume(id, counts()).or_spawn(first).execute().await.unwrap();
         agent.join().await.unwrap();
         assert_eq!(brief_history(&agent.snapshot().history), [r#"user "go""#]);
         harness.shutdown().await;

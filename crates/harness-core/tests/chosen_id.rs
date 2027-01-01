@@ -1,9 +1,16 @@
-//! Spawning at a chosen id: the journal refuses a new agent at an id it already holds.
+//! Spawning at a chosen id: the journal refuses a new agent at an id it already holds, and a resume
+//! can start the one it lacks.
+
+mod common;
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::Next;
+use harness_core::middleware::Spawn;
+use harness_core::middleware::SpawnReq;
 use harness_core::*;
 use harness_testing::MemoryJournal;
 use harness_testing::ScriptedProvider;
@@ -89,6 +96,85 @@ async fn of_two_runtimes_spawning_at_one_id_exactly_one_succeeds() {
         journal.events_of(id).iter().filter(|e| matches!(***e, Event::AgentSpawned(_))).count();
     assert_eq!(spawns, 1);
     for harness in harnesses {
+        harness.shutdown().await;
+    }
+}
+
+fn user(text: &str) -> Vec<Arc<Message>> {
+    vec![Arc::new(Message::user(text))]
+}
+
+#[tokio::test]
+async fn or_spawn_starts_an_agent_once_and_resumes_it_after() {
+    let journal = Arc::new(MemoryJournal::new());
+    let harness = Harness::builder(journal.clone()).build();
+    let id = chosen();
+    let open = async |input: &str| {
+        let agent = waiting().instructions("be brief");
+        let resume = harness.resume(id, agent).prompt(input).or_spawn(user("first"));
+        let handle = resume.execute().await.unwrap();
+        handle.close_inbox();
+        handle.join().await.unwrap();
+        common::brief_history(&handle.snapshot().history)
+    };
+    let mut history = vec![r#"system "be brief""#, r#"user "first""#, r#"user "one""#];
+    assert_eq!(open("one").await, history);
+    history.push(r#"user "two""#);
+    assert_eq!(open("two").await, history);
+
+    let events = journal.events_of(id);
+    let resumed: Vec<bool> = events
+        .iter()
+        .filter_map(|event| match &**event {
+            Event::AgentSpawned(spawned) => Some(spawned.resumed),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resumed, [false, true]);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn or_spawn_spawns_without_a_journal() {
+    let harness = Harness::builder(Arc::new(NoopJournal)).build();
+    let agent = harness.resume(chosen(), waiting()).or_spawn(user("first"));
+    let agent = agent.execute().await.unwrap();
+    assert_eq!(common::brief_history(&agent.snapshot().history), [r#"user "first""#]);
+    harness.shutdown().await;
+}
+
+/// Holds a spawn until it is let on, by when its resume has read the journal.
+struct Held(Arc<common::Gate>);
+
+#[async_trait]
+impl Middleware<Spawn> for Held {
+    async fn handle(&self, req: SpawnReq, next: Next<Spawn>) -> Result<AgentHandle> {
+        self.0.hold().await;
+        next.run(req).await
+    }
+}
+
+#[tokio::test]
+async fn or_spawn_reports_an_agent_started_meanwhile_as_a_stale_resume() {
+    let journal = Arc::new(MemoryJournal::new());
+    let [late, early] = [(); 2].map(|()| Harness::builder(journal.clone()).build());
+    let id = chosen();
+    let gate = common::Gate::new();
+    let held = waiting().layer_spawn(Arc::new(Held(gate.clone())));
+    let lost = late.resume(id, held).or_spawn(user("late")).execute();
+    let start = async {
+        gate.reached().await;
+        let started = early.resume(id, waiting()).or_spawn(user("early")).execute().await.unwrap();
+        started.close_inbox();
+        started.join().await.unwrap();
+        gate.open();
+    };
+    let (lost, ()) = tokio::join!(lost, start);
+    assert!(matches!(lost.err(), Some(Error::StaleResume(at)) if at == id));
+
+    let again = late.resume(id, waiting()).or_spawn(user("late")).execute().await.unwrap();
+    assert_eq!(common::brief_history(&again.snapshot().history), [r#"user "early""#]);
+    for harness in [late, early] {
         harness.shutdown().await;
     }
 }
