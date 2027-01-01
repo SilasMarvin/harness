@@ -3,8 +3,9 @@
 //! `Harness::spawn(agent)` and `Cx::spawn(agent, lifetime)` both return a [`SpawnBuilder`], which
 //! collects the seed (a prompt or messages) and an optional inbox, then spawns at `execute()`
 //! time. The two differ in the lineage and scope they give the new agent.
-//! `Harness::resume(id, agent)` returns a [`ResumeBuilder`], which continues an agent from its
-//! journal, or spawns it if it is told to and the journal holds no such agent.
+//! `Harness::resume(id, agent)` and `Cx::resume(id, agent, lifetime)` return a [`ResumeBuilder`],
+//! which continues an agent from its journal, or spawns it if it is told to and the journal holds
+//! no such agent. They differ in the same way.
 
 use std::mem::discriminant;
 use std::sync::Arc;
@@ -59,7 +60,8 @@ use crate::terminal::ContextUpdateTerminal;
 use crate::tool::ToolSet;
 use crate::watched::Signal;
 
-/// What a sub-agent spawned with [`Cx::spawn`](crate::Cx::spawn) runs under, and so what ends it.
+/// What a sub-agent spawned with [`Cx::spawn`](crate::Cx::spawn), or resumed with
+/// [`Cx::resume`](crate::Cx::resume), runs under, and so what ends it.
 /// Cancelling the spawning agent cancels a sub-agent of any lifetime but `Detached`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,6 +80,7 @@ pub enum Lifetime {
 }
 
 /// What a [`SpawnBuilder`] spawns from.
+#[derive(Clone, Copy)]
 enum Spawner<'a> {
     /// A root agent of this runtime.
     Harness(&'a Harness),
@@ -202,16 +205,14 @@ async fn load_records(runtime: &RuntimeShared, id: AgentId) -> Result<Vec<Record
     }
 }
 
-/// Checkpoints carry the original lineage even when earlier spawn records are skipped.
-fn first_lineage(records: &[Record]) -> Lineage {
-    records
-        .iter()
-        .find_map(|r| match &*r.event {
-            Event::ContextCheckpoint(checkpoint) => Some(checkpoint.lineage.clone()),
-            Event::AgentSpawned(spawned) => Some(spawned.lineage.clone()),
-            _ => None,
-        })
-        .unwrap_or_else(Lineage::root)
+/// The lineage the agent of `records` was first spawned with, unless they hold no start of it.
+/// Checkpoints carry it even when earlier spawn records are skipped.
+fn first_lineage(records: &[Record]) -> Option<Lineage> {
+    records.iter().find_map(|r| match &*r.event {
+        Event::ContextCheckpoint(checkpoint) => Some(checkpoint.lineage.clone()),
+        Event::AgentSpawned(spawned) => Some(spawned.lineage.clone()),
+        _ => None,
+    })
 }
 
 /// What a resume read of its agent.
@@ -231,6 +232,11 @@ impl Drop for Waited {
         self.0.fire(&mut after);
         after.run();
     }
+}
+
+/// What a start fails with once what was to end the new agent, a scope of `parent`, has stopped.
+fn stop_error(parent: &Driver) -> Error {
+    parent.stop_cause().map_or(Error::Cancelled, |cause| CancelCause::from(cause).into())
 }
 
 /// Runs the runtime's spawn middleware, then the child agent's, then [`start`]. Fails with
@@ -267,9 +273,6 @@ async fn run_spawn(
         live,
         over: waited.0.clone(),
         failed: failed.clone(),
-    };
-    let stop_error = |parent: &Driver| {
-        parent.stop_cause().map_or(Error::Cancelled, |cause| CancelCause::from(cause).into())
     };
     let stopped = async {
         let Some((parent, stopped)) = &parents else {
@@ -479,8 +482,9 @@ impl<'a> SpawnBuilder<'a> {
 }
 
 /// Builder for continuing an agent from its journal. Constructed by
-/// [`Harness::resume`](crate::Harness::resume). Optionally give the agent new input with
-/// [`prompt`](Self::prompt) and [`seed`](Self::seed), then call [`execute`](Self::execute).
+/// [`Harness::resume`](crate::Harness::resume) or [`Cx::resume`](crate::Cx::resume). Optionally
+/// give the agent new input with [`prompt`](Self::prompt) and [`seed`](Self::seed), then call
+/// [`execute`](Self::execute).
 ///
 /// The resumed agent takes the id it is resumed from and the lineage of its first
 /// `AgentSpawned`, and starts from its [`history`](crate::history) in the journal, which is not
@@ -490,7 +494,8 @@ impl<'a> SpawnBuilder<'a> {
 /// `unknown outcome` error result. Changed [`instructions`](crate::Agent::instructions) are then
 /// applied with a context checkpoint, and the seed, if any, follows. Its lifetime turn counter is
 /// restored independently of the number of messages retained in checkpoint context. It reads the
-/// journal with `Journal::load_resume`, and runs under the runtime, whatever its lineage.
+/// journal with `Journal::load_resume`. Resumed with `Harness::resume` it runs under the runtime,
+/// whatever its lineage, and with `Cx::resume` under the agent or the call of that `Cx`.
 ///
 /// With [`or_spawn`](Self::or_spawn), an agent that the journal does not hold is spawned instead.
 ///
@@ -498,7 +503,7 @@ impl<'a> SpawnBuilder<'a> {
 /// [binds reasoning](crate::without_bound_thinking) to what came before it, the tools included,
 /// refuses a request in which they differ, unless it is told to drop that reasoning.
 pub struct ResumeBuilder<'a> {
-    harness: &'a Harness,
+    spawner: Spawner<'a>,
     id: AgentId,
     agent: Agent,
     seed: Vec<Arc<Message>>,
@@ -506,8 +511,16 @@ pub struct ResumeBuilder<'a> {
 }
 
 impl<'a> ResumeBuilder<'a> {
-    pub(crate) fn new(harness: &'a Harness, id: AgentId, agent: Agent) -> Self {
-        Self { harness, id, agent, seed: Vec::new(), first: None }
+    pub(crate) fn root(harness: &'a Harness, id: AgentId, agent: Agent) -> Self {
+        Self::new(Spawner::Harness(harness), id, agent)
+    }
+
+    pub(crate) fn sub_agent(cx: &'a Cx, id: AgentId, agent: Agent, lifetime: Lifetime) -> Self {
+        Self::new(Spawner::Cx(cx, lifetime), id, agent)
+    }
+
+    fn new(spawner: Spawner<'a>, id: AgentId, agent: Agent) -> Self {
+        Self { spawner, id, agent, seed: Vec::new(), first: None }
     }
 
     /// Append a user message built from `prompt` to the seed.
@@ -522,8 +535,9 @@ impl<'a> ResumeBuilder<'a> {
         self
     }
 
-    /// If the journal holds no start of the agent, start it as a new root agent at this id, whose
-    /// history begins with `first`, after the agent's [`instructions`](crate::Agent::instructions)
+    /// If the journal holds no start of the agent, start it as a new agent at this id: a root agent
+    /// with `Harness::resume`, and a sub-agent, as `Cx::spawn` does, with `Cx::resume`. Its history
+    /// begins with `first`, after the agent's [`instructions`](crate::Agent::instructions)
     /// and before what [`prompt`](Self::prompt) and [`seed`](Self::seed) bring. `first` is not used
     /// for an agent that is resumed. Given again, it is appended to.
     ///
@@ -548,11 +562,11 @@ impl<'a> ResumeBuilder<'a> {
     /// holds nothing for it, and with [`Error::ShutDown`] once [`Harness::shutdown`] has been
     /// called. Fails with [`Error::InvalidTools`] and [`Error::InvalidSpawn`], journaling nothing,
     /// for tools, params and a seed that [`SpawnBuilder::execute`] refuses, the seed judged as what
-    /// follows the restored history. Also fails with [`Error::StaleResume`], journaling nothing,
-    /// when another runtime sharing the journal wrote to the agent or removed it after this resume
-    /// read it; resuming again reads its current records. It fails with [`Error::HeldElsewhere`],
-    /// journaling nothing, when the journal refuses it because another runtime runs the agent, as
-    /// the SQLite journal does.
+    /// follows the restored history, and as [`Cx::resume`] says for its own. Also fails with
+    /// [`Error::StaleResume`], journaling nothing, when another runtime sharing the journal
+    /// wrote to the agent or removed it after this resume read it; resuming again reads its
+    /// current records. It fails with [`Error::HeldElsewhere`], journaling nothing, when the
+    /// journal refuses it because another runtime runs the agent, as the SQLite journal does.
     ///
     /// Fails with [`Error::Journal`] when reading the agent's records fails, which journals
     /// nothing, and when writing its start fails, which may have journaled it. All a resume appends
@@ -566,15 +580,32 @@ impl<'a> ResumeBuilder<'a> {
     /// nothing; [`Tool::recover`](crate::Tool::recover) is stopped. Dropped later, the agent starts
     /// and runs as it would have.
     pub async fn execute(self) -> Result<AgentHandle> {
-        let Self { harness, id, agent, mut seed, first } = self;
-        let shared = &harness.shared;
+        let Self { spawner, id, agent, mut seed, first } = self;
+        let (shared, mut parent) = match spawner {
+            Spawner::Harness(harness) => (&harness.shared, Parent::runtime(Lineage::root())),
+            Spawner::Cx(cx, lifetime) => (cx.runtime(), Parent::agent(cx, lifetime)?),
+        };
         // Claim the id before reading its journal, so nothing in this runtime appends to it
         // between the read and the claim. The journal refuses the resume's `AgentSpawned` if
         // another runtime has appended since.
-        let reservation = claim(shared, id).await?;
-        let records = match load_records(shared, id).await {
-            Err(Error::NotJournaled(_)) if first.is_some() => Vec::new(),
-            records => records?,
+        let read = async {
+            let reservation = claim(shared, id).await?;
+            let records = match load_records(shared, id).await {
+                Err(Error::NotJournaled(_)) if first.is_some() => Vec::new(),
+                records => records?,
+            };
+            Ok::<_, Error>((reservation, records))
+        };
+        let (reservation, records) = match &parent.under {
+            None => read.await?,
+            Some(under) => {
+                let stopped = under.stopped();
+                tokio::select! {
+                    biased;
+                    () = stopped.signal().wait() => return Err(stop_error(under.driver())),
+                    read = read => read?,
+                }
+            }
         };
         if let Some(mut first) = first
             && records.iter().all(|record| matches!(&*record.event, Event::AgentFinished(_)))
@@ -583,14 +614,20 @@ impl<'a> ResumeBuilder<'a> {
             seed = first;
         }
         if records.is_empty() {
-            let parent = Parent::runtime(Lineage::root());
             let spawned = run_spawn(shared, agent, seed, None, parent, Some(reservation)).await;
             return spawned.map_err(|error| match error {
                 Error::AlreadyJournaled(at) if at == id => Error::StaleResume(id),
                 error => error,
             });
         }
-        let parent = Parent::runtime(first_lineage(&records));
+        if let Some(lineage) = first_lineage(&records) {
+            if matches!(spawner, Spawner::Cx(..)) && lineage != parent.lineage {
+                return Err(Error::InvalidSpawn(format!(
+                    "agent {id} is not this agent's sub-agent"
+                )));
+            }
+            parent.lineage = lineage;
+        }
         let after = records.last().map(|record| record.seq);
         let resume = Resume { replay: replay(&records, Some(id))?, after };
         run_spawn(shared, agent, seed, Some(resume), parent, Some(reservation)).await

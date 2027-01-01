@@ -10,6 +10,10 @@ a design; declined ones stay declined unless the reason stops holding.
 - **One receive path** in place of `Session::recv`, `Session::try_recv` and
   `Cx::wait_for_delivery`. The wait restarts the interruptible unit of work only through the
   agent's own `Cx`, which one path would have to keep.
+- **Stopping sub-agents as a shutdown does when their parent's journal fails.** They are cancelled,
+  so one whose parent another runtime has taken over can finish with `Cancelled`, its calls in
+  progress answered `cancelled`. Resuming it loses that step and nothing else, as `Cx::resume` says.
+  The cause a failed write gives is the kernel's, so changing it changes the proofs.
 
 ## Declined
 
@@ -36,6 +40,12 @@ a design; declined ones stay declined unless the reason stops holding.
   depth and live-agent limits are checked against the whole runtime by construction.
 - **`Harness::record`.** Every journaled event belongs to an agent, so custom events are recorded
   through that agent's `Cx::record`.
+- **Resuming an agent's sub-agents with it.** `Harness::resume` resumes one agent, under the
+  runtime. It was the only way to resume once agent trees no longer spanned runtimes, when a
+  resumed sub-agent had no live parent to run under. `Cx::resume` gives it one, and leaves it to the
+  call that needs the sub-agent, which knows its `Agent` and whether its work is still wanted.
+- **Refusing a `Cx::resume` of a sub-agent that another call of the agent spawned.** Going on with
+  an earlier sub-agent in a later call, with a new prompt, is a use of it. The program chose the id.
 - **Journal migration helpers.** Old journals load as written: serialized fields keep their shape,
   an unknown event loads as `Event::Unknown`, and an event that a build must understand says so
   under `needs`.

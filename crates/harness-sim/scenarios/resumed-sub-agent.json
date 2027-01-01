@@ -1,0 +1,15 @@
+{
+  "agents": [
+    {"policy": "Chat", "keeps_parked": true,
+     "replies": [{"calls": [{"acts": [{"Park": {"acts": [{"Resume": {"agent": 1, "under": "call", "join": 1000}}]}}]}]}]},
+    {"policy": "Chat", "keeps_parked": true, "must_finish": {"act": true},
+     "replies": [{"wait": 10, "calls": [{"acts": [{"Wait": 20}]}]},
+                 {"wait": 10, "calls": [{"acts": [{"Wait": 20}]}]}]}
+  ],
+  "clients": [
+    [{"Spawn": {"agent": 0, "lifetime": "detached"}}, {"Wait": 15}, "Shutdown",
+     {"Resume": {"agent": 0, "elsewhere": true}}, {"Wait": 15},
+     {"Interrupt": {"to": {"Agent": 0}, "note": "None"}}]
+  ],
+  "recovery": {"roots": true}
+}

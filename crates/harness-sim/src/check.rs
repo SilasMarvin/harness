@@ -299,6 +299,16 @@ fn elsewhere(ending: Ending) -> String {
     format!("the call failed with the error of another agent or harness: {}", ending.error())
 }
 
+/// Where a spawn or resume puts its agent.
+struct Place {
+    parent: Option<AgentId>,
+    /// Where the policy of the parent whose `Cx` it uses was seen to start.
+    run: usize,
+    lifetime: Lifetime,
+    /// The call of a tool or of middleware it is made in.
+    call: Option<u64>,
+}
+
 struct Checker<'a> {
     plan: &'a Plan,
     w: &'a State,
@@ -503,6 +513,7 @@ impl Checker<'_> {
             }
             let resumed = spawned.resumed;
             let asked = self.asked(append);
+            let place = asked.and_then(|asked| self.place(asked));
             lives.push(Life {
                 asked: asked.unwrap_or(from),
                 phase: append.phase,
@@ -512,9 +523,14 @@ impl Checker<'_> {
                 to: self.end_of(append.phase),
                 kept,
                 resumed,
-                parent: if resumed { None } else { spawned.lineage.parent() },
-                lifetime: match spawned.lifetime {
-                    Some(lifetime) if !resumed => lifetime,
+                parent: match &place {
+                    Some(place) if resumed => place.parent,
+                    _ if resumed => None,
+                    _ => spawned.lineage.parent(),
+                },
+                lifetime: match (&place, spawned.lifetime) {
+                    (Some(place), _) if resumed => place.lifetime,
+                    (_, Some(lifetime)) if !resumed => lifetime,
                     _ => Lifetime::Detached,
                 },
                 started: None,
@@ -529,6 +545,17 @@ impl Checker<'_> {
             self.fill(life);
         }
         lives
+    }
+
+    /// Where the spawn or resume seen at `asked` puts its agent.
+    fn place(&self, asked: usize) -> Option<Place> {
+        match self.w.seen[asked].what {
+            What::Spawning { parent, run, lifetime, call, .. }
+            | What::Resuming { parent, run, lifetime, call, .. } => {
+                Some(Place { parent, run, lifetime, call })
+            }
+            _ => None,
+        }
     }
 
     /// Where the spawn or resume that made `append` was seen, if it starts an agent.
@@ -1357,13 +1384,8 @@ impl Checker<'_> {
     /// than a shutdown.
     fn call_ended(&self, life: &Life, at: usize) -> bool {
         let (Lifetime::Call, Some(parent)) = (life.lifetime, life.parent) else { return false };
-        let name = self.w.name(life.agent);
-        let call = self.between(0, life.from).find_map(|(_, what)| match what {
-            What::Spawning { label, call, .. } if *label == name => Some(*call),
-            _ => None,
-        });
         // A sub-agent of the policy itself belongs to no call.
-        let Some(Some(call)) = call else { return true };
+        let Some(call) = self.place(life.asked).and_then(|place| place.call) else { return true };
         self.between(0, at).any(|(_, what)| match what {
             What::ToolStarted { call: c, invoked: true, .. } => *c == call,
             What::ToolEnded { call: c, stopped: false, .. } => *c == call,

@@ -45,6 +45,8 @@ pub struct Recovery {
     /// Resume each with instructions of this version rather than its own.
     pub instructions: Option<u8>,
     pub prompt: bool,
+    /// Leave sub-agents to the calls of their parents that run again.
+    pub roots: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -314,6 +316,13 @@ pub enum Act {
         /// In a second runtime that shares the journal.
         #[serde(default)]
         elsewhere: bool,
+        /// Through the `Cx` of whoever does this, which is to have one, for this lifetime. The
+        /// agent is spawned if there is none yet. Without it only a client resumes.
+        #[serde(default)]
+        under: Option<Lifetime>,
+        /// Then join it for at most this long.
+        #[serde(default)]
+        join: Option<Micros>,
     },
     Abandon {
         agent: usize,
@@ -826,6 +835,7 @@ impl Generator {
                 abandon: self.rng.one_in(8),
                 instructions: self.maybe(3, |g| g.rng.below(3) as u8),
                 prompt: self.rng.one_in(3),
+                roots: self.rng.one_in(2),
             },
             journal_dropped: self.maybe(25, Self::callback).unwrap_or_default(),
         }
@@ -866,6 +876,8 @@ impl Generator {
                 instructions: None,
                 prompt: false,
                 elsewhere: false,
+                under: None,
+                join: None,
             },
         };
         vec![one]
@@ -1112,7 +1124,10 @@ impl Generator {
     fn tool_act(&mut self) -> Act {
         if self.parks && self.depth < 2 && self.rng.one_in(5) {
             self.depth += 1;
-            let acts = self.many(2, Self::tool_act);
+            let mut acts = self.many(2, Self::tool_act);
+            if self.rng.one_in(3) {
+                acts.push(self.resume_under(Lifetime::Call));
+            }
             self.depth -= 1;
             return Act::Park { acts, give_up: self.maybe(4, Self::time) };
         }
@@ -1159,7 +1174,10 @@ impl Generator {
             19..=23 => {
                 let lifetimes = [Lifetime::Call, Lifetime::Agent, Lifetime::Detached];
                 let lifetime = *self.rng.pick(&lifetimes);
-                self.spawn(lifetime)
+                match self.rng.one_in(4) {
+                    true => self.resume_under(lifetime),
+                    false => self.spawn(lifetime),
+                }
             }
             24 => Act::HoldToken,
             25 | 26 if self.depth < 2 => {
@@ -1225,6 +1243,21 @@ impl Generator {
             instructions: self.maybe(3, |g| g.rng.below(3) as u8),
             prompt: self.rng.one_in(2),
             elsewhere: self.rng.one_in(8),
+            under: None,
+            join: None,
+        }
+    }
+
+    /// Goes on with a sub-agent, or spawns it.
+    fn resume_under(&mut self, lifetime: Lifetime) -> Act {
+        Act::Resume {
+            agent: self.rng.below(self.agents),
+            give_up: self.maybe(8, Self::time),
+            instructions: self.maybe(6, |g| g.rng.below(3) as u8),
+            prompt: self.rng.one_in(3),
+            elsewhere: false,
+            under: Some(lifetime),
+            join: (!self.rng.one_in(4)).then(|| self.time()),
         }
     }
 
