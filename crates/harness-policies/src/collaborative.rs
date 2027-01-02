@@ -178,7 +178,7 @@ impl Collaborative {
                 Ok(request) => session.step(request, self.turns.max_tool_concurrency).await,
                 Err(e) => Err(e),
             };
-            let outcome = match stepped {
+            let outcome = match self.turns.on_refused.recover(session, stepped).await {
                 Err(Error::Interrupted) => {
                     self.interrupted(session, work).await?;
                     if session.is_inbox_closed() {
@@ -186,7 +186,10 @@ impl Collaborative {
                     }
                     continue;
                 }
-                outcome => outcome?,
+                outcome => match outcome? {
+                    Some(outcome) => outcome,
+                    None => continue,
+                },
             };
             unseen = false;
             if self.has_finished(session)

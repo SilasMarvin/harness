@@ -31,6 +31,7 @@ use harness_core::middleware::ToolCallReq;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::StructuredOutput;
 use harness_policies::Turns;
 use harness_tools::BashOptions;
@@ -410,6 +411,7 @@ fn turns(on_max_tokens: OnMaxTokens, max: u32) -> Turns {
     Turns {
         on_max_tokens,
         max_turns: NonZeroU32::new(max),
+        on_refused: OnRefused::Fail,
         max_tool_concurrency: NonZeroUsize::new(8).unwrap(),
     }
 }

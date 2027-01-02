@@ -14,6 +14,7 @@
 //! use harness_core::NoopJournal;
 //! use harness_policies::Chat;
 //! use harness_policies::OnMaxTokens;
+//! use harness_policies::OnRefused;
 //! use harness_policies::Turns;
 //! use showcase_term as term;
 //!
@@ -22,6 +23,7 @@
 //! let turns = Turns {
 //!     on_max_tokens: OnMaxTokens::Fail,
 //!     max_turns: None,
+//!     on_refused: OnRefused::Fail,
 //!     max_tool_concurrency: NonZeroUsize::new(8).unwrap(),
 //! };
 //! let agent = Agent::new(term::provider(16_000)?, Arc::new(Chat::new(turns))).name("helper");

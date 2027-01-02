@@ -7,6 +7,7 @@ use harness_core::NoopJournal;
 use harness_core::middleware::*;
 use harness_core::*;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::Turns;
 use harness_testing::ScriptedProvider;
 
@@ -58,6 +59,7 @@ fn turns() -> Turns {
     Turns {
         on_max_tokens: OnMaxTokens::Fail,
         max_turns: None,
+        on_refused: OnRefused::Fail,
         max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     }
 }

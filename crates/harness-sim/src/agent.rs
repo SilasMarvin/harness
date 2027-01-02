@@ -52,6 +52,7 @@ use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
 use harness_policies::Collaborative;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::Service;
 use harness_policies::StructuredOutput;
 use harness_policies::Turns;
@@ -180,6 +181,7 @@ fn policy(world: &Arc<World>, runtime: usize, plan: &AgentPlan, label: &str) -> 
             prompt: CONTINUE_PROMPT.into(),
         },
         max_turns: plan.max_turns.and_then(NonZeroU32::new),
+        on_refused: OnRefused::Fail,
         max_tool_concurrency: at_once,
     };
     // Notes each delivery as the policy appends it, holding what it holds by default.

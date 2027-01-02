@@ -18,6 +18,7 @@ use harness_core::Provider;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::Turns;
 
 mod broadcast;
@@ -47,6 +48,7 @@ async fn main() -> Result<()> {
             prompt: CONTINUE_PROMPT.into(),
         },
         max_turns: None,
+        on_refused: OnRefused::Fail,
         max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     };
     let agent = Agent::new(provider, Arc::new(Chat::new(turns))).name("main").tool(review);

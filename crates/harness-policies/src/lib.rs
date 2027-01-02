@@ -27,13 +27,15 @@
 //! [`Service`] and [`Collaborative`] record a [`Served`] each time they end the work deliveries
 //! brought, naming those deliveries and how it ended.
 //!
-//! Custom policies can reuse [`run_until_end_turn`], [`TurnLoop`], and [`start`].
+//! Custom policies can reuse [`run_until_end_turn`], [`TurnLoop`], [`start`] and
+//! [`leave_out_refused`].
 //!
 //! [`Error::Interrupted`]: harness_core::Error::Interrupted
 
 mod chat;
 mod collaborative;
 mod delivery;
+mod refused;
 mod serve;
 mod service;
 mod structured;
@@ -42,6 +44,9 @@ mod turns;
 pub use chat::Chat;
 pub use collaborative::Collaborative;
 pub(crate) use delivery::DeliveryMessage;
+pub use refused::Notice;
+pub use refused::OnRefused;
+pub use refused::leave_out_refused;
 pub use serve::ServeEnd;
 pub use serve::Served;
 pub use serve::Serving;

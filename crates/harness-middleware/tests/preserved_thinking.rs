@@ -24,6 +24,7 @@ use harness_middleware::TurnLimit;
 use harness_middleware::TurnWarning;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::Turns;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
@@ -36,6 +37,7 @@ fn chat() -> Arc<Chat> {
     Arc::new(Chat::new(Turns {
         on_max_tokens: OnMaxTokens::Fail,
         max_turns: NonZeroU32::new(8),
+        on_refused: OnRefused::Fail,
         max_tool_concurrency: NonZeroUsize::MIN,
     }))
 }

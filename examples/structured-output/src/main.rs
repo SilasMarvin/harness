@@ -16,6 +16,7 @@ use harness_core::Harness;
 use harness_core::NoopJournal;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::StructuredOutput;
 use harness_policies::Turns;
 use schemars::JsonSchema;
@@ -52,6 +53,7 @@ async fn main() -> Result<()> {
             prompt: CONTINUE_PROMPT.into(),
         },
         max_turns: None,
+        on_refused: OnRefused::Fail,
         max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     };
     let policy = StructuredOutput::<Itinerary>::new(turns, NonZeroU32::new(3).unwrap()).check(

@@ -28,6 +28,7 @@ use harness_core::Provider;
 use harness_journal_sqlite::SqliteJournal;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::Service;
 use harness_policies::Turns;
 use harness_tools::BashOptions;
@@ -66,6 +67,7 @@ fn coder(provider: Arc<dyn Provider>, cwd: &Path) -> Result<Agent> {
         // ACP has a stop reason for a reply that was cut off.
         on_max_tokens: OnMaxTokens::Fail,
         max_turns: NonZeroU32::new(100),
+        on_refused: OnRefused::Fail,
         max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     };
     Ok(Agent::new(provider, Arc::new(Service::new(Arc::new(Chat::new(turns)))))

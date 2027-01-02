@@ -26,6 +26,7 @@ use harness_core::ToolError;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::Service;
 use harness_policies::Turns;
 use harness_tools::BashOptions;
@@ -406,6 +407,7 @@ fn turns(max: u32) -> Turns {
             prompt: CONTINUE_PROMPT.into(),
         },
         max_turns: NonZeroU32::new(max),
+        on_refused: OnRefused::Fail,
         max_tool_concurrency: NonZeroUsize::new(8).unwrap(),
     }
 }

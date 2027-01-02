@@ -32,6 +32,7 @@ use harness_middleware::Summarize;
 use harness_middleware::SummarizeOptions;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::Turns;
 use harness_testing::MemoryJournal;
 use schemars::JsonSchema;
@@ -87,6 +88,7 @@ fn agent(provider: Arc<dyn Provider>, effort: Effort) -> Agent {
     let chat = Chat::new(Turns {
         on_max_tokens: OnMaxTokens::Fail,
         max_turns: NonZeroU32::new(12),
+        on_refused: OnRefused::Fail,
         max_tool_concurrency: NonZeroUsize::MIN,
     });
     Agent::new(provider, Arc::new(chat))

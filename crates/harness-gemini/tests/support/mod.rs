@@ -19,6 +19,7 @@ use harness_core::ToolValue;
 use harness_journal_jsonl::JsonlJournal;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::Turns;
 use serde_json::Value;
 use serde_json::json;
@@ -218,6 +219,7 @@ pub fn agent(provider: impl Provider + 'static) -> Agent {
     let chat = Chat::new(Turns {
         on_max_tokens: OnMaxTokens::Fail,
         max_turns: None,
+        on_refused: OnRefused::Fail,
         max_tool_concurrency: NonZeroUsize::MIN,
     });
     Agent::new(Arc::new(provider), Arc::new(chat)).tool(Arc::new(Look(AtomicUsize::new(0))))

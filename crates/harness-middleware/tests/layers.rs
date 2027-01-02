@@ -28,6 +28,7 @@ use harness_middleware::TurnLimit;
 use harness_middleware::TurnWarning;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::ServeEnd;
 use harness_policies::Served;
 use harness_policies::Service;
@@ -413,6 +414,7 @@ fn agent(limits: &Limits, provider: Arc<dyn Provider>) -> Agent {
     let turns = Turns {
         on_max_tokens: OnMaxTokens::Fail,
         max_turns: NonZeroU32::new(6),
+        on_refused: OnRefused::Fail,
         max_tool_concurrency: NonZeroUsize::new(2).unwrap(),
     };
     let summarize = Summarize::new(SummarizeOptions {
