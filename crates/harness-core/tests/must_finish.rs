@@ -242,6 +242,36 @@ async fn a_call_is_stopped_once_the_calls_in_it_that_must_finish_have() {
 }
 
 #[tokio::test]
+async fn the_token_of_a_call_waits_for_the_calls_in_it_that_must_finish() {
+    let document = Document::new();
+    let tools = Arc::new(ToolSet::new(vec![document.writer()]).unwrap());
+    let (give, given) = std::sync::mpsc::channel();
+    let (reached, returned) = (document.half.clone(), Gate::new());
+    let over = returned.clone();
+    let leaves = tool("leaves", move |_, cx| {
+        let (tools, reached, over) = (tools.clone(), reached.clone(), over.clone());
+        give.send(cx.cancel_token()).unwrap();
+        async move {
+            tokio::spawn(async move { cx.invoke_tool(tools, "write", json!({})).await });
+            reached.reached().await;
+            over.open();
+            Ok(ToolValue::text("left"))
+        }
+        .boxed()
+    });
+    let run = Run::of(looping([calls("leaves", &["a"]), Step::text("done")]).tool(leaves)).await;
+    timeout(SOON, returned.hold()).await.expect("the call returns");
+    yields().await;
+    let token = given.recv().unwrap();
+    assert!(!token.is_cancelled(), "the call in it runs");
+    document.half.open();
+    timeout(SOON, token.cancelled()).await.expect("the call in it has ended");
+    assert!(document.is_whole());
+    assert_eq!(run.join().await.unwrap().text(), "done");
+    run.settle().await;
+}
+
+#[tokio::test]
 async fn once_a_call_is_to_stop_no_other_call_in_it_starts_that_must_finish() {
     let (first, second) = (Document::new(), Document::new());
     let ready = Gate::new();

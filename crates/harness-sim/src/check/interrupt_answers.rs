@@ -45,10 +45,11 @@ impl Checker<'_> {
     pub(super) fn interrupt_answers(&mut self) {
         let mut found = Found::new();
         for made in self.made() {
-            // A life that is being started as the one before it ends may have either's answer.
+            // One made before the inbox of a life was there came at what was there before, such as
+            // a start that failed, which left no life.
             let lives = self.sound().filter(|life| {
                 (life.agent, life.runtime) == (made.agent, made.runtime)
-                    && (life.asked..life.to).contains(&made.begun)
+                    && (self.has_inbox_from(life)..life.to).contains(&made.begun)
             });
             let wrong: Vec<_> = lives.map(|life| self.wrong_answer(life, &made)).collect();
             if let Some(Some((tag, why))) = wrong.iter().find(|wrong| wrong.is_some())
