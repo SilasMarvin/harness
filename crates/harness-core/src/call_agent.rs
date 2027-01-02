@@ -34,7 +34,7 @@ const TRIES: usize = 4;
 pub(crate) fn call_agent_id(parent: AgentId, turn: u32, call: &str, key: &str) -> AgentId {
     let length = call.len() as u64;
     let parts = [&turn.to_be_bytes()[..], &length.to_be_bytes(), call.as_bytes(), key.as_bytes()];
-    Uuid::new_v5(&parent.uuid(), &parts.concat()).into()
+    Uuid::new_v5(&Uuid::from(parent), &parts.concat()).into()
 }
 
 /// How a sub-agent ended.

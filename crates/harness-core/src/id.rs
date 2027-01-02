@@ -21,15 +21,17 @@ impl AgentId {
     pub fn new() -> Self {
         AgentId(Uuid::now_v7())
     }
-
-    pub(crate) fn uuid(self) -> Uuid {
-        self.0
-    }
 }
 
 impl From<Uuid> for AgentId {
     fn from(uuid: Uuid) -> Self {
         AgentId(uuid)
+    }
+}
+
+impl From<AgentId> for Uuid {
+    fn from(id: AgentId) -> Self {
+        id.0
     }
 }
 
@@ -59,6 +61,12 @@ mod tests {
         let back: AgentId = serde_json::from_value(json).unwrap();
         assert_eq!(back, id);
         assert_eq!(id.to_string().parse::<AgentId>().unwrap(), id);
+    }
+
+    #[test]
+    fn converts_to_the_uuid_it_was_made_from() {
+        let uuid = Uuid::new_v4();
+        assert_eq!(Uuid::from(AgentId::from(uuid)), uuid);
     }
 
     #[test]

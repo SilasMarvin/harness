@@ -128,11 +128,6 @@ struct Sql {
     find: Arc<str>,
 }
 
-/// The UUID of `agent`, which its string is.
-pub(crate) fn uuid(agent: AgentId) -> Uuid {
-    agent.to_string().parse().expect("an agent id is a UUID")
-}
-
 impl Batch {
     pub(crate) fn of(events: &[Arc<Event>]) -> Result<Self, Error> {
         let mut batch = Self {
@@ -172,7 +167,7 @@ impl Batch {
             let json = event.to_json().map_err(|_| {
                 error(format!("`{tag}` cannot be journaled: Event::to_json refuses it"))
             })?;
-            batch.event_agents.push(uuid(agent));
+            batch.event_agents.push(agent.into());
             batch.checkpoints.push(matches!(**event, Event::ContextCheckpoint(_)));
             batch.events.push(json);
         }
@@ -189,7 +184,7 @@ impl Batch {
 
     /// The agents whose part of this batch passes `filter`.
     fn agents_where(&self, filter: impl Fn(&Part) -> bool) -> Vec<Uuid> {
-        self.agents.iter().filter(|(_, part)| filter(part)).map(|(id, _)| uuid(*id)).collect()
+        self.agents.iter().filter(|(_, part)| filter(part)).map(|(id, _)| Uuid::from(*id)).collect()
     }
 }
 

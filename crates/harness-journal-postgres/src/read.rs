@@ -19,7 +19,6 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::Schema;
-use crate::append::uuid;
 use crate::error::error;
 use crate::retry::Expired;
 use crate::retry::until;
@@ -116,7 +115,7 @@ impl Reader {
         from: From,
     ) -> BoxStream<'static, Result<Record, Error>> {
         Box::pin(async_stream::try_stream! {
-            let agent = uuid(agent);
+            let agent = Uuid::from(agent);
             let first = match from {
                 // No record has a sequence past the column's largest.
                 From::Seq(seq) => match i64::try_from(seq) {
@@ -158,7 +157,7 @@ impl Reader {
         before: Option<u64>,
     ) -> BoxStream<'static, Result<Record, Error>> {
         Box::pin(async_stream::try_stream! {
-            let agent = uuid(agent);
+            let agent = Uuid::from(agent);
             // No record has a sequence past the column's largest.
             let before = before.and_then(|before| i64::try_from(before).ok());
             let mut last = before.map_or(i64::MAX, |before| before - 1);
@@ -185,7 +184,9 @@ impl Reader {
     /// How the last run of `agent` stands.
     pub(crate) async fn last_run(&self, agent: AgentId) -> Result<Option<LastRun>, Error> {
         let row: Vec<(bool, Option<String>)> = self
-            .fetch(|| sqlx::query_as(AssertSqlSafe(self.sql.last_run.clone())).bind(uuid(agent)))
+            .fetch(|| {
+                sqlx::query_as(AssertSqlSafe(self.sql.last_run.clone())).bind(Uuid::from(agent))
+            })
             .await?;
         let end = match row.into_iter().next() {
             None => return Ok(None),
