@@ -15,6 +15,7 @@ use harness_core::ToolError;
 use harness_core::text_content;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::Service;
 use harness_policies::Turns;
 use schemars::JsonSchema;
@@ -187,6 +188,7 @@ fn player(arena: &Arc<Arena>, provider: Arc<dyn Provider>, name: &str, turns: u3
     let turns = Turns {
         on_max_tokens: OnMaxTokens::Fail,
         max_turns: NonZeroU32::new(turns),
+        on_refused: OnRefused::Fail,
         max_tool_concurrency: NonZeroUsize::MIN,
     };
     let names = arena.clone();

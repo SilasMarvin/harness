@@ -21,6 +21,7 @@ use harness_core::event::AgentSpawned;
 use harness_core::event::MessageAppended;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::StructuredOutput;
 use harness_policies::Turns;
 use harness_testing::MemoryJournal;
@@ -142,6 +143,7 @@ fn turns() -> Turns {
     Turns {
         on_max_tokens: OnMaxTokens::Fail,
         max_turns: None,
+        on_refused: OnRefused::Fail,
         max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     }
 }

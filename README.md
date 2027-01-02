@@ -49,6 +49,7 @@ use harness_core::ToolError;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::Turns;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -88,6 +89,7 @@ async fn main() -> anyhow::Result<()> {
             prompt: CONTINUE_PROMPT.into(),
         },
         max_turns: None,
+        on_refused: OnRefused::Fail,
         max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     });
     let agent = Agent::new(Arc::new(provider), Arc::new(chat)).tool(Arc::new(Adder));

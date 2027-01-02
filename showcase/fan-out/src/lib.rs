@@ -24,6 +24,7 @@ use harness_core::Result;
 use harness_core::Role;
 use harness_core::Session;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::Turns;
 
 /// The model the i-th sub-agent runs on.
@@ -39,6 +40,7 @@ pub fn turns() -> Turns {
     Turns {
         on_max_tokens: OnMaxTokens::Fail,
         max_turns: None,
+        on_refused: OnRefused::Fail,
         max_tool_concurrency: NonZeroUsize::new(8).expect("nonzero"),
     }
 }

@@ -15,6 +15,7 @@ use harness_core::ToolError;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Collaborative;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::Turns;
 use harness_tools::BashOptions;
 use harness_tools::BashTool;
@@ -78,6 +79,7 @@ impl Tool for ReviewTool {
                 prompt: CONTINUE_PROMPT.into(),
             },
             max_turns: None,
+            on_refused: OnRefused::Fail,
             max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
         };
         let policy: Arc<dyn Policy> =

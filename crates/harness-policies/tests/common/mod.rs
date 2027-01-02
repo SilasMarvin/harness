@@ -23,6 +23,7 @@ use harness_core::ToolUse;
 use harness_core::Usage;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::Turns;
 use harness_testing::MemoryJournal;
 use serde_json::json;
@@ -79,6 +80,7 @@ pub fn turns() -> Turns {
     Turns {
         on_max_tokens: OnMaxTokens::Fail,
         max_turns: None,
+        on_refused: OnRefused::Fail,
         max_tool_concurrency: NonZeroUsize::new(4).unwrap(),
     }
 }

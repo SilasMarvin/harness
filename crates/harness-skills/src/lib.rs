@@ -22,6 +22,7 @@
 //! use harness_policies::CONTINUE_PROMPT;
 //! use harness_policies::Chat;
 //! use harness_policies::OnMaxTokens;
+//! use harness_policies::OnRefused;
 //! use harness_policies::Turns;
 //! use harness_skills::Skill;
 //! use harness_skills::Skills;
@@ -38,6 +39,7 @@
 //!         prompt: CONTINUE_PROMPT.into(),
 //!     },
 //!     max_turns: None,
+//!     on_refused: OnRefused::Fail,
 //!     max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
 //! };
 //! let agent = Agent::new(provider, Arc::new(Chat::new(turns)))
@@ -63,6 +65,7 @@
 //! use harness_core::Provider;
 //! use harness_policies::Chat;
 //! use harness_policies::OnMaxTokens;
+//! use harness_policies::OnRefused;
 //! use harness_policies::Turns;
 //! use harness_skills::Skill;
 //! use harness_skills::Skills;
@@ -80,6 +83,7 @@
 //!     Arc::new(Chat::new(Turns {
 //!         on_max_tokens: OnMaxTokens::Fail,
 //!         max_turns: None,
+//!         on_refused: OnRefused::Fail,
 //!         max_tool_concurrency: NonZeroUsize::new(4).unwrap(),
 //!     }))
 //! };

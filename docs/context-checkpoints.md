@@ -26,6 +26,12 @@ Compaction belongs in context middleware, not in each policy. `Session::build_re
 
 `sample` and `step` take whatever request they're given and never run context middleware. A policy that hand-builds a request, such as a summarizer's own prompt, bypasses compaction deliberately.
 
+## Content the model refuses
+
+A message too long for the model, or a file it cannot read, makes the model refuse every request that holds it, so a conversation fails at each turn from then on. A context layer runs before the call and does not see the refusal, and a model layer changes one request and not the history. So the policy recovers: `harness_policies::leave_out_refused` puts a notice in the place of what was likely refused, as a checkpoint, and the policy calls the model again. The reference policies do so under `OnRefused::LeaveOut`, and a policy of a program's own can call it after a refusal. Its [rustdoc](../crates/harness-policies/src/refused.rs) says what goes first.
+
+It needs no state of its own. A process that stops between the refusal and the checkpoint leaves the history as it was, and the resumed agent is refused again and recovers then. It leaves out only what the user and the tools put in, so a history too long with the model's own messages needs a summary.
+
 ## Rewinding from a policy
 
 A policy may call `checkpoint_context` itself, for example to rewind: to drop a failed attempt and continue from an earlier point. The same checks apply, and one of them shapes a rewind: when the history ends in a model reply, the replacement must also end in an assistant message, so a rewind cannot cut a final reply off. `Session::checkpoint_context` shows the pattern: append the message that should follow the rewind, then checkpoint the kept prefix followed by that message.

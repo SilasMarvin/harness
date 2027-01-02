@@ -21,6 +21,7 @@ use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
 use harness_policies::Collaborative;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::Turns;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
@@ -312,6 +313,7 @@ fn turns() -> Turns {
     Turns {
         on_max_tokens: OnMaxTokens::Fail,
         max_turns: None,
+        on_refused: OnRefused::Fail,
         max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     }
 }

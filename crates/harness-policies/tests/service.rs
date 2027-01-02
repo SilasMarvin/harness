@@ -32,6 +32,7 @@ use harness_core::middleware::Next;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::ServeEnd;
 use harness_policies::Served;
 use harness_policies::Service;
@@ -520,6 +521,7 @@ fn turns() -> Turns {
     Turns {
         on_max_tokens: OnMaxTokens::Fail,
         max_turns: None,
+        on_refused: OnRefused::Fail,
         max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     }
 }

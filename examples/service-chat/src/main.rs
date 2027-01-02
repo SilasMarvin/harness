@@ -42,7 +42,9 @@ use harness_middleware::Summarize;
 use harness_middleware::SummarizeOptions;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Chat;
+use harness_policies::Notice;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::Service;
 use harness_policies::Turns;
 use tokio::io::AsyncBufReadExt;
@@ -115,6 +117,10 @@ fn chat_agent(provider: Arc<dyn Provider>, summarizer: Arc<dyn Provider>) -> Age
             prompt: CONTINUE_PROMPT.into(),
         },
         max_turns: None,
+        on_refused: OnRefused::LeaveOut(Notice::new(|_, _| {
+            "[This was left out: the model could not read it, or the conversation was too long.]"
+                .into()
+        })),
         max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     };
     let summarize = Summarize::new(SummarizeOptions {

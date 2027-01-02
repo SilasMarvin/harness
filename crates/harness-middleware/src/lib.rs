@@ -24,6 +24,7 @@
 //! use harness_middleware::TurnLimit;
 //! use harness_policies::Chat;
 //! use harness_policies::OnMaxTokens;
+//! use harness_policies::OnRefused;
 //! use harness_policies::Turns;
 //!
 //! # async fn example(provider: Arc<dyn Provider>) -> harness_core::Result<()> {
@@ -37,6 +38,7 @@
 //! let chat = Chat::new(Turns {
 //!     on_max_tokens: OnMaxTokens::Fail,
 //!     max_turns: NonZeroU32::new(32),
+//!     on_refused: OnRefused::Fail,
 //!     max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
 //! });
 //! let agent = Agent::new(provider, Arc::new(chat)).layer_model(Arc::new(TurnLimit::new(16)));

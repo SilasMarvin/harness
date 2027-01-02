@@ -28,6 +28,7 @@ use harness_core::text_content;
 use harness_journal_jsonl::JsonlJournal;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::Turns;
 use harness_testing::ScriptedProvider;
 use harness_testing::Step;
@@ -66,6 +67,7 @@ fn chat(steps: Vec<Step>) -> (Arc<ScriptedProvider>, Agent) {
     let turns = Turns {
         on_max_tokens: OnMaxTokens::Fail,
         max_turns: None,
+        on_refused: OnRefused::Fail,
         max_tool_concurrency: NonZeroUsize::new(1).unwrap(),
     };
     (provider.clone(), Agent::new(provider, Arc::new(Chat::new(turns))))

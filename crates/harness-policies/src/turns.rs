@@ -12,6 +12,8 @@ use harness_core::Role;
 use harness_core::Session;
 use harness_core::StopReason;
 
+use crate::OnRefused;
+
 /// How a turn loop steps the model. Every reference policy that calls the model takes one.
 #[derive(Clone, Debug)]
 pub struct Turns {
@@ -21,6 +23,9 @@ pub struct Turns {
     /// pass with [`Error::BudgetExceeded`] for [`Limit::TurnsPerLoop`]. A resumed agent starts a
     /// new pass. `None` sets no cap.
     pub max_turns: Option<NonZeroU32>,
+    /// What the loop does when the model refuses a request for what the history holds: it is too
+    /// long, or the model cannot read an image or a document in it.
+    pub on_refused: OnRefused,
     /// The most tool calls run at a time for one reply.
     pub max_tool_concurrency: NonZeroUsize,
 }
@@ -68,9 +73,14 @@ pub async fn run_until_end_turn(
         return Ok(reply);
     }
     loop {
-        let mut request = session.build_request().await?;
-        shape(&mut request);
-        let outcome = session.step(request, turns.max_tool_concurrency).await?;
+        let stepped = match session.build_request().await {
+            Ok(mut request) => {
+                shape(&mut request);
+                session.step(request, turns.max_tool_concurrency).await
+            }
+            Err(e) => Err(e),
+        };
+        let Some(outcome) = turns.on_refused.recover(session, stepped).await? else { continue };
         if let Action::Finish = pass.next_action(session, &outcome).await? {
             return Ok(outcome.message);
         }

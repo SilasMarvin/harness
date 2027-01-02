@@ -42,6 +42,7 @@ use harness_journal_sqlite::SqliteJournal;
 use harness_middleware::Retry;
 use harness_policies::Chat;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::ServeEnd;
 use harness_policies::Served;
 use harness_policies::Service;
@@ -192,6 +193,7 @@ fn agent(provider: Arc<dyn Provider>) -> Agent {
     let turns = Turns {
         on_max_tokens: OnMaxTokens::Fail,
         max_turns: NonZeroU32::new(2),
+        on_refused: OnRefused::Fail,
         max_tool_concurrency: NonZeroUsize::new(4).unwrap(),
     };
     let provider = Arc::new(PreservedThinking::new(provider));

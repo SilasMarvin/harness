@@ -29,6 +29,7 @@ use harness_core::text_content;
 use harness_policies::CONTINUE_PROMPT;
 use harness_policies::Collaborative;
 use harness_policies::OnMaxTokens;
+use harness_policies::OnRefused;
 use harness_policies::ServeEnd;
 use harness_policies::Served;
 use harness_policies::Turns;
@@ -295,6 +296,7 @@ async fn terminal_first_batch(terminal_ok: bool, prior_success: bool) {
         provider.clone(),
         Arc::new(
             Collaborative::new(Turns {
+                on_refused: OnRefused::Fail,
                 max_tool_concurrency: NonZeroUsize::new(2).unwrap(),
                 ..turns()
             })
@@ -447,6 +449,7 @@ fn turns() -> Turns {
     Turns {
         on_max_tokens: OnMaxTokens::Fail,
         max_turns: None,
+        on_refused: OnRefused::Fail,
         max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     }
 }

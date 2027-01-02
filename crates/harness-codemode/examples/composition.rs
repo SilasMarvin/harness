@@ -97,6 +97,7 @@ async fn main() -> Result<()> {
     let turns = harness_policies::Turns {
         on_max_tokens: harness_policies::OnMaxTokens::Fail,
         max_turns: None,
+        on_refused: harness_policies::OnRefused::Fail,
         max_tool_concurrency: NonZeroUsize::new(16).unwrap(),
     };
     let agent = Agent::new(provider.clone(), Arc::new(harness_policies::Chat::new(turns)))
