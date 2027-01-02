@@ -273,7 +273,7 @@ pub(crate) fn error_kind(error: &Value) -> Option<ProviderErrorKind> {
         "server_error" | "internal_error" | "api_error" | "500" | "502" | "504" => {
             Some(ProviderErrorKind::Server)
         }
-        "context_length_exceeded" => Some(ProviderErrorKind::ContextOverflow),
+        "context_length_exceeded" | "413" => Some(ProviderErrorKind::ContextOverflow),
         "invalid_image"
         | "invalid_image_format"
         | "invalid_base64_image"
@@ -283,9 +283,7 @@ pub(crate) fn error_kind(error: &Value) -> Option<ProviderErrorKind> {
         | "image_file_too_large"
         | "unsupported_image_media_type"
         | "empty_image_file" => Some(ProviderErrorKind::UnreadableMedia),
-        "invalid_request_error" | "400" | "404" | "413" | "422" => {
-            Some(ProviderErrorKind::InvalidRequest)
-        }
+        "invalid_request_error" | "400" | "404" | "422" => Some(ProviderErrorKind::InvalidRequest),
         "invalid_api_key" | "authentication_error" | "permission_error" | "401" | "403" => {
             Some(ProviderErrorKind::Auth)
         }

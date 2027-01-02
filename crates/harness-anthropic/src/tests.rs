@@ -743,7 +743,7 @@ async fn in_stream_errors_have_the_kind_they_would_have_as_a_response() {
         ("permission_error", ProviderErrorKind::Auth),
         ("invalid_request_error", ProviderErrorKind::InvalidRequest),
         ("not_found_error", ProviderErrorKind::InvalidRequest),
-        ("request_too_large", ProviderErrorKind::InvalidRequest),
+        ("request_too_large", ProviderErrorKind::ContextOverflow),
         ("some_future_error", ProviderErrorKind::Stream),
     ] {
         let event = json!({"type": "error", "error": {"type": kind, "message": "why"}});
@@ -915,7 +915,7 @@ fn http_errors_are_classified_by_status() {
         (403, ProviderErrorKind::Auth, false),
         (400, ProviderErrorKind::InvalidRequest, false),
         (404, ProviderErrorKind::InvalidRequest, false),
-        (413, ProviderErrorKind::InvalidRequest, false),
+        (413, ProviderErrorKind::ContextOverflow, false),
         (422, ProviderErrorKind::InvalidRequest, false),
         (500, ProviderErrorKind::Server, true),
         (503, ProviderErrorKind::Server, true),
@@ -937,16 +937,23 @@ fn overloaded_error_body_is_overloaded_whatever_the_status() {
 }
 
 #[tokio::test]
-async fn a_prompt_too_long_for_the_context_window_is_a_context_overflow() {
+async fn a_request_that_holds_too_much_is_a_context_overflow() {
     let error = |kind: &str, message: &str| {
         json!({"type": "error", "error": {"type": kind, "message": message}}).to_string()
     };
-    let (invalid, too_long) =
-        ("invalid_request_error", "prompt is too long: 214513 tokens > 200000 maximum");
-    for (body, kind) in [
-        (error(invalid, too_long), ProviderErrorKind::ContextOverflow),
+    let invalid = "invalid_request_error";
+    let too_much = [
+        "prompt is too long: 214513 tokens > 200000 maximum",
+        "too many total text bytes: 34000002 > 32000000",
+        "too many images and documents: 600 + 1 > 600",
+        "A maximum of 600 PDF pages may be provided.",
+        "Total number of pages in PDFs exceed max allowed page count: 600",
+    ];
+    let too_much = too_much.map(|m| (error(invalid, m), ProviderErrorKind::ContextOverflow));
+    for (body, kind) in too_much.into_iter().chain([
+        (error("request_too_large", "m"), ProviderErrorKind::ContextOverflow),
         (error(invalid, "messages: required"), ProviderErrorKind::InvalidRequest),
-    ] {
+    ]) {
         assert_eq!(http_error(400, &body).kind, kind, "{body}");
         assert_eq!(stream_error(assemble(vec![sse(&body)])).await.kind, kind, "{body}");
     }
@@ -1946,10 +1953,14 @@ fn effort_is_sent_in_the_output_config() {
 }
 
 #[tokio::test]
-async fn media_the_api_could_not_read_is_told_from_media_it_could_not_fetch() {
+async fn media_the_api_does_not_take_is_told_from_media_it_could_not_fetch() {
     let failed = |code: &str| json!({"error_code": code});
     let locked = "messages.0.content.0.document.source.base64.data: The PDF specified is password \
                   protected.";
+    let long = "messages.0.content.0.pdf.source.base64.data: A maximum of 600 PDF pages may be \
+                provided.";
+    let heavy = "messages.0.content.0.image.source.base64: image exceeds 10 MB maximum: 15419132 \
+                 bytes > 10485760 bytes";
     for (message, details, kind) in [
         (
             "Could not process PDF",
@@ -1957,6 +1968,9 @@ async fn media_the_api_could_not_read_is_told_from_media_it_could_not_fetch() {
             ProviderErrorKind::UnreadableMedia,
         ),
         (locked, json!(null), ProviderErrorKind::UnreadableMedia),
+        (long, json!(null), ProviderErrorKind::UnreadableMedia),
+        (heavy, json!(null), ProviderErrorKind::UnreadableMedia),
+        ("m", failed("image_dimensions_too_large"), ProviderErrorKind::UnreadableMedia),
         ("Unable to download", failed("media_download_failed"), ProviderErrorKind::InvalidRequest),
     ] {
         let error =

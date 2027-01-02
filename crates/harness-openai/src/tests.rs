@@ -1405,6 +1405,7 @@ fn an_exhausted_balance_and_an_overloaded_model_are_told_from_their_status() {
         (503, json!({"code": "server_is_overloaded"}), "Overloaded"),
         (503, json!({}), "Server"),
         (400, json!({"code": "context_length_exceeded"}), "ContextOverflow"),
+        (413, json!({"type": "invalid_request_error"}), "ContextOverflow"),
     ] {
         let body = json!({"error": error}).to_string();
         let err = crate::classify(harness_core::ProviderError::http(status, &body), &body);

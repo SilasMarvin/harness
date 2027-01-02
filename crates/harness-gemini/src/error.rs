@@ -20,13 +20,15 @@ impl ApiError {
     /// `None` for a code that the API's documentation does not list, and that is not the name of an
     /// HTTP status it uses in place of one.
     pub(crate) fn kind(&self) -> Option<ProviderErrorKind> {
-        // The API gives neither of these a code of its own.
+        // The API gives none of these a code of its own.
         if self.message.starts_with("The input token count exceeds the maximum") {
             return Some(ProviderErrorKind::ContextOverflow);
         }
-        if ["Unable to process input", "Unsupported MIME type", "Unsupported mime_type"]
-            .iter()
-            .any(|start| self.message.starts_with(start))
+        let unreadable =
+            ["Unable to process input", "Unsupported MIME type", "Unsupported mime_type"];
+        if unreadable.iter().any(|start| self.message.starts_with(start))
+            // The API limits the pages of each document, and not of them all.
+            || self.message.contains("exceeds the supported page limit")
         {
             return Some(ProviderErrorKind::UnreadableMedia);
         }

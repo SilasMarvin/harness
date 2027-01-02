@@ -131,13 +131,16 @@ pub enum ProviderErrorKind {
     Auth,
     /// The provider rejected the request as malformed.
     InvalidRequest,
-    /// The request does not fit the model's context window. A shorter history may.
+    /// The request holds more than the model takes at once: it does not fit the context window, or
+    /// is over a limit on its size or on all the images, documents or pages in it. A shorter
+    /// history may fit, or one with fewer of those.
     ContextOverflow,
-    /// The model cannot read an image or a document in the request: it is damaged, locked, or of a
-    /// type the model does not take. Every request that holds it fails, and one without it may
-    /// succeed. The error does not say which one it is. A file that could not be fetched from its
-    /// URL may be fine, so that is an [`InvalidRequest`](Self::InvalidRequest), as is any failure
-    /// the API does not tell apart from others.
+    /// The model cannot read an image or a document in the request: it is damaged, locked, of a
+    /// type the model does not take, or too large by itself. Every request that holds it fails, and
+    /// one without it may succeed. The error does not say which one it is. A file that could
+    /// not be fetched from its URL may be fine, so that is an
+    /// [`InvalidRequest`](Self::InvalidRequest), as is any failure the API does not tell apart
+    /// from others.
     UnreadableMedia,
     /// The provider failed internally.
     Server,
@@ -274,7 +277,8 @@ impl ProviderError {
             429 => ProviderErrorKind::RateLimited,
             529 => ProviderErrorKind::Overloaded,
             401 | 403 => ProviderErrorKind::Auth,
-            400 | 404 | 413 | 422 => ProviderErrorKind::InvalidRequest,
+            413 => ProviderErrorKind::ContextOverflow,
+            400 | 404 | 422 => ProviderErrorKind::InvalidRequest,
             500..=599 => ProviderErrorKind::Server,
             _ => ProviderErrorKind::Other,
         };

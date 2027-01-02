@@ -834,9 +834,9 @@ impl Provider for Anthropic {
 }
 
 /// Refines an error classified by status with what its `body` says: an `overloaded_error` is
-/// `Overloaded` whatever the status, a spend limit cannot be waited out, a prompt that is too long
-/// is a `ContextOverflow`, and an image or a document that is damaged or locked is
-/// `UnreadableMedia`.
+/// `Overloaded` whatever the status, a spend limit cannot be waited out, a request that holds more
+/// than the model takes at once is a `ContextOverflow`, and an image or a document that is damaged,
+/// locked or too large by itself is `UnreadableMedia`.
 fn classify(error: ProviderError, body: &str) -> ProviderError {
     let Ok(wire::ErrorResponse { error: sent, .. }) = serde_json::from_str(body) else {
         return error;

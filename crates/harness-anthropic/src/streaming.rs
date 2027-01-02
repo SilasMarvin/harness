@@ -206,21 +206,37 @@ fn stream_error(error: ErrorPayload) -> ProviderError {
         Some("rate_limit_error") => ProviderErrorKind::RateLimited,
         Some("api_error" | "timeout_error") => ProviderErrorKind::Server,
         Some("authentication_error" | "permission_error") => ProviderErrorKind::Auth,
-        Some("invalid_request_error" | "not_found_error" | "request_too_large") => {
-            ProviderErrorKind::InvalidRequest
-        }
+        Some("invalid_request_error" | "not_found_error") => ProviderErrorKind::InvalidRequest,
         _ => ProviderErrorKind::Stream,
     };
     let code = error.kind.as_deref().unwrap_or_default();
     ProviderError::new(kind, "in-stream error").with_code(code).with_detail(&error.message)
 }
 
-/// Whether `error` says the request is larger than the context window. The API gives that no code
-/// of its own.
+/// What the API says of too many pages, whether of one document or of all in the request.
+const PDF_PAGES: &str = " PDF pages may be provided";
+
+/// Whether `error` says the request holds more than the model takes at once. The API gives most of
+/// these limits no code of their own. A message that starts with the path of a block is of that
+/// block alone.
 pub(crate) fn is_context_overflow(error: &ErrorPayload) -> bool {
-    error.kind.as_deref() == Some("invalid_request_error")
-        && (error.message.starts_with("prompt is too long")
-            || error.message.contains("exceed context limit"))
+    let message = &error.message;
+    match error.kind.as_deref() {
+        Some("request_too_large") => true,
+        Some("invalid_request_error") => {
+            message.contains("exceed context limit")
+                || [
+                    "prompt is too long",
+                    "too many total text bytes",
+                    "too many images and documents",
+                    "Total number of pages in PDFs exceed",
+                ]
+                .iter()
+                .any(|start| message.starts_with(start))
+                || message.starts_with("A maximum of ") && message.contains(PDF_PAGES)
+        }
+        _ => false,
+    }
 }
 
 /// Whether `error` reports the monthly spend cap, which fails every request until it is raised.
@@ -229,13 +245,15 @@ pub(crate) fn is_spend_limit(error: &ErrorPayload) -> bool {
     code == Some("enforced_spend_limit_reached")
 }
 
-/// Whether `error` says an image or a document is damaged or locked. The API names the first with a
-/// code and the second only in words.
+/// Whether `error` says an image or a document is damaged, locked or too large by itself. The API
+/// names some of these with a code and the others only in words.
 pub(crate) fn is_unreadable_media(error: &ErrorPayload) -> bool {
     let code = error.details.as_ref().and_then(|d| d.error_code.as_deref());
-    code == Some("media_processing_failed")
+    matches!(code, Some("media_processing_failed" | "image_dimensions_too_large"))
         || error.kind.as_deref() == Some("invalid_request_error")
-            && error.message.contains("The PDF specified is password protected")
+            && ["The PDF specified is password protected", ": image exceeds ", PDF_PAGES]
+                .iter()
+                .any(|words| error.message.contains(words))
 }
 
 struct StreamingBlock {

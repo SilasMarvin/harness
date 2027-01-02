@@ -707,6 +707,7 @@ fn errors_are_the_same_kind_from_a_response_and_from_a_stream() {
     let damaged =
         "Unable to process input: the file or media data is empty, corrupted, or malformed.";
     let image = "Unable to process input image. Please retry or report in https://a.b";
+    let long = "The document contains 3353 pages which exceeds the supported page limit of 1000.";
     let inline =
         "Unsupported mime_type 'application/zip' in document content. Only application/pdf";
     let unfetched = "Cannot fetch content from the provided URL. Please ensure the URL is valid \
@@ -716,6 +717,7 @@ fn errors_are_the_same_kind_from_a_response_and_from_a_stream() {
         (400, "invalid_request", overflow, ContextOverflow),
         (400, "invalid_request", damaged, UnreadableMedia),
         (400, "invalid_request", image, UnreadableMedia),
+        (400, "invalid_request", long, UnreadableMedia),
         // Of what a URL holds, and of inline data.
         (400, "invalid_request", "Unsupported MIME type: application/zip", UnreadableMedia),
         (400, "invalid_request", inline, UnreadableMedia),
