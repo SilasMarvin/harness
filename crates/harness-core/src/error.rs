@@ -100,6 +100,14 @@ pub enum Error {
     UnsupportedImage,
 
     /// A journal read or write failed.
+    ///
+    /// A policy may return it for a store of its own that it cannot go on without, such as the one
+    /// it takes its input from: like the journal's, such a failure says nothing of the agent's
+    /// work. The run then ends [`Lost`](crate::RunEnd::Lost) and
+    /// [has work left](crate::RunEnd::has_work_left), and an agent whose call ran this one with
+    /// [`Cx::call_agent`](crate::Cx::call_agent) is lost with it. Each resume journals its start
+    /// and its end, so wait between tries while only that store is down. What a tool fails with is
+    /// the call's result, whatever its kind.
     #[error("journal error: {0}")]
     Journal(String),
 
@@ -159,7 +167,7 @@ pub enum Error {
     #[error("the journal holds nothing for agent {0}")]
     NotJournaled(AgentId),
 
-    /// The agent's last `AgentSpawned` in the journal has an `AgentFinished` after it.
+    /// The agent has no [work left](crate::LastRun::has_work_left), so there is nothing to abandon.
     #[error("agent {0} has already finished")]
     AlreadyFinished(AgentId),
 

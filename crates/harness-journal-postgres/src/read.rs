@@ -1,10 +1,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use harness_core::AgentId;
 use harness_core::Error;
 use harness_core::Event;
+use harness_core::LastRun;
 use harness_core::Record;
 use sqlx::AssertSqlSafe;
 use sqlx::FromRow;
@@ -40,6 +42,8 @@ struct Sql {
     records: Arc<str>,
     back: Arc<str>,
     agents: Arc<str>,
+    with_work_left: Arc<str>,
+    last_run: Arc<str>,
 }
 
 /// Which of an agent's records to read.
@@ -54,6 +58,13 @@ pub(crate) enum From {
 impl Sql {
     fn new(schema: &Schema) -> Self {
         let (agents, records) = (schema.table("harness_agents"), schema.table("harness_records"));
+        let page = |which: &str| {
+            format!(
+                "SELECT agent, first_seq FROM {agents} WHERE first_seq > $1{which}
+                ORDER BY first_seq LIMIT $2"
+            )
+            .into()
+        };
         Self {
             // The newest checkpoint and the newest record, as one committed state holds them.
             span: format!(
@@ -76,9 +87,13 @@ impl Sql {
                 ORDER BY agent DESC, seq DESC LIMIT $3"
             )
             .into(),
-            agents: format!(
-                "SELECT agent, first_seq FROM {agents} WHERE first_seq > $1
-                ORDER BY first_seq LIMIT $2"
+            agents: page(""),
+            with_work_left: page(" AND work_left AND detached"),
+            // Of a run that has ended, the newest record too, which is its end.
+            last_run: format!(
+                "SELECT finished, CASE WHEN finished THEN
+                    (SELECT event FROM {records} WHERE seq = last_seq) END
+                FROM {agents} WHERE agent = $1 AND work_left IS NOT NULL"
             )
             .into(),
         }
@@ -167,14 +182,50 @@ impl Reader {
         })
     }
 
+    /// How the last run of `agent` stands.
+    pub(crate) async fn last_run(&self, agent: AgentId) -> Result<Option<LastRun>, Error> {
+        let row: Vec<(bool, Option<String>)> = self
+            .fetch(|| sqlx::query_as(AssertSqlSafe(self.sql.last_run.clone())).bind(uuid(agent)))
+            .await?;
+        let end = match row.into_iter().next() {
+            None => return Ok(None),
+            Some((false, _)) => return Ok(Some(LastRun::Open)),
+            Some((true, end)) => end,
+        };
+        let told = end.and_then(|end| LastRun::told_by(&Event::from_json(&end).ok()?));
+        if told.is_some() {
+            return Ok(told);
+        }
+        // Something was appended after the end, or it does not load, which reading it says.
+        let mut back = self.clone().back(agent, None);
+        while let Some(record) = back.try_next().await? {
+            if let Some(run) = LastRun::told_by(&record.event) {
+                return Ok(Some(run));
+            }
+        }
+        Ok(None)
+    }
+
     /// Every agent, in the order of its first record.
     pub(crate) fn agents(self) -> BoxStream<'static, Result<AgentId, Error>> {
+        let sql = self.sql.agents.clone();
+        self.list(sql)
+    }
+
+    /// Those with work left that ran under the runtime, in the same order.
+    pub(crate) fn with_work_left(self) -> BoxStream<'static, Result<AgentId, Error>> {
+        let sql = self.sql.with_work_left.clone();
+        self.list(sql)
+    }
+
+    /// The agents that `sql` selects a page of.
+    fn list(self, sql: Arc<str>) -> BoxStream<'static, Result<AgentId, Error>> {
         Box::pin(async_stream::try_stream! {
             let mut after = 0;
             loop {
                 let page: Vec<(Uuid, i64)> = self
                     .fetch(|| {
-                        sqlx::query_as(AssertSqlSafe(self.sql.agents.clone()))
+                        sqlx::query_as(AssertSqlSafe(sql.clone()))
                             .bind(after)
                             .bind(AGENTS as i64)
                     })

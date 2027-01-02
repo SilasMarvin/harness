@@ -57,6 +57,18 @@ pub struct AgentSpawned {
     pub lifetime: Option<Lifetime>,
 }
 
+impl AgentSpawned {
+    /// Whether the agent runs under the runtime in this run, and not under an agent or a call that
+    /// ends it: its [`lifetime`](Self::lifetime) is [`Lifetime::Detached`], or is not recorded and
+    /// it is a root agent.
+    pub fn is_detached(&self) -> bool {
+        match self.lifetime {
+            Some(lifetime) => lifetime == Lifetime::Detached,
+            None => self.lineage.parent().is_none(),
+        }
+    }
+}
+
 /// Durable: an agent's history was replaced, by
 /// [`Session::checkpoint_context`](crate::Session::checkpoint_context). Resuming starts from the
 /// newest checkpoint and replays the messages appended after it. Earlier records stay in the
@@ -112,9 +124,8 @@ pub struct AgentFinished {
 }
 
 impl AgentFinished {
-    /// How the run ended, and so whether its work is: an agent that was
-    /// [`Stopped`](RunEnd::Stopped) or [`Lost`](RunEnd::Lost) goes on when it is resumed. A
-    /// cancelled agent whose policy still returned a message is done.
+    /// How the run ended, and so whether it [has work left](RunEnd::has_work_left). A cancelled
+    /// agent whose policy still returned a message is done.
     pub fn end(&self) -> RunEnd {
         match (&self.message, self.cancel_cause) {
             (Some(message), _) => RunEnd::Done(message.clone()),
@@ -141,10 +152,24 @@ pub enum RunEnd {
     /// The agent failed, and nothing had stopped it. Whether a resume would fare better depends on
     /// the kind of the failure and on the program.
     Failed(RunFailure),
-    /// A journal write failed, of the agent or of a sub-agent that one of its calls ran with
-    /// [`Cx::call_agent`](crate::Cx::call_agent), and nothing had stopped the agent. That says
-    /// nothing of its work, which a resume goes on with.
+    /// The journal failed the agent, or a sub-agent that one of its calls ran with
+    /// [`Cx::call_agent`](crate::Cx::call_agent), or the agent's policy returned an
+    /// [`Error::Journal`](crate::Error::Journal) of its own, and nothing had stopped the agent.
+    /// That says nothing of its work, which a resume goes on with.
     Lost(RunFailure),
+}
+
+impl RunEnd {
+    /// Whether the run was cut short, so that a resume goes on with its work: it was
+    /// [`Stopped`](Self::Stopped) or [`Lost`](Self::Lost). To stop an agent's work for good,
+    /// [interrupt](crate::AgentHandle::interrupt) it, or [abandon](crate::Harness::abandon) the
+    /// agent once it has ended.
+    pub fn has_work_left(&self) -> bool {
+        match self {
+            RunEnd::Stopped(_) | RunEnd::Lost(_) => true,
+            RunEnd::Done(_) | RunEnd::Failed(_) => false,
+        }
+    }
 }
 
 /// Why an agent's run failed.

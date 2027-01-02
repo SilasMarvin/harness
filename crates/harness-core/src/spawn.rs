@@ -46,9 +46,9 @@ use crate::journal::Record;
 use crate::journal::Replay;
 use crate::journal::append;
 use crate::journal::check_needs;
-use crate::journal::is_open;
 use crate::journal::journal_error;
 use crate::journal::replay;
+use crate::last_run::LastRun;
 use crate::lineage::Lineage;
 use crate::mailbox::InboxReservation;
 use crate::middleware::SpawnReq;
@@ -144,7 +144,7 @@ pub(crate) async fn abandon(runtime: &Arc<RuntimeShared>, id: AgentId) -> Result
     let claim = claim(runtime, id).await?;
     let records = load_records(runtime, id).await?;
     check_needs(&records)?;
-    if !is_open(records) {
+    if !LastRun::of(&records).is_some_and(|run| run.has_work_left()) {
         return Err(Error::AlreadyFinished(id));
     }
     let finished = Arc::new(Event::from(AgentFinished {

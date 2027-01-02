@@ -29,6 +29,7 @@ use harness_core::Content;
 use harness_core::DeliveryId;
 use harness_core::Endpoint;
 use harness_core::Error;
+use harness_core::ErrorKind;
 use harness_core::Event;
 use harness_core::Events;
 use harness_core::Harness;
@@ -1293,27 +1294,30 @@ impl State {
         }) == Some(true)
     }
 
-    pub fn open_agents(&self) -> Vec<AgentId> {
-        let mut open: Vec<(AgentId, bool)> = Vec::new();
-        for record in &self.records {
-            let Some(agent) = record.event.agent() else { continue };
-            let at = open.iter().position(|(a, _)| *a == agent).unwrap_or_else(|| {
-                open.push((agent, false));
-                open.len() - 1
-            });
-            match &*record.event {
-                Event::AgentSpawned(_) | Event::ContextCheckpoint(_) => open[at].1 = true,
-                Event::AgentFinished(_) => open[at].1 = false,
-                _ => {}
-            }
-        }
-        open.into_iter().filter(|(_, open)| *open).map(|(agent, _)| agent).collect()
+    /// Every agent whose last run has work left, in the order of their first records.
+    pub fn agents_with_work_left(&self) -> Vec<AgentId> {
+        let of = |agent| self.records.iter().filter(move |r| r.event.agent() == Some(agent));
+        self.agents().into_iter().filter(|agent| has_work_left(of(*agent))).collect()
     }
 
     pub fn agents(&self) -> Vec<AgentId> {
         let mut seen = BTreeSet::new();
         self.records.iter().filter_map(|r| r.event.agent()).filter(|a| seen.insert(*a)).collect()
     }
+}
+
+/// Whether the last run that `records`, one agent's, tell of is open, or ended as it was stopped or
+/// lost to the journal.
+pub fn has_work_left<'a>(records: impl IntoIterator<Item = &'a Stored>) -> bool {
+    records.into_iter().fold(None, |left, record| match &*record.event {
+        Event::AgentSpawned(_) => Some(true),
+        Event::AgentFinished(finished) => left.map(|_| {
+            finished.message.is_none()
+                && (finished.cancel_cause.is_some()
+                    || finished.error_kind == Some(ErrorKind::Journal))
+        }),
+        _ => left,
+    }) == Some(true)
 }
 
 /// `history` in short: a letter for each message's role, with its text or its tool ids.

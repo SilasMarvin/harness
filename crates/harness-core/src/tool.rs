@@ -32,6 +32,8 @@ use crate::error::ToolErrorKind;
 use crate::foreign::Shared;
 use crate::id::AgentId;
 use crate::journal::Journal;
+use crate::journal::journal_error;
+use crate::last_run::LastRun;
 use crate::provider::ToolSpec;
 
 /// A function the model can call, over Rust types. Its input and output schemas are derived from
@@ -179,16 +181,27 @@ impl UnansweredCall {
         call_agent_id(self.agent, self.turn, &self.tool_use.id, key)
     }
 
+    /// How the last run of that sub-agent stands, as [`Journal::last_run`] says; `None` if it was
+    /// never started. If reading the journal fails, the resume does too, as with
+    /// [`ended`](Self::ended).
+    pub async fn last_run(&self, key: &str) -> Result<Option<LastRun>> {
+        let run = self.journal.last_run(self.call_agent(key)).await.map_err(journal_error);
+        self.note_unread(run)
+    }
+
     /// How that sub-agent ended, as [`CallAgentBuilder::run`](crate::CallAgentBuilder::run) would
     /// have returned it. `None` if it was not started, has not ended, was stopped, or was lost to
     /// the journal. Reads the journal, and if that fails with an [`Error::Journal`] the resume does
     /// too, whatever the tool returns, rather than answer the call with it.
     pub async fn ended(&self, key: &str) -> Result<Option<Ended>> {
-        let ended = Ended::read(&*self.journal, self.call_agent(key)).await;
-        if let Err(error @ Error::Journal(_)) = &ended {
+        self.note_unread(Ended::read(&*self.journal, self.call_agent(key)).await)
+    }
+
+    fn note_unread<T>(&self, read: Result<T>) -> Result<T> {
+        if let Err(error @ Error::Journal(_)) = &read {
             let _ = self.unread.set(error.clone());
         }
-        ended
+        read
     }
 }
 

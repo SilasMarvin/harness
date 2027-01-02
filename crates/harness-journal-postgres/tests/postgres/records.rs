@@ -1,15 +1,22 @@
 //! What is stored and how it is read back.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::StreamExt;
 use futures::TryStreamExt;
 use harness_core::AgentId;
+use harness_core::ErrorKind;
 use harness_core::Event;
 use harness_core::Journal;
+use harness_core::LastRun;
+use harness_core::Lifetime;
 use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::Record;
+use harness_core::RunEnd;
+use harness_core::event::AgentFinished;
+use harness_core::event::AgentSpawned;
 use harness_core::event::ContextCheckpoint;
 use harness_journal_postgres::PostgresJournal;
 use serde_json::Value;
@@ -198,4 +205,119 @@ async fn an_event_core_refuses_is_named_but_not_quoted() {
     let why = refusal(journal.append(&[note(agent, 1), note(agent, deep)]).await);
     assert_eq!(why, "`custom` cannot be journaled: Event::to_json refuses it");
     assert!(load(&journal, agent).await.is_empty());
+}
+
+fn start(agent: AgentId, resumed: bool) -> Arc<Event> {
+    Arc::new(Event::from(AgentSpawned {
+        agent,
+        lineage: Lineage::root(),
+        policy: "p".into(),
+        name: None,
+        resumed,
+        after: None,
+        tool_use: None,
+        lifetime: Some(Lifetime::Detached),
+    }))
+}
+
+fn end(agent: AgentId, kind: Option<ErrorKind>) -> Arc<Event> {
+    Arc::new(Event::from(AgentFinished {
+        agent,
+        message: None,
+        error: Some("it failed".into()),
+        error_kind: kind,
+        cancel_cause: None,
+    }))
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: mise run postgres"]
+async fn a_consumer_of_the_listing_can_use_its_only_connection() {
+    let db = Db::new().await;
+    let pool = pool_of(db.options(), 1);
+    let journal = PostgresJournal::open(pool, &db.schema, Duration::from_secs(5)).await.unwrap();
+    let agents: Vec<AgentId> = (0..2500).map(|_| AgentId::new()).collect();
+    let starts: Vec<_> = agents.iter().map(|agent| start(*agent, false)).collect();
+    journal.append(&starts).await.unwrap();
+    let over: Vec<_> = agents.iter().step_by(2).map(|agent| end(*agent, None)).collect();
+    journal.append(&over).await.unwrap();
+
+    let mut listed = Vec::new();
+    let mut left = journal.agents_with_work_left();
+    while let Some(agent) = left.try_next().await.unwrap() {
+        if listed.len() % 300 == 0 {
+            assert_eq!(load(&journal, agent).await.len(), 1);
+            assert_eq!(journal.last_run(agent).await.unwrap(), Some(LastRun::Open));
+        }
+        listed.push(agent);
+    }
+    let expected: Vec<AgentId> = agents.iter().skip(1).step_by(2).copied().collect();
+    assert!(listed == expected, "in the order of their first records");
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: mise run postgres"]
+async fn the_listing_reads_an_index_of_the_agents_it_lists() {
+    let db = Db::new().await;
+    let pool = pool_of(db.options(), 1);
+    let journal = PostgresJournal::open(pool.clone(), &db.schema, PATIENT).await.unwrap();
+    let agents: Vec<AgentId> = (0..5000).map(|_| AgentId::new()).collect();
+    let runs: Vec<_> =
+        agents.iter().flat_map(|agent| [start(*agent, false), end(*agent, None)]).collect();
+    journal.append(&runs).await.unwrap();
+    journal.append(&[start(agents[0], true), start(agents[4999], true)]).await.unwrap();
+    db.run("VACUUM ANALYZE {s}.harness_agents").await;
+    let listed: Vec<AgentId> = journal.agents_with_work_left().try_collect().await.unwrap();
+    assert_eq!(listed, [agents[0], agents[4999]]);
+    db.close(pool).await;
+    let read = "SELECT idx_tup_read FROM pg_stat_all_indexes
+        WHERE schemaname = '{s}' AND indexrelname = 'harness_agents_work_left'";
+    assert_eq!(db.get::<i64>(read).await, 2);
+}
+
+/// An update that changes what an index sees writes to every index of the table.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: mise run postgres"]
+async fn only_the_start_and_the_end_of_a_run_touch_the_indexes_of_the_agents() {
+    let db = Db::new().await;
+    let pool = pool_of(db.options(), 1);
+    let journal = PostgresJournal::open(pool.clone(), &db.schema, PATIENT).await.unwrap();
+    let agent = AgentId::new();
+    journal.append(&[start(agent, false)]).await.unwrap();
+    for number in 0..50 {
+        journal.append(&[note(agent, number)]).await.unwrap();
+    }
+    journal.append(&[checkpoint(agent)]).await.unwrap();
+    journal.append(&[end(agent, Some(ErrorKind::Journal))]).await.unwrap();
+    journal.append(&[start(agent, true)]).await.unwrap();
+    journal.append(&[end(agent, None)]).await.unwrap();
+    let updates = |which: &str| {
+        format!(
+            "SELECT {which}::bigint FROM pg_stat_all_tables
+            WHERE schemaname = '{{s}}' AND relname = 'harness_agents'"
+        )
+    };
+    db.close(pool).await;
+    assert_eq!(db.get::<i64>(&updates("n_tup_upd")).await, 55);
+    // The first, which also sets `first_seq`, and the end that leaves no work.
+    assert_eq!(db.get::<i64>(&updates("n_tup_upd - n_tup_hot_upd")).await, 2);
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: mise run postgres"]
+async fn how_a_run_stands_is_read_without_the_history() {
+    let db = Db::new().await;
+    let journal = db.journal().await;
+    let agent = AgentId::new();
+    journal.append(&[start(agent, false), checkpoint(agent), note(agent, 1)]).await.unwrap();
+    // Reading any of these fails.
+    db.run("UPDATE {s}.harness_records SET event = 'damaged'").await;
+    assert_eq!(journal.last_run(agent).await.unwrap(), Some(LastRun::Open));
+    journal.append(&[end(agent, None)]).await.unwrap();
+    let run = journal.last_run(agent).await.unwrap().unwrap();
+    assert!(matches!(run, LastRun::Ended(RunEnd::Failed(_))), "{run:?}");
+
+    db.run("UPDATE {s}.harness_records SET event = 'damaged'").await;
+    let why = refusal(journal.last_run(agent).await.map(drop));
+    assert!(why.contains("does not load"), "{why}");
 }

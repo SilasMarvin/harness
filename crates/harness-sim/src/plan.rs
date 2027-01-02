@@ -36,7 +36,8 @@ pub struct Plan {
     pub journal_dropped: Vec<Act>,
 }
 
-/// What the process does with the agents its journal holds open when it starts again after a crash.
+/// What the process does with the agents its journal says have work left when it starts again
+/// after a crash.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Recovery {

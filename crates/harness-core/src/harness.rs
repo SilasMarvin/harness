@@ -280,15 +280,16 @@ impl Harness {
         crate::spawn::ResumeBuilder::root(self, id, agent)
     }
 
-    /// Abandon agent `id`, open in the journal but not running, without running it: journal an
+    /// Abandon agent `id`, which does not run and whose last run
+    /// [has work left](crate::LastRun::has_work_left), without running it: journal an
     /// `AgentFinished` for it whose error says it was abandoned, as for a sub-agent a crash
-    /// orphaned that nothing will resume. An agent is open when [`is_open`](crate::is_open) holds
-    /// for its records. Subscribers see the `AgentFinished`.
+    /// orphaned that nothing will resume, or an agent that was cancelled for good. It then has no
+    /// work left. Subscribers see the `AgentFinished`.
     ///
     /// Fails with [`Error::DuplicateAgent`] while `id` is registered in this runtime (the agent
     /// is running or its inbox is reserved), but waits for a start of it that was dropped before it
     /// journaled anything to be cleared away. Fails with [`Error::NotJournaled`] when the journal
-    /// holds nothing for `id`, with [`Error::AlreadyFinished`] when the agent is not open, and with
+    /// holds nothing for `id`, with [`Error::AlreadyFinished`] when it has no work left, and with
     /// [`Error::ShutDown`] once [`shutdown`](Self::shutdown) has been called.
     ///
     /// Fails with [`Error::Journal`] when reading the agent's records fails, which journals

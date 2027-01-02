@@ -25,6 +25,7 @@ use crate::world::Outcome;
 use crate::world::Seen;
 use crate::world::Stopping;
 use crate::world::What;
+use crate::world::has_work_left;
 
 type Found = Vec<(&'static str, &'static str, String)>;
 
@@ -485,17 +486,9 @@ impl Checker<'_> {
                     _ => false,
                 },
                 Error::AlreadyFinished(finished) => {
-                    let is_open = |at| {
-                        let records = self.records_at(*finished, at);
-                        let is_start = |record: &&crate::world::Stored| match &*record.event {
-                            Event::AgentSpawned(_) => Some(true),
-                            Event::AgentFinished(_) => Some(false),
-                            _ => None,
-                        };
-                        records.iter().rev().find_map(is_start) == Some(true)
-                    };
+                    let left = |at| has_work_left(self.records_at(*finished, at));
                     Some(*finished) == agent
-                        && (self.shared.contains(finished) || !is_open(asked) || !is_open(i))
+                        && (self.shared.contains(finished) || !left(asked) || !left(i))
                 }
                 Error::Failed(why) => {
                     let label = match &self.w.seen[asked].what {
@@ -858,7 +851,7 @@ impl Checker<'_> {
         })
     }
 
-    /// Only an agent that is open in the journal and does not run is abandoned.
+    /// Only an agent that has work left and does not run is abandoned.
     fn abandoned(&self, agent: AgentId, at: usize, found: &mut Found) {
         if self.shared.contains(&agent) {
             return;
@@ -874,20 +867,14 @@ impl Checker<'_> {
             return;
         };
         let before = of(&self.w.records, agent).filter(|record| record.append < append);
-        let open = before
-            .filter_map(|record| match &*record.event {
-                Event::AgentSpawned(_) => Some(true),
-                Event::AgentFinished(_) => Some(false),
-                _ => None,
-            })
-            .last();
+        let left = has_work_left(before);
         let runs = self.life_of(agent, append).is_some_and(|life| {
             life.started.is_some_and(|started| started < append)
                 && life.ended.is_none_or(|ended| ended > append)
         });
-        if open != Some(true) || runs {
+        if !left || runs {
             let detail =
-                format!("{name} was abandoned at #{append}, open: {open:?}, running: {runs}");
+                format!("{name} was abandoned at #{append}, work left: {left}, running: {runs}");
             found.push(("abandon", "", detail));
         }
     }

@@ -11,7 +11,6 @@ use harness_core::Journal;
 use harness_core::Message;
 use harness_core::Policy;
 use harness_core::Session;
-use harness_core::is_open;
 use harness_testing::ScriptedProvider;
 use serde_json::Value;
 
@@ -213,7 +212,7 @@ async fn abandoning_from_another_process_ends_a_live_agent() {
     let agent = handle.id();
     other.abandon(agent).await.unwrap();
     let kept = load(&journal, agent).await;
-    assert!(!is_open(kept.iter().cloned()));
+    assert!(!journal.last_run(agent).await.unwrap().unwrap().has_work_left());
 
     let main = running.endpoint();
     main.close_inbox(agent).unwrap();

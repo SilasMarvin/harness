@@ -13,6 +13,8 @@ use crate::event::ContextCheckpoint;
 use crate::event::CustomEvent;
 use crate::foreign;
 use crate::id::AgentId;
+use crate::last_run::LastRun;
+use crate::last_run::is_left;
 use crate::provider::AgentUsage;
 use crate::provider::StopReason;
 use crate::provider::Usage;
@@ -57,10 +59,11 @@ impl Record {
 /// provided that: sequence numbers are never reused and [`JournalRead::head`] never regresses;
 /// an agent is removed whole only once it is finished and not running; and otherwise it removes
 /// only `MessageAppended`, `AgentInterrupted` and `ContextCheckpoint` records that precede the
-/// agent's newest `ContextCheckpoint`, so `load_resume`, [`history`] and [`is_open`] give the same
-/// result before and after. So does [`usage`] if it keeps, of those, each reply that `usage` counts
-/// from its `MessageAppended`, and the agent's next record. A stream running during a removal may
-/// or may not yield a removed record, and yields every other record as it would have.
+/// agent's newest `ContextCheckpoint`, so `load_resume`, [`last_run`](Self::last_run) and
+/// [`history`] give the same result before and after. So does [`usage`] if it keeps, of those, each
+/// reply that `usage` counts from its `MessageAppended`, and the agent's next record. A stream
+/// running during a removal may or may not yield a removed record, and yields every other record as
+/// it would have.
 #[async_trait]
 pub trait Journal: Send + Sync {
     /// Append `events` in order, assigning each the journal's next sequence number. Takes
@@ -162,6 +165,44 @@ pub trait Journal: Send + Sync {
 
     /// Every agent with records, in the order of its first record.
     fn agents(&self) -> BoxStream<'static, Result<AgentId, Error>>;
+
+    /// How the last run of `agent` stands; `None` if it never ran. That is so too of an agent of
+    /// which the journal holds only an `AgentFinished`, as a start that could not be journaled may
+    /// leave.
+    ///
+    /// The default reads the agent's records with [`load_back`](Self::load_back), as far back as it
+    /// needs: one or two of an agent that has ended, and for one that is open all since its start
+    /// or its newest context checkpoint. A backend that keeps the answer as it appends
+    /// ([`LastRun::told_by`]) should override it.
+    async fn last_run(&self, agent: AgentId) -> Result<Option<LastRun>, Error> {
+        LastRun::read(&mut self.load_back(agent, None)).await
+    }
+
+    /// The agents that a program has to resume, or else [abandon](crate::Harness::abandon), once
+    /// nothing runs them: each whose [`last_run`](Self::last_run)
+    /// [has work left](LastRun::has_work_left) and was under the runtime
+    /// ([`AgentSpawned::is_detached`](crate::event::AgentSpawned::is_detached)), in the order of
+    /// [`agents`](Self::agents). A sub-agent that ran under an agent or a call is left out, since
+    /// what it ran under decides on it: the call of a resumed agent goes on with one it ran with
+    /// [`Cx::call_agent`](crate::Cx::call_agent).
+    ///
+    /// An agent that runs is listed too, in whatever process it does, and the journal may not know
+    /// that it runs. An agent whose run starts or ends while the stream is read may be listed or
+    /// not. Input that no run has journaled is not the journal's to know of.
+    ///
+    /// The default asks it of every agent in turn. A backend that holds many should override it.
+    fn agents_with_work_left(&self) -> BoxStream<'_, Result<AgentId, Error>> {
+        Box::pin(async_stream::try_stream! {
+            use futures::StreamExt;
+            let mut agents = self.agents();
+            while let Some(agent) = agents.next().await {
+                let agent = agent?;
+                if is_left(self.load_back(agent, None)).await? {
+                    yield agent;
+                }
+            }
+        })
+    }
 }
 
 /// Optional ordered reads across every agent, for a consumer that follows the journal.
@@ -261,17 +302,6 @@ pub trait ConsumerCursors: Send + Sync {
 pub fn history(records: impl IntoIterator<Item = Record>) -> Result<Vec<Arc<Message>>, Error> {
     let records: Vec<Record> = records.into_iter().collect();
     Ok(replay(&records, None)?.history)
-}
-
-/// Whether the agent whose records these are, as [`Journal::load`] or [`Journal::load_resume`]
-/// return them, is open: its last `AgentSpawned` or context checkpoint has no `AgentFinished`
-/// after it.
-pub fn is_open(records: impl IntoIterator<Item = Record>) -> bool {
-    records.into_iter().fold(false, |open, record| match &*record.event {
-        Event::AgentSpawned(_) | Event::ContextCheckpoint(_) => true,
-        Event::AgentFinished(_) => false,
-        _ => open,
-    })
 }
 
 /// What the model calls recorded in `records` used, as

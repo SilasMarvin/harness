@@ -62,7 +62,7 @@
 //! - Once another journal has taken an agent from this one, every append for it here fails with
 //!   [`Error::HeldElsewhere`] and appends nothing, until this journal resumes it.
 //! - A journal that has appended an agent's `AgentFinished` has given the agent up. An
-//!   `AgentFinished` for an agent whose last record is already one fails.
+//!   `AgentFinished` for an agent whose last run has ended with no work left fails.
 //!
 //! **The newest owner wins, even over a live process.** There are no leases, and nothing here knows
 //! whether an agent's process still runs. Resuming an agent that runs in another process ends it
@@ -87,6 +87,9 @@
 //! Reads see committed records only, up to the newest when the stream is first read. They fetch
 //! pages, and hold no connection or transaction while a consumer waits. `load_resume` finds the
 //! newest context checkpoint by an index, and `load_from` and `load_back` the record they start at.
+//! `last_run` reads the agent's row and at most one record, however long its history.
+//! `agents_with_work_left` reads an index that holds no other agents. It can't tell whether an
+//! agent it lists runs in another process, so resume only those the program knows to be stopped.
 //! A query that fails is retried as an append is. A record that does not load is an error naming
 //! its sequence, after the records before it.
 //!
@@ -111,6 +114,7 @@ use harness_core::AgentId;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::Journal;
+use harness_core::LastRun;
 use harness_core::Record;
 use sqlx::PgPool;
 use tokio::time::Instant;
@@ -160,7 +164,7 @@ impl Journal for PostgresJournal {
     ///
     /// Fails with [`Error::Journal`], appending nothing, for an event that is not durable, that
     /// belongs to no agent, or that [`Event::to_json`] refuses, for an agent another journal took
-    /// from this one, and for an `AgentFinished` of an agent that has finished.
+    /// from this one, and for an `AgentFinished` of an agent that has finished with no work left.
     async fn append(&self, events: &[Arc<Event>]) -> Result<(), Error> {
         if events.is_empty() {
             return Ok(());
@@ -206,5 +210,13 @@ impl Journal for PostgresJournal {
 
     fn agents(&self) -> BoxStream<'static, Result<AgentId, Error>> {
         self.reader.clone().agents()
+    }
+
+    async fn last_run(&self, agent: AgentId) -> Result<Option<LastRun>, Error> {
+        self.reader.last_run(agent).await
+    }
+
+    fn agents_with_work_left(&self) -> BoxStream<'_, Result<AgentId, Error>> {
+        self.reader.clone().with_work_left()
     }
 }

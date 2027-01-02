@@ -6,6 +6,7 @@ use std::time::Duration;
 use harness_core::AgentId;
 use harness_core::Error;
 use harness_core::Event;
+use harness_core::LastRun;
 use harness_core::now_millis;
 use parking_lot::Mutex;
 use sqlx::AssertSqlSafe;
@@ -70,6 +71,36 @@ struct Part {
     finishes_first: bool,
     /// Its last event is an `AgentFinished`.
     finished: bool,
+    /// What its last `AgentSpawned` says of whether the agent runs under the runtime.
+    detached: Option<bool>,
+    /// An event of it says that the agent ran.
+    ran: bool,
+    /// How its events leave the agent's last run, if they say.
+    run: Option<LastRun>,
+}
+
+/// What a row of `harness_agents` says of the agent's last run.
+#[derive(Clone, Copy)]
+struct Stands {
+    finished: bool,
+    /// `None` of an agent that never ran.
+    work_left: Option<bool>,
+    detached: bool,
+}
+
+impl Part {
+    /// How the agent stands after this part, where it stood at `before`.
+    fn after(&self, before: Stands) -> Stands {
+        let detached = self.detached.unwrap_or(before.detached);
+        let Some(run) = &self.run else { return Stands { detached, ..before } };
+        // An end with no start before it is of no run.
+        let ran = self.ran || before.work_left.is_some();
+        Stands {
+            finished: matches!(run, LastRun::Ended(_)),
+            work_left: ran.then(|| run.has_work_left()),
+            detached,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -87,7 +118,7 @@ struct Row {
     owner: Uuid,
     /// `None` for a row this transaction added.
     last_seq: Option<i64>,
-    finished: bool,
+    stands: Stands,
 }
 
 struct Sql {
@@ -122,8 +153,13 @@ impl Batch {
             let part = batch.agents.entry(agent).or_default();
             part.finished = matches!(**event, Event::AgentFinished(_));
             part.finishes_first |= first && part.finished;
+            if let Some(run) = LastRun::told_by(event) {
+                part.ran |= run == LastRun::Open;
+                part.run = Some(run);
+            }
             if let Event::AgentSpawned(spawned) = &**event {
                 part.spawns = true;
+                part.detached = Some(spawned.is_detached());
                 part.needs = match (spawned.resumed, spawned.after) {
                     (false, _) if !first => return Err(Error::AlreadyJournaled(agent)),
                     (_, Some(_)) if !first => return Err(Error::StaleResume(agent)),
@@ -162,14 +198,14 @@ impl Writer {
         let (agents, records) = (schema.table("harness_agents"), schema.table("harness_records"));
         let sql = Sql {
             add_agents: format!(
-                "INSERT INTO {agents} (agent, owner, epoch, finished)
-                SELECT agent, $2, 0, false FROM unnest($1::uuid[]) AS added (agent)
+                "INSERT INTO {agents} (agent, owner, epoch, finished, detached)
+                SELECT agent, $2, 0, false, false FROM unnest($1::uuid[]) AS added (agent)
                 ORDER BY agent
                 ON CONFLICT (agent) DO NOTHING"
             )
             .into(),
             lock_agents: format!(
-                "SELECT agent, owner, last_seq, finished FROM {agents}
+                "SELECT agent, owner, last_seq, finished, work_left, detached FROM {agents}
                 WHERE agent = ANY($1) ORDER BY agent FOR UPDATE"
             )
             .into(),
@@ -190,8 +226,12 @@ impl Writer {
                     epoch = agents.epoch + CASE WHEN agents.agent = ANY($6) THEN 1 ELSE 0 END,
                     first_seq = coalesce(agents.first_seq, ends.first_seq),
                     last_seq = ends.last_seq,
-                    finished = agents.agent = ANY($7)
-                FROM ends WHERE agents.agent = ends.agent
+                    finished = stands.finished,
+                    work_left = stands.work_left,
+                    detached = stands.detached
+                FROM ends JOIN unnest($7::uuid[], $8::boolean[], $9::boolean[], $10::boolean[])
+                    AS stands (agent, finished, work_left, detached) USING (agent)
+                WHERE agents.agent = ends.agent
                 RETURNING ends.last_seq, pg_current_xact_id()::text"
             )
             .into(),
@@ -279,7 +319,7 @@ impl Writer {
                 return Err(refused);
             }
         };
-        let written = self.write(&mut tx, batch, &taking).await?;
+        let written = self.write(&mut tx, batch, &rows, &taking).await?;
         *unanswered.lock() = Some(written);
         tx.commit().await?;
         *unanswered.lock() = None;
@@ -323,12 +363,16 @@ impl Writer {
                 .execute(&mut *db)
                 .await?;
         }
-        let rows: Vec<(Uuid, Uuid, Option<i64>, bool)> =
-            sqlx::query_as(AssertSqlSafe(self.sql.lock_agents.clone()))
-                .bind(&agents)
-                .fetch_all(db)
-                .await?;
-        let row = |(agent, owner, last_seq, finished)| Row { agent, owner, last_seq, finished };
+        let row = |(agent, owner, last_seq, finished, work_left, detached)| Row {
+            agent,
+            owner,
+            last_seq,
+            stands: Stands { finished, work_left, detached },
+        };
+        let rows = sqlx::query_as(AssertSqlSafe(self.sql.lock_agents.clone()))
+            .bind(&agents)
+            .fetch_all(db)
+            .await?;
         Ok(rows.into_iter().map(row).collect())
     }
 
@@ -363,7 +407,7 @@ impl Writer {
             } else if !part.spawns && self.took(db, agent).await? {
                 return Err(Failure::Refused(Error::HeldElsewhere(agent)));
             }
-            if part.finishes_first && row.finished {
+            if part.finishes_first && row.stands.finished && row.stands.work_left != Some(true) {
                 return refuse(format!("agent {agent} has already finished"));
             }
             if part.spawns || newest.is_none() || row.owner != self.owner {
@@ -396,8 +440,11 @@ impl Writer {
         &self,
         db: &mut PgConnection,
         batch: &Batch,
+        rows: &[Row],
         taking: &[Uuid],
     ) -> Result<Written, sqlx::Error> {
+        let stands: Vec<_> =
+            rows.iter().map(|row| batch.part(row.agent).after(row.stands)).collect();
         let (seq, xid) = sqlx::query_as(AssertSqlSafe(self.sql.write.clone()))
             .bind(&batch.event_agents)
             .bind(&batch.checkpoints)
@@ -405,7 +452,10 @@ impl Writer {
             .bind(now_millis() as i64)
             .bind(self.owner)
             .bind(taking)
-            .bind(batch.agents_where(|part| part.finished))
+            .bind(rows.iter().map(|row| row.agent).collect::<Vec<_>>())
+            .bind(stands.iter().map(|stands| stands.finished).collect::<Vec<_>>())
+            .bind(stands.iter().map(|stands| stands.work_left).collect::<Vec<_>>())
+            .bind(stands.iter().map(|stands| stands.detached).collect::<Vec<_>>())
             .fetch_one(db)
             .await?;
         Ok(Written { seq, xid })

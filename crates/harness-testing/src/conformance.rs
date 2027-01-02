@@ -8,13 +8,19 @@ use futures::FutureExt;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use harness_core::AgentId;
+use harness_core::CancelCause;
 use harness_core::Error;
+use harness_core::ErrorKind;
 use harness_core::Event;
 use harness_core::Journal;
 use harness_core::JournalRead;
+use harness_core::LastRun;
+use harness_core::Lifetime;
 use harness_core::Lineage;
 use harness_core::Message;
 use harness_core::Record;
+use harness_core::RunEnd;
+use harness_core::RunFailure;
 use harness_core::StopReason;
 use harness_core::Usage;
 use harness_core::event::AgentFinished;
@@ -71,7 +77,11 @@ pub trait JournalStore: Send + Sync {
 /// - an append whose future is dropped keeps all of its events or none;
 /// - `load_from` yields what `load` does from the given sequence on, whatever that is, and
 ///   `load_back` what `load` does below it, newest first and without what is appended meanwhile;
-/// - `load_resume` starts at the newest context checkpoint, and `agents` lists every agent once.
+/// - `load_resume` starts at the newest context checkpoint, and `agents` lists every agent once;
+/// - after every append that a run can end in, `last_run` says how the run stands, and
+///   `agents_with_work_left` lists the agent exactly if that has work left and ran under the
+///   runtime;
+/// - an agent whose last run was cut short can be finished again, as an abandon does.
 ///
 /// It does not cut the storage as a crash would, or make it fail; a journal needs tests of its own
 /// for those.
@@ -104,6 +114,7 @@ pub async fn check_journal<S: JournalStore>(new_store: impl Fn() -> S) {
     checked("a resume while the agent finishes", resume_and_finish(&new_store())).await;
     checked("load_from and load_back", from_a_sequence(&new_store())).await;
     checked("load_resume", resume(&new_store())).await;
+    checked("last_run and agents_with_work_left", last_runs(&new_store())).await;
     checked("concurrent appends", concurrent(&new_store())).await;
     checked("dropped appends", dropped(&new_store())).await;
 }
@@ -590,6 +601,176 @@ async fn resume_and_finish<S: JournalStore>(store: &S) {
         let expected: Vec<_> = started.into_iter().chain(end).collect();
         holds(&*journal, agent, &expected, "a resume is never journaled after the finish").await;
     }
+}
+
+/// A start of `agent`, a root agent or a sub-agent, in a run of `lifetime`.
+fn start(agent: AgentId, resumed: bool, sub_agent: bool, lifetime: Option<Lifetime>) -> Arc<Event> {
+    let root = Lineage::root();
+    event(AgentSpawned {
+        agent,
+        lineage: if sub_agent { root.child(AgentId::new()) } else { root },
+        policy: "conformance".into(),
+        name: None,
+        resumed,
+        after: None,
+        tool_use: None,
+        lifetime,
+    })
+}
+
+/// Checks that `agents_with_work_left` lists, of `agents`, those whose last run `journal` says has
+/// work left and that `detached` says ran under the runtime. Returns how each stands.
+async fn agree(
+    journal: &dyn Journal,
+    agents: &[(AgentId, bool)],
+    when: &str,
+) -> Vec<Option<LastRun>> {
+    let mut runs = Vec::new();
+    let mut left = Vec::new();
+    for (agent, detached) in agents {
+        let run = journal.last_run(*agent).await;
+        let run = run.unwrap_or_else(|e| panic!("{when}: last_run failed: {e}"));
+        if *detached && run.as_ref().is_some_and(LastRun::has_work_left) {
+            left.push(*agent);
+        }
+        runs.push(run);
+    }
+    let listed: Result<Vec<AgentId>, Error> = journal.agents_with_work_left().try_collect().await;
+    let listed = listed.unwrap_or_else(|e| panic!("{when}: agents_with_work_left failed: {e}"));
+    assert_eq!(listed, left, "{when}: agents_with_work_left and last_run agree: {runs:?}");
+    runs
+}
+
+async fn last_runs<S: JournalStore>(store: &S) {
+    let journal = store.open().await;
+    assert_eq!(journal.last_run(AgentId::new()).await.unwrap(), None, "an unknown agent");
+
+    let failure = |kind: Option<ErrorKind>| RunFailure { error: "it failed".into(), kind };
+    let said = Arc::new(Message::assistant("said"));
+    let end = |agent, end: &RunEnd| {
+        let (message, cause, failure) = match end {
+            RunEnd::Done(message) => (Some(message.clone()), None, None),
+            RunEnd::Stopped(cause) => {
+                (None, Some(*cause), Some(failure(Some(ErrorKind::Cancelled))))
+            }
+            RunEnd::Failed(failure) | RunEnd::Lost(failure) => (None, None, Some(failure.clone())),
+        };
+        event(AgentFinished {
+            agent,
+            message,
+            error: failure.as_ref().map(|failure| failure.error.clone()),
+            error_kind: failure.and_then(|failure| failure.kind),
+            cancel_cause: cause,
+        })
+    };
+    let over = [
+        RunEnd::Done(said.clone()),
+        RunEnd::Failed(failure(None)),
+        RunEnd::Failed(failure(Some(ErrorKind::Other))),
+        RunEnd::Failed(failure(Some(ErrorKind::Interrupted))),
+        RunEnd::Failed(failure(Some(ErrorKind::Custom("conformance.kind".into())))),
+    ];
+    // A journal that fails a run and a policy that returns `Error::Journal` leave the same.
+    let cut_short = [
+        RunEnd::Lost(failure(Some(ErrorKind::Journal))),
+        RunEnd::Stopped(CancelCause::ShutDown),
+        RunEnd::Stopped(CancelCause::Cancelled),
+        RunEnd::Stopped(CancelCause::ParentFinished),
+    ];
+    let lifetimes = [
+        (false, Some(Lifetime::Detached), true),
+        (true, Some(Lifetime::Detached), true),
+        (true, Some(Lifetime::Agent), false),
+        (true, Some(Lifetime::Call), false),
+        // Journaled before lifetimes were.
+        (false, None, true),
+        (true, None, false),
+    ];
+
+    let mut agents = Vec::new();
+    for at_once in [false, true] {
+        for (sub_agent, lifetime, detached) in lifetimes {
+            for end_of in over.iter().chain(&cut_short).map(Some).chain([None]) {
+                let agent = AgentId::new();
+                let mut events = vec![start(agent, false, sub_agent, lifetime)];
+                events.extend([message(agent, "hi"), checkpoint(agent, 1), note(agent, json!(1))]);
+                events.extend(end_of.map(|of| end(agent, of)));
+                match at_once {
+                    true => append(&*journal, &events).await,
+                    false => {
+                        for event in events {
+                            append(&*journal, &[event]).await;
+                            let run = journal.last_run(agent).await.unwrap();
+                            assert!(run.is_some(), "an agent that was started has run");
+                        }
+                    }
+                }
+                agents.push((
+                    agent,
+                    detached,
+                    end_of.cloned().map_or(LastRun::Open, LastRun::Ended),
+                ));
+            }
+        }
+    }
+    // More than a journal is likely to read at once.
+    let long = AgentId::new();
+    let many: Vec<_> = (0..300).map(|i| note(long, json!(i))).collect();
+    append(&*journal, &[start(long, false, false, Some(Lifetime::Detached))]).await;
+    append(&*journal, &many).await;
+    agents.push((long, true, LastRun::Open));
+    // A start that could not be journaled leaves its end alone, unless the journal refuses that.
+    let lone = AgentId::new();
+    match journal.append(&[end(lone, &cut_short[0])]).await {
+        Ok(()) | Err(Error::Journal(_)) => {}
+        other => panic!("an end with no start: {other:?}"),
+    }
+
+    let (ids, expected): (Vec<_>, Vec<_>) = agents
+        .iter()
+        .map(|(agent, detached, run)| ((*agent, *detached), Some(run.clone())))
+        .unzip();
+    let with_lone: Vec<_> = ids.iter().copied().chain([(lone, true)]).collect();
+    let check = async |journal: &dyn Journal, expected: &[Option<LastRun>], when: &str| {
+        let runs = agree(journal, &with_lone, when).await;
+        assert_eq!(runs[..ids.len()], *expected, "{when}: how each agent's last run stands");
+        assert_eq!(runs[ids.len()], None, "{when}: an agent with an end and no start never ran");
+    };
+    check(&*journal, &expected, "after appending").await;
+    drop(journal);
+    let journal = store.open().await;
+    check(&*journal, &expected, "after reopening").await;
+
+    // Each goes on, whatever its last run was, and then has work left again.
+    for (agent, detached) in &ids {
+        let lifetime = if *detached { Lifetime::Detached } else { Lifetime::Call };
+        append(&*journal, &[start(*agent, true, true, Some(lifetime))]).await;
+    }
+    let open = vec![Some(LastRun::Open); ids.len()];
+    check(&*journal, &open, "after resuming each").await;
+
+    // An agent that was cut short is finished again by whoever gives it up.
+    for (agent, _) in &ids {
+        append(&*journal, &[end(*agent, &cut_short[1])]).await;
+    }
+    let stopped = vec![Some(LastRun::Ended(cut_short[1].clone())); ids.len()];
+    check(&*journal, &stopped, "after stopping each").await;
+    for (agent, _) in &ids {
+        append(&*journal, &[end(*agent, &over[2])]).await;
+    }
+    let given_up = vec![Some(LastRun::Ended(over[2].clone())); ids.len()];
+    check(&*journal, &given_up, "after giving each up").await;
+
+    // What a run is under is its last start's to say, and not the agent's first.
+    let (now_detached, now_called) = (AgentId::new(), AgentId::new());
+    for (agent, first, last) in [
+        (now_detached, Lifetime::Call, Lifetime::Detached),
+        (now_called, Lifetime::Detached, Lifetime::Call),
+    ] {
+        append(&*journal, &[start(agent, false, true, Some(first)), end(agent, &over[0])]).await;
+        append(&*journal, &[start(agent, true, true, Some(last))]).await;
+    }
+    agree(&*journal, &[(now_detached, true), (now_called, false)], "after another lifetime").await;
 }
 
 async fn resume<S: JournalStore>(store: &S) {
