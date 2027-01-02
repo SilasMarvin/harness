@@ -51,8 +51,9 @@
 //! nothing about whether another journal has the agent.
 //!
 //! These checks are between journals. Runtimes that share one open journal are one holder to them,
-//! and two of those can both resume an agent, so give an open journal to one
-//! [`Harness`](harness_core::Harness) at a time, and each further one a journal of its own.
+//! and two of those can both resume an agent. Several [`Harness`](harness_core::Harness)es may
+//! share one if no two ever run the same agent at once, sub-agents included; otherwise give each a
+//! journal of its own.
 //!
 //! Journals write in turn, however much one of them has to write: the next to have the database's
 //! write lock holds an advisory lock on the file `<database>-turns` until it has it.
