@@ -1732,13 +1732,14 @@ impl Checker<'_> {
         }
     }
 
-    /// A tool's token stops with its call, and its result is the one journaled, whatever stops the
-    /// agent once the tool has returned.
+    /// A tool's token stops with its call and those in it that must finish, and its result is the
+    /// one journaled, whatever stops the agent once the tool has returned.
     fn tools(&mut self) {
         let mut found = Vec::new();
         let mut calls: BTreeMap<u64, (AgentId, Option<&String>)> = BTreeMap::new();
         // Calls another tool made, which answer nothing themselves.
         let mut nested = BTreeSet::new();
+        let tools = self.tool_calls();
         for (i, seen) in self.w.seen.iter().enumerate() {
             match &seen.what {
                 What::ToolStarted { agent, call, tool_use, invoked, .. } => {
@@ -1764,6 +1765,8 @@ impl Checker<'_> {
                         found.push(("result-lost", detail));
                     }
                 }
+                What::Token { call, cancelled: false, .. }
+                    if self.is_outlived(&tools, *call, i) => {}
                 What::Token { agent, call, cancelled: false } => {
                     let detail = format!(
                         "{}: call {call} ended, and the token it gave out is not cancelled",

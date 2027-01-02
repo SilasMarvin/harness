@@ -1,0 +1,51 @@
+{
+  "agents": [
+    {
+      "must_finish": {
+        "invoked": true
+      },
+      "policy": {
+        "Moves": [
+          {
+            "StepAndWatch": 0
+          }
+        ]
+      },
+      "replies": [
+        {
+          "calls": [
+            {
+              "acts": [
+                {
+                  "Background": [
+                    {
+                      "Invoke": [
+                        {
+                          "Wait": 100
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "Wait": 20
+                },
+                "HoldToken"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      }
+    ]
+  ]
+}

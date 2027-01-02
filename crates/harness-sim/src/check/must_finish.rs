@@ -97,6 +97,20 @@ impl Checker<'_> {
         })
     }
 
+    /// Whether `call` has ended by `at`, and a call that must finish and may be in it has not.
+    pub(super) fn is_outlived(&self, tools: &Tools<'_>, call: u64, at: usize) -> bool {
+        let Some(outer) = tools.get(&call) else { return false };
+        let Some(over) = outer.ended.filter(|ended| *ended < at) else { return false };
+        // Of those of one agent, it is not seen which call invoked which.
+        tools.values().any(|tool| {
+            tool.agent == outer.agent
+                && tool.invoked
+                && tool.must_finish
+                && (outer.begun..over).contains(&tool.begun)
+                && tool.ended.is_none_or(|ended| ended > at)
+        })
+    }
+
     /// How long after the stop seen at `stop` call `call` of `agent`, which ended at `end`, may go
     /// on: for as long as it, or the last call that must finish and is in it or around it, takes
     /// to, or is given.

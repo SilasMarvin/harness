@@ -295,9 +295,10 @@ impl Cx {
     /// A token that tells code holding this `Cx` to stop. It is cancelled with the agent and its
     /// ancestors, and, for a `Cx` handed to a model call, context update or tool call, including
     /// one made with [`invoke_tool`](Self::invoke_tool), when that call ends or is interrupted
-    /// ([`interrupt`](Self::interrupt)). That of a call that must finish
-    /// ([`Tool::must_finish`](crate::Tool::must_finish)) is cancelled only once the call is
-    /// stopped or has returned. Each call returns a new child token: cancelling it stops
+    /// ([`interrupt`](Self::interrupt)). That waits for a call that must finish
+    /// ([`Tool::must_finish`](crate::Tool::must_finish)), be it that call or one invoked from it:
+    /// the token is then cancelled once the call that must finish has ended, which may be after the
+    /// one that invoked it has returned. Each call returns a new child token: cancelling it stops
     /// only work derived from it, never the agent or the call. Cancel an agent with
     /// [`cancel`](Self::cancel).
     ///
