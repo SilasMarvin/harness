@@ -14,7 +14,7 @@ Each record's `event` is an `Arc<Event>`; match it by variant. Every model call 
 
 ## A UI that follows one agent
 
-What such a UI shows is a fold of the agent's records and, while a model call runs, the text it has streamed so far. `Journal::load_from(agent, from_seq)` reads the records on from the last one folded, and `Harness::subscribe` says when to read and streams the text. Every journal has `load_from`; none of the traits above is needed.
+What such a UI shows is a fold of the agent's records and, while a model call runs, the text it has streamed so far. `Journal::load_from(agent, from_seq)` reads the records on from the last one folded, and `Harness::subscribe` says when to read and streams the text. Every journal has `load_from`; none of the traits above is needed. [`harness-follow`](../crates/harness-follow) does steps 1, 2 and 4 to 6 for an agent, in any process with a journal both can read. A UI that needs something else follows them itself:
 
 1. Subscribe, then read from zero.
 2. On a durable event of the agent, or a `Lagged`, read on from one past the last sequence. The event is a wakeup: its record is committed by the time it is received, and the read may return later ones too.

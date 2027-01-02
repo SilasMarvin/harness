@@ -20,6 +20,7 @@ harness-openai      = { path = "crates/harness-openai", version = "0.1.0" }
 harness-gemini      = { path = "crates/harness-gemini", version = "0.1.0" }
 harness-provider-http = { path = "crates/harness-provider-http", version = "0.1.0" }
 harness-middleware  = { path = "crates/harness-middleware", version = "0.1.0" }
+harness-follow      = { path = "crates/harness-follow", version = "0.1.0" }
 harness-policies    = { path = "crates/harness-policies", version = "0.1.0" }
 harness-journal-jsonl = { path = "crates/harness-journal-jsonl", version = "0.1.0" }
 harness-journal-sqlite = { path = "crates/harness-journal-sqlite", version = "0.1.0" }

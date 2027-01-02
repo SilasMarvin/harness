@@ -12,6 +12,7 @@ dependencies = [
  "futures",
  "harness-anthropic",
  "harness-core",
+ "harness-follow",
  "harness-journal-sqlite",
  "harness-middleware",
  "harness-policies",
@@ -1292,6 +1293,19 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+]
+
+[[package]]
+name = "harness-follow"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "futures",
+ "harness-core",
+ "harness-middleware",
+ "harness-testing",
+ "tokio",
 ]
 
 [[package]]
