@@ -179,7 +179,7 @@ impl EndpointInbox {
                 return Err(delivery);
             }
             state.accepted += 1;
-            let id = DeliveryId::new(self.id.uuid(), state.accepted);
+            let id = DeliveryId::new(Uuid::from(self.id), state.accepted);
             delivery.queued_as(id);
             state.queue.push_back(delivery);
             Ok(id)

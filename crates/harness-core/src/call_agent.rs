@@ -20,10 +20,10 @@ use crate::journal::Journal;
 use crate::journal::Record;
 use crate::journal::history;
 use crate::journal::journal_error;
+use crate::last_run::LastRun;
 use crate::spawn::Lifetime;
 use crate::spawn::ResumeBuilder;
 use crate::spawn::Started;
-use crate::subscription::Event;
 
 /// How often a call reads its sub-agent again after another runtime wrote to it meanwhile.
 const TRIES: usize = 4;
@@ -34,7 +34,7 @@ const TRIES: usize = 4;
 pub(crate) fn call_agent_id(parent: AgentId, turn: u32, call: &str, key: &str) -> AgentId {
     let length = call.len() as u64;
     let parts = [&turn.to_be_bytes()[..], &length.to_be_bytes(), call.as_bytes(), key.as_bytes()];
-    Uuid::new_v5(&parent.uuid(), &parts.concat()).into()
+    Uuid::new_v5(&Uuid::from(parent), &parts.concat()).into()
 }
 
 /// How a sub-agent ended.
@@ -52,15 +52,12 @@ impl Ended {
     /// How the last run of `agent` ended, by its `records`, unless its work has not: it was stopped
     /// or lost to its journal, or runs.
     pub(crate) fn of(agent: AgentId, records: &[Record]) -> Result<Option<Self>> {
-        let end = records.iter().rev().find_map(|record| match &*record.event {
-            Event::AgentSpawned(_) | Event::ContextCheckpoint(_) => Some(None),
-            Event::AgentFinished(finished) => Some(Some(finished.end())),
-            _ => None,
-        });
-        let result = match end.flatten() {
-            Some(RunEnd::Done(message)) => Ok(message),
-            Some(RunEnd::Failed(failure)) => Err(failure),
-            Some(RunEnd::Stopped(_) | RunEnd::Lost(_)) | None => return Ok(None),
+        let result = match LastRun::of(records) {
+            Some(LastRun::Ended(RunEnd::Done(message))) => Ok(message),
+            Some(LastRun::Ended(RunEnd::Failed(failure))) => Err(failure),
+            Some(LastRun::Ended(RunEnd::Stopped(_) | RunEnd::Lost(_)) | LastRun::Open) | None => {
+                return Ok(None);
+            }
         };
         Ok(Some(Self { agent, result, history: history(records.iter().cloned())? }))
     }

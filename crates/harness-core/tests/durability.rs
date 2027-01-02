@@ -27,6 +27,7 @@ use harness_core::Event;
 use harness_core::Events;
 use harness_core::Harness;
 use harness_core::Journal;
+use harness_core::LastRun;
 use harness_core::Lifetime;
 use harness_core::Lineage;
 use harness_core::Message;
@@ -34,11 +35,11 @@ use harness_core::NoopJournal;
 use harness_core::Policy;
 use harness_core::Record;
 use harness_core::Result;
+use harness_core::RunEnd;
 use harness_core::Session;
 use harness_core::ToolResult;
 use harness_core::event::AgentSpawned;
 use harness_core::event::MessageAppended;
-use harness_core::is_open;
 use harness_core::render_text;
 use harness_testing::EchoTool;
 use harness_testing::MemoryJournal;
@@ -818,7 +819,8 @@ async fn a_resume_that_read_before_another_runtime_wrote_journals_nothing() {
     first.endpoint().close_inbox(id).unwrap();
     running.join().await.unwrap();
     let finished = journal.records();
-    assert!(!harness_core::is_open(finished.clone()));
+    let last = journal.last_run(id).await.unwrap();
+    assert!(matches!(last, Some(LastRun::Ended(RunEnd::Done(_)))), "{last:?}");
     gate.release.notify_one();
     let (second, result) = resume.await.unwrap();
     assert!(matches!(&result, Err(Error::StaleResume(a)) if *a == id), "got: {result:?}");
@@ -943,11 +945,8 @@ fn finishes(
     finished.collect()
 }
 
-/// What `is_open` says of `agent`'s records as `load` and as `load_resume` return them.
-async fn open_in(journal: &MemoryJournal, agent: AgentId) -> (bool, bool) {
-    let all: Vec<Record> = journal.load(agent).try_collect().await.unwrap();
-    let resume: Vec<Record> = journal.load_resume(agent).try_collect().await.unwrap();
-    (is_open(all), is_open(resume))
+async fn is_open(journal: &MemoryJournal, agent: AgentId) -> bool {
+    journal.last_run(agent).await.unwrap() == Some(LastRun::Open)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -956,10 +955,10 @@ async fn abandon_closes_out_an_open_agent_without_running_it() {
     let harness = Harness::builder(journal.clone()).build();
     let id = crashed_run(&journal, vec![Message::user("go"), tool_uses(&["a"])]).await;
     let mut events = harness.subscribe(NonZeroUsize::new(1024).unwrap());
-    assert_eq!(open_in(&journal, id).await, (true, true));
+    assert!(is_open(&journal, id).await);
 
     harness.abandon(id).await.unwrap();
-    assert_eq!(open_in(&journal, id).await, (false, false));
+    assert!(!is_open(&journal, id).await);
     let abandoned = Some("abandoned: finished without running after its process stopped".into());
     assert_eq!(finishes(&journal, id), [(abandoned.clone(), None)]);
     let seen = events.recv().await.unwrap();
@@ -981,7 +980,7 @@ async fn abandon_closes_out_an_open_agent_without_running_it() {
         }))])
         .await
         .unwrap();
-    assert_eq!(open_in(&journal, id).await, (true, true));
+    assert!(is_open(&journal, id).await);
     harness.abandon(id).await.unwrap();
     assert_eq!(finishes(&journal, id).len(), 2);
     harness.shutdown().await;
@@ -1037,11 +1036,10 @@ async fn abandon_closes_out_an_agent_that_stopped_after_a_checkpoint() {
         interrupted: false,
     };
     journal.append(&[Arc::new(checkpoint.into())]).await.unwrap();
-    // The resume read starts at the checkpoint, after the `AgentSpawned`.
-    assert_eq!(open_in(&journal, id).await, (true, true));
+    assert!(is_open(&journal, id).await);
     harness.abandon(id).await.unwrap();
     assert_eq!(finishes(&journal, id).len(), 1);
-    assert_eq!(open_in(&journal, id).await, (false, false));
+    assert!(!is_open(&journal, id).await);
     harness.shutdown().await;
 }
 

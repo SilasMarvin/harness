@@ -13,6 +13,7 @@ use harness_core::Error;
 use harness_core::Event;
 use harness_core::Journal;
 use harness_core::JournalRead;
+use harness_core::LastRun;
 use harness_core::Record;
 use harness_core::event::AgentFinished;
 use harness_journal_sqlite::SqliteJournal;
@@ -958,8 +959,8 @@ async fn a_resume_that_read_before_another_runtime_finished_the_agent_fails() {
     gate.release.notify_one();
     let (second, result) = resume.await.unwrap();
     assert!(matches!(&result, Err(Error::StaleResume(a)) if *a == id), "got: {result:?}");
-    let records: Vec<Record> = reader.load(id).try_collect().await.unwrap();
-    assert!(!harness_core::is_open(records), "the agent stays finished");
+    let last = reader.last_run(id).await.unwrap().expect("it ran");
+    assert!(!last.has_work_left(), "the agent stays finished");
 
     let resumed = second.resume(id, agent()).execute().await.unwrap();
     second.endpoint().close_inbox(id).unwrap();
@@ -1165,7 +1166,7 @@ async fn remove_superseded_keeps_what_resume_and_policies_read() {
     struct Read {
         history: serde_json::Value,
         resume: Vec<u64>,
-        open: bool,
+        last: Option<LastRun>,
         notes: Vec<serde_json::Value>,
         spawned: u64,
     }
@@ -1182,7 +1183,7 @@ async fn remove_superseded_keeps_what_resume_and_policies_read() {
                     _ => None,
                 })
                 .collect(),
-            open: harness_core::is_open(all.iter().map(copy)),
+            last: db.last_run(agent).await.unwrap(),
             history: serde_json::to_value(harness_core::history(all).unwrap()).unwrap(),
             resume: resume.iter().map(|r| r.seq).collect(),
         }
@@ -1193,7 +1194,7 @@ async fn remove_superseded_keeps_what_resume_and_policies_read() {
     let after = read().await;
     assert_eq!(after.history, before.history);
     assert_eq!(after.resume, before.resume);
-    assert!(after.open && before.open);
+    assert_eq!((after.last, before.last), (Some(LastRun::Open), Some(LastRun::Open)));
     assert_eq!(after.notes, [serde_json::json!("kept")]);
     assert_eq!(after.spawned, before.spawned);
     let left: Vec<Record> = db.load(agent).try_collect().await.unwrap();

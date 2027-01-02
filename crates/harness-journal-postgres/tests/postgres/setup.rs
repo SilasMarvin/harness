@@ -62,12 +62,12 @@ async fn a_program_can_run_the_sql_itself_and_again() {
 #[ignore = "needs PostgreSQL: mise run postgres"]
 async fn an_incompatible_version_is_refused_and_left_alone() {
     let db = Db::new().await;
-    db.run("UPDATE {s}.harness_journal SET version = 2").await;
+    db.run("UPDATE {s}.harness_journal SET version = 1").await;
     for result in [open(&db).await, db.schema.setup(&db.admin).await] {
         let why = refusal(result);
         assert!(why.contains("version 2") && why.contains("version 1"), "{why}");
     }
-    assert_eq!(db.get::<i32>("SELECT version FROM {s}.harness_journal").await, 2);
+    assert_eq!(db.get::<i32>("SELECT version FROM {s}.harness_journal").await, 1);
 }
 
 #[tokio::test]

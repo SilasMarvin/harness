@@ -235,9 +235,11 @@ ever started. Then:
   a call runs with `Cx::call_agent` fails its parent with it, so the call stays unanswered. The
   program resumes the root once the journal works again. `AgentFinished::end` tells such a run
   (`RunEnd::Lost`) from one that failed for good.
-- **Orphans stay open.** An agent the crash stopped stays open in the journal (`is_open`) until
+- **The journal says what to resume.** An agent the crash stopped stays open in the journal until
   the program resumes it or abandons it with `Harness::abandon(id)`, and a new spawn at its id fails
-  with `AlreadyJournaled`.
+  with `AlreadyJournaled`. `Journal::agents_with_work_left` lists the agents a program resumes as it
+  starts: those that run under no other agent, and whose last run is open, was stopped, or was lost
+  to an outage. `Journal::last_run` says how one agent stands. Neither knows which agents run now.
 - **Policy state outside the history is lost**, unless the policy recorded it with `Cx::record`; a
   resumed policy reads it back with `Session::records`, or with `Session::records_since_checkpoint`
   if it needs nothing from before the newest context checkpoint.

@@ -398,7 +398,10 @@ impl Journal for Unreadable {
 }
 
 /// Recovers a call with what its sub-agent said, and with an error if it cannot be read.
-struct Recovers;
+struct Recovers {
+    /// Asks how the sub-agent's last run stands first.
+    asks: bool,
+}
 
 #[async_trait]
 impl DynTool for Recovers {
@@ -417,6 +420,11 @@ impl DynTool for Recovers {
     }
 
     async fn recover(&self, call: UnansweredCall) -> Option<Result<ToolValue, ToolError>> {
+        if self.asks
+            && let Err(error) = call.last_run("").await
+        {
+            return Some(Err(error.into()));
+        }
         match call.ended("").await {
             Ok(ended) => ended.map(|ended| Ok(ToolValue::text(told(ended)))),
             Err(error) => Some(Err(error.into())),
@@ -426,9 +434,17 @@ impl DynTool for Recovers {
 
 #[tokio::test]
 async fn a_resume_that_cannot_read_a_calls_sub_agent_fails_and_can_be_made_again() {
+    for asks in [false, true] {
+        cannot_read(asks).await;
+    }
+}
+
+async fn cannot_read(asks: bool) {
     let id = AgentId::new();
-    let agent =
-        || scripted(vec![calls("delegate", &["a"]), Step::text("done")]).tool(Arc::new(Recovers));
+    let agent = || {
+        let recovers = Arc::new(Recovers { asks });
+        scripted(vec![calls("delegate", &["a"]), Step::text("done")]).tool(recovers)
+    };
     let whole = Arc::new(MemoryJournal::new());
     run(&whole, id, agent()).await;
     let answers = results(&whole, id);

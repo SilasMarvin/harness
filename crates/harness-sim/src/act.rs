@@ -1008,10 +1008,11 @@ impl Actor {
         })
     }
 
-    /// Resumes or abandons every agent the journal holds open, as the plan's recovery says.
+    /// Resumes or abandons every agent that the journal says has work left, as the plan's recovery
+    /// says.
     pub async fn recover(&self) {
         let recovery = self.world.plan.recovery;
-        for id in self.world.with(|w| w.open_agents()) {
+        for id in self.world.with(|w| w.agents_with_work_left()) {
             if recovery.abandon {
                 self.abandon(id).await;
             } else if !recovery.roots || self.world.with(|w| w.is_root(id)) {

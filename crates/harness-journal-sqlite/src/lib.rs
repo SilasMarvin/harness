@@ -113,6 +113,7 @@ use harness_core::Error;
 use harness_core::Event;
 use harness_core::Journal;
 use harness_core::JournalRead;
+use harness_core::LastRun;
 use harness_core::Record;
 use harness_core::now_millis;
 use parking_lot::Mutex;
@@ -310,8 +311,8 @@ impl Owners {
 
     /// Take `spawned` for this journal and release `finished`, inside `tx`. Fails, taking none,
     /// if a live journal holds any of `spawned`, a live journal other than this one holds any of
-    /// `finished`, or one of `finished` that no journal holds has no records or has already
-    /// finished.
+    /// `finished`, or one of `finished` that no journal holds has no records or has finished with
+    /// no work left.
     fn update(
         &self,
         tx: &rusqlite::Transaction<'_>,
@@ -352,7 +353,7 @@ impl Owners {
                             self.path.display()
                         )));
                     }
-                    Some("agent_finished") => {
+                    Some("agent_finished") if is_over(tx, *agent)? => {
                         return Err(error(format!(
                             "{}: agent {agent} has already finished",
                             self.path.display()
@@ -405,6 +406,19 @@ fn last_event(tx: &rusqlite::Transaction<'_>, agent: AgentId) -> Result<Option<S
     )
     .optional()
     .map_err(error)
+}
+
+/// Whether `agent`'s last record in `tx` is the end of a run that has no work left.
+fn is_over(tx: &rusqlite::Transaction<'_>, agent: AgentId) -> Result<bool, Error> {
+    let last: String = tx
+        .query_row(
+            "SELECT event FROM harness_records WHERE agent = ?1 ORDER BY seq DESC LIMIT 1",
+            [agent.to_string()],
+            |r| r.get(0),
+        )
+        .map_err(error)?;
+    let run = LastRun::told_by(&Event::from_json(&last).map_err(error)?);
+    Ok(run.is_some_and(|run| !run.has_work_left()))
 }
 
 /// Reads the end of the agent's entries in `harness_records_agent`, however many it has.
@@ -680,9 +694,8 @@ impl SqliteJournal {
     /// `ModelCallCompleted`, is kept too, with the record after it, which shows that it has
     /// none: one made elsewhere that [`append_reply`](harness_core::Session::append_reply)
     /// appended, or one journaled before model calls were. So
-    /// [`history`](harness_core::history), [`is_open`](harness_core::is_open), `usage` and
-    /// `load_resume` return the same for the agent before and after, and a policy still reads
-    /// back what it recorded.
+    /// [`history`](harness_core::history), `last_run`, `usage` and `load_resume` return the same
+    /// for the agent before and after, and a policy still reads back what it recorded.
     pub async fn remove_superseded(&self, agent: AgentId) -> Result<u64, Error> {
         let owners = self.owners.clone();
         run(self.inner.clone(), move |_, db| {

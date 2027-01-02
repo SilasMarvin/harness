@@ -46,6 +46,7 @@ use crate::world::Stopping;
 use crate::world::Stored;
 use crate::world::What;
 use crate::world::event;
+use crate::world::has_work_left;
 use crate::world::message;
 
 mod call_agents;
@@ -287,8 +288,7 @@ struct Life {
     /// The policy's start and end.
     started: Option<usize>,
     ended: Option<usize>,
-    /// The append of its `AgentFinished`, unless an abandon made it: only an agent that was left
-    /// open can be abandoned.
+    /// The append of its `AgentFinished`, unless an abandon made it.
     finish: Option<usize>,
     /// Its first append that failed, or where a call of it was told before that that the journal
     /// had failed a sub-agent it ran with `Cx::call_agent`.
@@ -646,10 +646,14 @@ impl Checker<'_> {
             {
                 continue;
             }
+            // An abandon writes of an agent once its run is over.
+            if append.abandons() {
+                continue;
+            }
             if append.failed() {
                 life.failure.get_or_insert(i);
             }
-            if append.finishes() && !append.abandons() && life.finish.is_none() {
+            if append.finishes() && life.finish.is_none() {
                 life.finish = Some(i);
             }
         }
@@ -810,9 +814,14 @@ impl Checker<'_> {
                 continue;
             }
             let records: Vec<&Stored> = of(&self.w.records, agent).collect();
-            for pair in records.windows(2) {
+            for (i, pair) in records.windows(2).enumerate() {
+                let abandons = || {
+                    self.appends[&pair[1].append].abandons()
+                        && has_work_left(records[..=i].iter().copied())
+                };
                 if matches!(&*pair[0].event, Event::AgentFinished(_))
                     && !matches!(&*pair[1].event, Event::AgentSpawned(_))
+                    && !abandons()
                     && !self.finished_while_running(agent)
                 {
                     let detail = format!(

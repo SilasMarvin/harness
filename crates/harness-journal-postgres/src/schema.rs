@@ -9,7 +9,7 @@ use crate::error::Failure;
 use crate::error::error;
 
 /// The version of the tables this build reads and writes.
-const VERSION: i32 = 1;
+const VERSION: i32 = 2;
 
 /// PostgreSQL cuts a longer name short.
 const MAX_NAME: usize = 63;
@@ -56,17 +56,25 @@ CREATE TABLE IF NOT EXISTS {schema}.harness_journal (
 
 -- One row per agent, locked by every append of the agent until it commits. first_seq and last_seq
 -- are null only within the transaction that adds the row. Each append updates the row, and the
--- free space keeps its new version on the same page.
+-- free space keeps its new version on the same page, as long as no index sees a change.
+-- finished, work_left and detached tell of the agent's last run that it has ended, that a resume
+-- would go on with its work, which is null of an agent that never ran, and that it was under the
+-- runtime. They change only where a run starts or ends.
 CREATE TABLE IF NOT EXISTS {schema}.harness_agents (
     agent uuid PRIMARY KEY,
     owner uuid NOT NULL,
     epoch bigint NOT NULL,
     first_seq bigint,
     last_seq bigint,
-    finished boolean NOT NULL
+    finished boolean NOT NULL,
+    work_left boolean,
+    detached boolean NOT NULL
 ) WITH (fillfactor = 70);
 
 CREATE INDEX IF NOT EXISTS harness_agents_first_seq ON {schema}.harness_agents (first_seq);
+
+CREATE INDEX IF NOT EXISTS harness_agents_work_left ON {schema}.harness_agents (first_seq)
+    WHERE work_left AND detached;
 
 -- event is text because jsonb refuses an escaped NUL and rewrites numbers.
 CREATE TABLE IF NOT EXISTS {schema}.harness_records (
