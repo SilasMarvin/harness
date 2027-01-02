@@ -98,9 +98,9 @@ async fn a_reference_that_cannot_be_resolved_fails_the_call() {
     assert!(error.to_string().contains("no `b`"), "{error}");
     assert!(terminal.requests().is_empty(), "the provider was called");
 
-    let mut unchanged = request(messages());
+    let mut unchanged = messages();
     resolve().apply(&mut unchanged).await.unwrap_err();
-    assert_eq!(unchanged.messages, messages());
+    assert_eq!(unchanged, messages());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -133,9 +133,9 @@ async fn a_reference_is_not_resolved_to_nothing_or_to_what_is_no_input() {
             let content = content.clone();
             async move { Ok(content) }
         });
-        let mut request = request(messages());
-        let error = resolve.apply(&mut request).await.unwrap_err().to_string();
+        let mut unchanged = messages();
+        let error = resolve.apply(&mut unchanged).await.unwrap_err().to_string();
         assert!(error.contains(expected), "{error}");
-        assert_eq!(request.messages, messages());
+        assert_eq!(unchanged, messages());
     }
 }
