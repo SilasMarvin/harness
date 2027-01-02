@@ -15,6 +15,7 @@ path = "src/main.rs"
 harness-core           = { workspace = true, features = ["preserve_order"] }
 harness-policies       = { workspace = true }
 harness-anthropic      = { workspace = true }
+harness-follow         = { workspace = true }
 harness-journal-sqlite = { workspace = true }
 harness-tools          = { workspace = true }
 agent-client-protocol  = { version = "5.10", features = ["stdio"] }

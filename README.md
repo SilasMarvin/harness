@@ -143,6 +143,7 @@ as they stream.
 | [`harness-tools`](crates/harness-tools) | Reference tools for harness-core: reading, writing and editing files, running bash, and delegating to sub-agents. |
 | [`harness-codemode`](crates/harness-codemode) | A tool for harness-core that runs model-written JavaScript over other tools, in QuickJS on WebAssembly. |
 | [`harness-skills`](crates/harness-skills) | Named skills for harness-core agents: descriptions in the system message, bodies loaded on demand. |
+| [`harness-follow`](crates/harness-follow) | Follows one agent for a UI: its journal records in order, and the reply under way as it streams. |
 | [`harness-anthropic`](crates/harness-anthropic) | A harness-core provider for the Anthropic Messages API and Anthropic-compatible APIs. |
 | [`harness-openai`](crates/harness-openai) | A harness-core provider for the OpenAI Chat Completions API and compatible APIs. |
 | [`harness-gemini`](crates/harness-gemini) | A harness-core provider for the Gemini Interactions API. |

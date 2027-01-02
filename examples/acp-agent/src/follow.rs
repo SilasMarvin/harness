@@ -1,10 +1,8 @@
 //! What a session's agent does, as the updates its client gets.
 //!
-//! The journal holds everything but the text of a reply as it streams, so a [`Follower`] sends what
-//! the journal says, in its order, and takes from its subscription only that text and when to read
-//! on. An event a slow follower loses is then one it reads a little later.
+//! [`Follow`] yields the agent's records and the text of a reply as it streams, and a [`Follower`]
+//! turns each into the updates that show it.
 
-use std::pin::pin;
 use std::sync::Arc;
 
 use acp::Client;
@@ -14,14 +12,15 @@ use agent_client_protocol as acp;
 use futures::StreamExt;
 use harness_core::AgentId;
 use harness_core::Block;
+use harness_core::Delta;
 use harness_core::Event;
-use harness_core::Events;
 use harness_core::Journal;
-use harness_core::JournalRead;
 use harness_core::Message;
 use harness_core::Record;
 use harness_core::Role;
 use harness_core::render_text;
+use harness_follow::Follow;
+use harness_follow::Followed;
 use harness_journal_sqlite::SqliteJournal;
 use harness_policies::Served;
 
@@ -31,127 +30,70 @@ use crate::session::PermissionAsked;
 use crate::session::REJECT;
 use crate::session::Session;
 
-/// How much of an agent's conversation the client has.
-#[derive(Default)]
-pub struct Position {
-    /// The first journal record to read next.
-    next: u64,
-    /// How many replies came before it.
-    turns: u32,
-}
-
-/// Send `client` the conversation of `agent` so far.
+/// Send `client` the conversation of `agent` so far. Returns the sequence its next record has at
+/// least.
 pub async fn replay(
     client: &ConnectionTo<Client>,
     journal: &SqliteJournal,
     agent: AgentId,
-) -> acp::Result<Position> {
-    let mut position = Position::default();
+) -> acp::Result<u64> {
+    let mut next = 0;
     let mut records = journal.load(agent);
     while let Some(record) = records.next().await {
         let record = record.map_err(failed)?;
-        position.next = record.seq + 1;
+        next = record.seq + 1;
         if let Event::MessageAppended(appended) = &*record.event {
-            position.turns += u32::from(appended.message.role == Role::Assistant);
             for update in updates(&appended.message, "") {
                 send(client, agent, update)?;
             }
         }
     }
-    Ok(position)
+    Ok(next)
 }
 
 /// Sends the client what a session's agent does.
 pub struct Follower {
     pub session: Arc<Session>,
     pub client: ConnectionTo<Client>,
-    pub journal: Arc<SqliteJournal>,
-    pub position: Position,
-    /// The model call whose text is being streamed.
-    pub streaming: Option<u64>,
-    /// What the client has of the text of the attempt being streamed.
-    pub streamed: String,
 }
 
 impl Follower {
-    /// Follow the agent until it finishes. `events` began before the agent did anything the client
-    /// does not have.
-    pub async fn run(mut self, mut events: Events) -> acp::Result<()> {
-        let session = self.session.clone();
-        let agent = session.agent();
+    /// Send what `follow` yields, until the agent finishes.
+    pub async fn run(self, follow: Follow) -> acp::Result<()> {
         // An agent whose journal failed publishes no event as it finishes.
-        let mut finished = pin!(session.finished());
-        loop {
-            let event = tokio::select! {
-                Some(event) = events.next() => event,
-                _ = &mut finished => break,
-            };
-            if event.agent().is_some_and(|of| of != agent) {
-                continue;
-            }
-            match &*event {
-                Event::Lagged(_) => {
-                    // The text would have a hole. The journal has the whole reply once it is over.
-                    self.streaming = None;
-                    self.read_on().await?;
+        let session = self.session.clone();
+        let mut followed = follow.until(async move { _ = session.finished().await }).stream();
+        // What the client has of the text of the reply being streamed.
+        let mut streamed = String::new();
+        while let Some(followed) = followed.next().await {
+            match followed.map_err(failed)? {
+                Followed::Record(record) => self.show(&record, &streamed)?,
+                Followed::Delta { delta: Delta::Text(text), .. } => {
+                    streamed.push_str(&text);
+                    self.send(agent_text(&text))?;
                 }
-                Event::ModelCallStarted(call) => {
-                    // The journal is ahead of the events: it may have had this call's reply.
-                    let ahead = call.turn.is_none_or(|turn| turn <= self.position.turns);
-                    self.streaming = (!ahead).then_some(call.call);
-                }
-                // The reply is this attempt's, whatever one that failed streamed.
-                Event::ModelAttemptStarted(attempt) if self.streaming == Some(attempt.call) => {
-                    self.streamed.clear();
-                }
-                Event::TextDelta(delta) if self.streaming == Some(delta.call) => {
-                    self.streamed.push_str(&delta.text);
-                    self.send(agent_text(&delta.text))?;
-                }
-                event if event.is_durable() => self.read_on().await?,
+                // The client cannot take back what it has, so the next attempt's text follows it.
+                Followed::Void { .. } | Followed::CallEnded { .. } => streamed.clear(),
                 _ => {}
-            }
-        }
-        self.read_on().await
-    }
-
-    /// Send what the journal has gained.
-    async fn read_on(&mut self) -> acp::Result<()> {
-        let mut records = self.journal.scan(self.position.next);
-        while let Some(record) = records.next().await {
-            let record = record.map_err(failed)?;
-            self.position.next = record.seq + 1;
-            if record.event.agent() == Some(self.session.agent()) {
-                self.show(&record)?;
             }
         }
         Ok(())
     }
 
-    fn show(&mut self, record: &Record) -> acp::Result<()> {
-        match &*record.event {
+    fn show(&self, record: &Record, streamed: &str) -> acp::Result<()> {
+        if let Event::MessageAppended(appended) = &*record.event {
             // The client has the prompt it sent.
-            Event::MessageAppended(appended) if appended.message.role != Role::User => {
-                for update in updates(&appended.message, &self.streamed) {
+            if appended.message.role != Role::User {
+                for update in updates(&appended.message, streamed) {
                     self.send(update)?;
                 }
-                if appended.message.role == Role::Assistant {
-                    self.position.turns += 1;
-                    self.streaming = None;
-                    self.streamed.clear();
-                }
-                Ok(())
             }
-            _ => {
-                if let Some(asked) = record.custom::<PermissionAsked>() {
-                    self.ask(&asked.map_err(failed)?.tool_use)
-                } else if let Some(served) = record.custom::<Served>() {
-                    self.session.served(served.map_err(failed)?)
-                } else {
-                    Ok(())
-                }
-            }
+        } else if let Some(asked) = record.custom::<PermissionAsked>() {
+            self.ask(&asked.map_err(failed)?.tool_use)?;
+        } else if let Some(served) = record.custom::<Served>() {
+            self.session.served(served.map_err(failed)?)?;
         }
+        Ok(())
     }
 
     /// Ask the user whether the call `tool_use` may run, unless it was stopped since.

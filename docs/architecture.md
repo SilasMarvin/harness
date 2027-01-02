@@ -108,6 +108,7 @@ flowchart LR
         tools["harness-tools<br/>ReadFileTool, WriteFileTool,<br/>EditTool, BashTool, TaskTool"]
         codemode["harness-codemode<br/>CodeTool; embeds guest.wasm,<br/>built from its guest/"]
         skills["harness-skills<br/>Skills: read_skill"]
+        follow["harness-follow<br/>Follow: one agent, for a UI"]
         mw["harness-middleware<br/>Budget, TurnLimit, TurnWarning, Retry,<br/>Summarize, LowerBlocks, ResolveMedia,<br/>SchemaValidation"]
         journals["harness-journal-jsonl, harness-journal-sqlite,<br/>harness-journal-postgres<br/>Journals"]
     end

@@ -15,8 +15,8 @@ use harness_core::AgentId;
 use harness_core::Block;
 use harness_core::Content;
 use harness_core::Endpoint;
-use harness_core::Events;
 use harness_core::Harness;
+use harness_follow::Follow;
 use harness_journal_sqlite::SqliteJournal;
 use parking_lot::Mutex;
 
@@ -66,9 +66,9 @@ pub async fn serve(config: Config, transport: impl acp::ConnectTo<acp::Agent>) -
         .on_receive_request(
             async move |req: wire::NewSessionRequest, responder, client: ConnectionTo<Client>| {
                 match new.open(&client, None, &req.cwd, &req.mcp_servers).await {
-                    Ok((follower, events)) => {
+                    Ok((follower, follow)) => {
                         responder.respond(wire::NewSessionResponse::new(follower.session.id()))?;
-                        client.spawn(new.clone().follow(follower, events))
+                        client.spawn(new.clone().follow(follower, follow))
                     }
                     Err(e) => responder.respond_with_error(e),
                 }
@@ -80,9 +80,9 @@ pub async fn serve(config: Config, transport: impl acp::ConnectTo<acp::Agent>) -
                 match load.open(&client, Some(req.session_id), &req.cwd, &req.mcp_servers).await {
                     // The client knows the session once it has the response, so what the agent does
                     // next follows it.
-                    Ok((follower, events)) => {
+                    Ok((follower, follow)) => {
                         responder.respond(wire::LoadSessionResponse::new())?;
-                        client.spawn(load.clone().follow(follower, events))
+                        client.spawn(load.clone().follow(follower, follow))
                     }
                     Err(e) => responder.respond_with_error(e),
                 }
@@ -110,14 +110,14 @@ pub async fn serve(config: Config, transport: impl acp::ConnectTo<acp::Agent>) -
 
 impl Server {
     /// Start the agent of a new session, or replay the session `load` and resume its agent.
-    /// Returns what follows the agent, and the events to follow.
+    /// Returns what sends the client what the agent does, and where that comes from.
     async fn open(
         &self,
         client: &ConnectionTo<Client>,
         load: Option<wire::SessionId>,
         cwd: &Path,
         mcp_servers: &[wire::McpServer],
-    ) -> acp::Result<(Follower, Events)> {
+    ) -> acp::Result<(Follower, Follow)> {
         if !mcp_servers.is_empty() {
             return Err(acp::Error::invalid_params().data("MCP servers are not supported"));
         }
@@ -129,33 +129,33 @@ impl Server {
             .keep_parked_calls();
         let journal = self.config.journal.clone();
         let events = self.harness.subscribe(self.config.events);
-        let (handle, position) = match load {
+        let (handle, next) = match load {
             None => {
                 let handle = self.harness.spawn(agent).execute().await.map_err(failed)?;
-                let position = replay(client, &journal, handle.id()).await?;
-                (handle, position)
+                let next = replay(client, &journal, handle.id()).await?;
+                (handle, next)
             }
             Some(session) => {
                 if self.session(&session).is_ok() {
                     return Err(acp::Error::invalid_params().data("the session is open"));
                 }
                 let id: AgentId = session.0.parse().map_err(|_| unknown_session())?;
-                let position = replay(client, &journal, id).await?;
-                (self.harness.resume(id, agent).execute().await.map_err(failed)?, position)
+                let next = replay(client, &journal, id).await?;
+                (self.harness.resume(id, agent).execute().await.map_err(failed)?, next)
             }
         };
+        let follow = Follow::new(events, journal, handle.id()).from_seq(next);
         let session = Arc::new(Session::new(handle, asks));
         self.sessions.lock().insert(session.id(), session.clone());
         let client = client.clone();
-        let (streaming, streamed) = (None, String::new());
-        Ok((Follower { session, client, journal, position, streaming, streamed }, events))
+        Ok((Follower { session, client }, follow))
     }
 
     /// Follow a session's agent until it finishes. The session is then closed, so that it can be
     /// loaded again.
-    async fn follow(self: Arc<Self>, follower: Follower, events: Events) -> acp::Result<()> {
+    async fn follow(self: Arc<Self>, follower: Follower, follow: Follow) -> acp::Result<()> {
         let session = follower.session.clone();
-        follower.run(events).await?;
+        follower.run(follow).await?;
         let error = session.finished().await;
         // Before the client learns that the agent finished.
         self.sessions.lock().remove(&session.id());
