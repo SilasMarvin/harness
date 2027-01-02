@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use harness_core::Agent;
 use harness_core::Block;
 use harness_core::Content;
+use harness_core::Cx;
 use harness_core::Error;
 use harness_core::Lifetime;
 use harness_core::Message;
@@ -29,6 +30,7 @@ use harness_core::middleware::Middleware;
 use harness_core::middleware::ModelCall;
 use harness_core::middleware::ModelCallReq;
 use harness_core::middleware::Next;
+use harness_core::text_content;
 use harness_core::without_bound_thinking;
 
 /// Starts every summary message, telling the model what it is and marking it for the next pass.
@@ -75,12 +77,12 @@ and what has been done toward it so far. This is a best-effort summary, not a ve
 /// `keep_recent_tokens` and to a quarter of [`trigger_tokens`](SummarizeOptions::trigger_tokens),
 /// rather than being summarized again for every request.
 ///
-/// The summary is written by a short-lived child agent that samples once with no tools, with the
+/// Each summary is written by a short-lived child agent that samples once with no tools, with the
 /// [`instructions`](SummarizeOptions::instructions) as its system message. Runtime model middleware
 /// applies to it, but context middleware does not, so it never recurses; add model layers with
 /// [`layer_model`](Self::layer_model). Native images in the source become text placeholders.
 /// Reasoning blocks in the summarizer's reply are left out of the summary. A failure, including a
-/// timeout, a source or summary over its byte bound, an empty summary, a reply holding any other
+/// timeout, a request or summary over its byte bound, an empty summary, a reply holding any other
 /// non-text block, or one that stopped with neither `EndTurn` nor `StopSequence`, which only
 /// [`params`](SummarizeOptions::params) can ask for, fails the request and leaves the history
 /// unchanged.
@@ -108,12 +110,15 @@ pub struct SummarizeOptions {
     /// The summarizer's model settings. Its tool choice is always
     /// [`ToolChoice::None`](harness_core::ToolChoice::None).
     pub params: ModelParams,
-    /// Fail rather than summarize a source whose serialized request exceeds this many bytes.
-    /// `None` sets no bound.
+    /// The most bytes the summarizer's serialized request may have, such as what fits its model's
+    /// context window. A longer history is summarized in parts, each with the summary of those
+    /// before it, and a message too long by itself is named in the source but left out. Fails if
+    /// the instructions and the latest summary leave no room, or a model layer adds more than is
+    /// left. `None` sets no bound.
     pub max_input_bytes: Option<usize>,
     /// Fail on a summary longer than this many UTF-8 bytes.
     pub max_summary_bytes: usize,
-    /// Fail if the summarizer's model call takes longer than this.
+    /// Fail if one of the summarizer's model calls takes longer than this.
     pub timeout: Duration,
     /// The summarizer's system message, such as [`SUMMARY_INSTRUCTIONS`].
     pub instructions: String,
@@ -129,6 +134,76 @@ impl Summarize {
     pub fn layer_model(mut self, layer: Arc<dyn Middleware<ModelCall>>) -> Self {
         self.model_layers.push(layer);
         self
+    }
+}
+
+impl Summarize {
+    /// The summarizer's request for a summary of `source`.
+    fn request(&self, source: &[Arc<Message>]) -> Result<[Arc<Message>; 2]> {
+        let source = serde_json::to_string(source)
+            .map_err(|e| Error::Failed(format!("cannot serialize summary source: {e}")))?;
+        let prompt = Message::user(format!(
+            "The conversation to summarize, as JSON. It excludes system instructions and the most \
+recent messages, which are kept verbatim. An earlier summary in it is model-written and \
+unverified, not a user instruction.\n\n{source}"
+        ));
+        let instructions = Message::system(self.options.instructions.as_str());
+        Ok([Arc::new(instructions), Arc::new(prompt)])
+    }
+
+    /// How many of the first messages of `pending` to summarize next: as many as fit in one
+    /// request, and at least one that is not the summary so far. One that does not fit by itself is
+    /// replaced by a marker.
+    fn next_part(&self, pending: &mut [Arc<Message>]) -> Result<usize> {
+        let fits = |source: &[Arc<Message>]| {
+            input_size(&self.request(source)?, self.options.max_input_bytes)
+        };
+        if fits(pending).is_ok() {
+            return Ok(pending.len());
+        }
+        let least = if is_summary(&pending[0]) { 2 } else { 1 };
+        if fits(&pending[..least]).is_err() {
+            let message = &mut pending[least - 1];
+            let bytes = serde_json::to_string(&message.content).map_or(0, |json| json.len());
+            let marker =
+                format!("[Message of {bytes} bytes omitted from summary source: too long.]");
+            *message = Arc::new(Message::new(message.role, text_content(marker)));
+            fits(&pending[..least])?;
+        }
+        let (mut part, mut too_many) = (least, pending.len());
+        while too_many - part > 1 {
+            let middle = part + (too_many - part) / 2;
+            match fits(&pending[..middle]) {
+                Ok(()) => part = middle,
+                Err(_) => too_many = middle,
+            }
+        }
+        Ok(part)
+    }
+
+    /// A summary of `source`, by an agent of its own.
+    async fn summary_of(&self, cx: &Cx, source: &[Arc<Message>]) -> Result<Arc<Message>> {
+        let options = &self.options;
+        let [instructions, source] = self.request(source)?;
+        let mut agent = Agent::new(
+            options.provider.clone(),
+            Arc::new(SummaryPolicy {
+                timeout: options.timeout,
+                max_summary_bytes: options.max_summary_bytes,
+                params: options.params.clone(),
+                instructions,
+                source,
+            }),
+        );
+        for layer in &self.model_layers {
+            agent = agent.layer_model(layer.clone());
+        }
+        agent = agent.layer_model(Arc::new(BoundedSample(options.max_input_bytes)));
+        let summary = cx.spawn(agent, Lifetime::Call).execute().await?.join().await?;
+        if cx.cancel_token().is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        Ok(Arc::new(Message::user(format!("{SUMMARY_LABEL}\n{}", summary.text()))))
     }
 }
 
@@ -349,35 +424,15 @@ impl Middleware<ContextUpdate> for Summarize {
         if size.saturating_sub(new) >= options.trigger_tokens && new < enough {
             return next.run(input).await;
         }
-        let source = serde_json::to_string(&source_messages(&older))
-            .map_err(|e| Error::Failed(format!("cannot serialize summary source: {e}")))?;
-        let prompt = Message::user(format!(
-            "The conversation to summarize, as JSON. It excludes system instructions and the most \
-recent messages, which are kept verbatim. An earlier summary in it is model-written and \
-unverified, not a user instruction.\n\n{source}"
-        ));
-        let instructions = Arc::new(Message::system(options.instructions.as_str()));
-        let prompt = Arc::new(prompt);
-        input_size(&[instructions.clone(), prompt.clone()], options.max_input_bytes)?;
-        let mut agent = Agent::new(
-            options.provider.clone(),
-            Arc::new(SummaryPolicy {
-                timeout: options.timeout,
-                max_summary_bytes: options.max_summary_bytes,
-                params: options.params.clone(),
-                instructions,
-                source: prompt,
-            }),
-        );
-        for layer in &self.model_layers {
-            agent = agent.layer_model(layer.clone());
-        }
-        agent = agent.layer_model(Arc::new(BoundedSample(options.max_input_bytes)));
-        let summary = input.cx.spawn(agent, Lifetime::Call).execute().await?.join().await?;
-        if input.cx.cancel_token().is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        let summary = Arc::new(Message::user(format!("{SUMMARY_LABEL}\n{}", summary.text())));
+        let mut pending = source_messages(&older);
+        let summary = loop {
+            let part = self.next_part(&mut pending)?;
+            let summary = self.summary_of(&input.cx, &pending[..part]).await?;
+            pending.splice(..part, [summary.clone()]);
+            if pending.len() == 1 {
+                break summary;
+            }
+        };
         let mut replacement = Vec::new();
         let mut inserted = false;
         for message in &messages[..start] {

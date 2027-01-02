@@ -201,7 +201,7 @@ async fn failures_leave_context_unchanged_without_trim_fallback() {
     }
 }
 #[tokio::test]
-async fn oversized_source_fails_before_model_call() {
+async fn a_bound_with_no_room_for_a_source_fails_before_model_call() {
     let provider = Arc::new(ScriptedProvider::new([]));
     let h = Harness::builder(Arc::new(NoopJournal)).build();
     let handle = h
@@ -218,6 +218,53 @@ async fn oversized_source_fails_before_model_call() {
     handle.join().await.unwrap();
     assert_eq!(provider.calls(), 0);
     h.shutdown().await;
+}
+
+/// A history longer than one request of the summarizer takes is summarized in parts, and each
+/// request holds the summary so far.
+#[tokio::test]
+async fn a_source_over_the_bound_is_summarized_in_parts() {
+    const MOST: usize = 4000;
+    let long = "x".repeat(2 * MOST);
+    let mut seed: Vec<_> = (0..40).map(|i| format!("message {i:02} {}", "y".repeat(200))).collect();
+    seed.insert(20, format!("giant {long}"));
+    let mut seed: Vec<_> = seed.into_iter().map(|text| Arc::new(Message::user(text))).collect();
+    seed.push(Arc::new(Message::assistant("seen")));
+    seed.push(Arc::new(Message::user("current")));
+    let summarizer =
+        Arc::new(ScriptedProvider::new((0..40).map(|i| Step::text(format!("summary {i:02}")))));
+    let model = Arc::new(ScriptedProvider::new([Step::text("done")]));
+    let h = Harness::builder(Arc::new(NoopJournal)).build();
+    let agent = Agent::new(model.clone(), Arc::new(harness_policies::Chat::new(turns())))
+        .layer_context(Arc::new(Summarize::new(SummarizeOptions {
+            max_input_bytes: Some(MOST),
+            instructions: "Summarize tersely.".into(),
+            ..config(summarizer.clone(), 0)
+        })));
+    let handle = h.spawn(agent).seed(seed).execute().await.unwrap();
+    handle.join().await.unwrap();
+    h.shutdown().await;
+
+    let requests = summarizer.requests();
+    let sources: Vec<String> = requests.iter().map(|r| r.messages[1].text()).collect();
+    for i in 0..40 {
+        let name = format!("message {i:02} ");
+        assert_eq!(sources.iter().filter(|s| s.contains(&name)).count(), 1, "{name}");
+    }
+    assert!(sources.iter().all(|s| !s.contains("giant")));
+    assert_eq!(sources.iter().filter(|s| s.contains("omitted from summary source")).count(), 1);
+    for (i, pair) in requests.windows(2).enumerate() {
+        assert!(pair[1].messages[1].text().contains(&format!("summary {i:02}")), "{i}");
+        let bytes = serde_json::to_vec(&pair[0].messages).unwrap().len();
+        assert!(bytes <= MOST, "part {i} is too long: {bytes}");
+        // A part also ends before a message that is too long by itself.
+        let before_marker = pair[1].messages[1].text().contains("omitted from summary source");
+        assert!(before_marker || bytes >= MOST - 600, "part {i} is not full: {bytes}");
+    }
+    let asked: Vec<_> = model.requests()[0].messages.iter().map(|m| m.text()).collect();
+    assert_eq!(asked.len(), 2);
+    assert!(asked[0].ends_with(&format!("summary {:02}", requests.len() - 1)), "{asked:?}");
+    assert_eq!(asked[1], "current");
 }
 struct Blocking {
     started: Arc<tokio::sync::Notify>,
