@@ -111,6 +111,42 @@ pub struct AgentFinished {
     pub cancel_cause: Option<CancelCause>,
 }
 
+impl AgentFinished {
+    /// How the run ended. A cancelled agent whose policy still returned a message is done.
+    pub fn end(&self) -> RunEnd {
+        match (&self.message, self.cancel_cause) {
+            (Some(message), _) => RunEnd::Done(message.clone()),
+            (None, Some(cause)) => RunEnd::Stopped(cause),
+            (None, None) => RunEnd::Failed(RunFailure {
+                error: self.error.clone().unwrap_or_default(),
+                kind: self.error_kind.clone(),
+            }),
+        }
+    }
+}
+
+/// How a run of an agent ended, as [`AgentFinished::end`] says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunEnd {
+    /// The agent's policy returned this message.
+    Done(Arc<Message>),
+    /// The agent was cancelled or shut down before its policy returned a message.
+    Stopped(CancelCause),
+    /// The agent failed, and nothing had stopped it. Whether a resume would fare better depends on
+    /// the kind of the failure and on the program.
+    Failed(RunFailure),
+}
+
+/// Why an agent's run failed.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{error}")]
+pub struct RunFailure {
+    /// The text of its error, as in [`AgentFinished::error`].
+    pub error: String,
+    /// The kind of that error; `None` if the journal does not say it.
+    pub kind: Option<ErrorKind>,
+}
+
 /// Reads a kind of any shape, which a later build may have journaled, as [`ErrorKind::Other`] if
 /// this build does not know the shape.
 fn any_error_kind<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<ErrorKind>, D::Error> {
@@ -555,5 +591,27 @@ impl Serialize for UnknownEvent {
             map.serialize_entry(key, value)?;
         }
         map.end()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_is_done_if_it_has_a_message_and_stopped_if_only_a_cause() {
+        let (done, error) = (Arc::new(Message::assistant("ok")), || Some("no".to_owned()));
+        let failed = RunFailure { error: "no".into(), kind: Some(ErrorKind::Other) };
+        for (message, error, cancel_cause, end) in [
+            (Some(done.clone()), None, None, RunEnd::Done(done.clone())),
+            (Some(done.clone()), None, Some(CancelCause::ShutDown), RunEnd::Done(done)),
+            (None, error(), Some(CancelCause::ShutDown), RunEnd::Stopped(CancelCause::ShutDown)),
+            (None, error(), None, RunEnd::Failed(failed)),
+        ] {
+            let error_kind = error.is_some().then_some(ErrorKind::Other);
+            let agent = AgentId::new();
+            let finished = AgentFinished { agent, message, error, error_kind, cancel_cause };
+            assert_eq!(finished.end(), end);
+        }
     }
 }

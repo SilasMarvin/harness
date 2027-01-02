@@ -12,21 +12,29 @@ use std::task::Wake;
 use std::task::Waker;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::future::Either;
+use harness_core::AgentHandle;
 use harness_core::AgentId;
 use harness_core::Cx;
 use harness_core::Delivery;
+use harness_core::Ended;
 use harness_core::Endpoint;
 use harness_core::Error;
 use harness_core::Event;
 use harness_core::InboxReservation;
 use harness_core::Lifetime;
+use harness_core::Message;
 use harness_core::Result;
 use harness_core::ToolError;
 use harness_core::ToolSet;
 use harness_core::event::CustomEvent;
+use harness_core::middleware::Middleware;
+use harness_core::middleware::Next;
+use harness_core::middleware::Spawn;
+use harness_core::middleware::SpawnReq;
 use harness_core::text_content;
 use serde::Deserialize;
 use serde::Serialize;
@@ -278,6 +286,83 @@ impl Drop for Waiting<'_> {
     }
 }
 
+/// Sees what `Cx::call_agent` does to start its sub-agent, and makes that an agent of the plan.
+struct Starts {
+    actor: Actor,
+    id: AgentId,
+    entry: usize,
+    prompt: String,
+}
+
+#[async_trait]
+impl Middleware<Spawn> for Starts {
+    async fn handle(&self, mut input: SpawnReq, next: Next<Spawn>) -> Result<AgentHandle> {
+        let Actor { world, runtime, run, call, .. } = &self.actor;
+        let (runtime, run, call, lifetime) = (*runtime, *run, *call, input.lifetime());
+        let parent = input.lineage().parent();
+        let held: Vec<_> = world.with(|w| {
+            let held = w.records.iter().filter(|record| record.event.agent() == Some(self.id));
+            held.map(|record| matches!(&*record.event, Event::AgentFinished(_))).collect()
+        });
+        // One whose start failed to be written may have a finish only.
+        let fresh = held.iter().all(|finish| *finish);
+        let (label, entry) = match held.is_empty() {
+            true => match world.new_agent(self.entry) {
+                Some(label) => (label, self.entry),
+                None => return Err(Error::Failed("sim: no more agents".into())),
+            },
+            false => {
+                let label = world.name(self.id);
+                let Some(entry) = self.actor.entry(self.id) else {
+                    return Err(Error::Failed("sim: an agent of no entry".into()));
+                };
+                (label, entry)
+            }
+        };
+        let version = world.plan.agents[entry].instructions;
+        let start = if held.is_empty() {
+            let prompt = Arc::new(Message::user(self.prompt.clone()));
+            let seed = version.map(agent::instructions).into_iter().chain([prompt]).collect();
+            let (label, into) = (label.clone(), None);
+            world.saw(What::Spawning { runtime, label, parent, run, lifetime, call, seed, into })
+        } else {
+            let (agent, prompt) = (self.id, fresh.then(|| self.prompt.clone()));
+            let instructions = version.map(|version| agent::instructions(version).text());
+            let resuming = What::Resuming {
+                runtime,
+                agent,
+                instructions,
+                prompt,
+                parent,
+                run,
+                lifetime,
+                call,
+            };
+            let start = world.saw(resuming);
+            world.saw(What::CallAgentResumed { start });
+            start
+        };
+        let ended = |result: Outcome<()>| match (held.is_empty(), result) {
+            (false, result) => What::Resumed { resume: start, result },
+            (true, Outcome::Ok(())) => What::Spawned { spawn: start, result: Outcome::Ok(self.id) },
+            (true, Outcome::Err(e)) => What::Spawned { spawn: start, result: Outcome::Err(e) },
+            (true, Outcome::Dropped) => What::Spawned { spawn: start, result: Outcome::Dropped },
+        };
+        input.agent = agent::agent(world, runtime, entry, &label, start, version);
+        let waiting = Waiting { world, dropped: Some(ended(Outcome::Dropped)), gone: None };
+        let started = next.run(input).await;
+        match &started {
+            Ok(handle) => {
+                waiting.ended(ended(Outcome::Ok(())));
+                world.with(|w| w.handles.push(Held { start, handle: handle.clone() }));
+                self.actor.reach(runtime, self.id);
+            }
+            Err(error) => waiting.ended(ended(Outcome::Err(error.clone()))),
+        }
+        started
+    }
+}
+
 impl Actor {
     pub fn client(world: Arc<World>, runtime: usize) -> Self {
         Self { world, runtime, cx: None, run: 0, call: None, apart: false }
@@ -505,6 +590,9 @@ impl Actor {
                     if let (Some(id), Some(wait)) = (started, join) {
                         self.join(id, *wait).await;
                     }
+                }
+                Act::CallAgent { agent, key, give_up } => {
+                    self.call_agent(*agent, *key, *give_up).await;
                 }
                 Act::Abandon { agent } => {
                     if let (None, Some(id)) = (&self.cx, self.agent(To::Agent(*agent))) {
@@ -883,6 +971,26 @@ impl Actor {
         if resumed {
             self.reach(runtime, id);
         }
+    }
+
+    async fn call_agent(&self, entry: usize, key: u8, give_up: Option<Micros>) {
+        let Some(cx) = &self.cx else { return };
+        let (world, named) = (&self.world, key.to_string());
+        let prompt = format!("prompt {}", world.number());
+        let id = cx.call_agent(&named, agent::nobody(Vec::new())).id();
+        let (agent, call) = (cx.agent_id(), self.call);
+        let run = world.saw(What::CallAgent { runtime: self.runtime, agent, call, key, id });
+        let starts = Starts { actor: self.clone(), id, entry, prompt: prompt.clone() };
+        let sub_agent = cx.call_agent(&named, agent::nobody(vec![Arc::new(starts)])).prompt(prompt);
+        let dropped = What::CallAgentEnded { run, result: Outcome::Dropped };
+        let waiting = Waiting { world, dropped: Some(dropped), gone: None };
+        let Some(result) = world.until(give_up, sub_agent.run_unparked()).await else { return };
+        let result = match result {
+            Ok(Ended { result: Ok(message), .. }) => Outcome::Ok(Ok(message.text())),
+            Ok(Ended { result: Err(failure), .. }) => Outcome::Ok(Err(failure.error)),
+            Err(error) => Outcome::Err(error),
+        };
+        waiting.ended(What::CallAgentEnded { run, result });
     }
 
     /// Notes whether the agent `id`, just started, can be reached: whether its inbox and its

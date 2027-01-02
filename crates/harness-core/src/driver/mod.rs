@@ -120,6 +120,8 @@ pub(crate) struct Facts {
     pub(crate) name: Option<String>,
     pub(crate) lineage: Lineage,
     pub(crate) lifetime: Lifetime,
+    /// See [`Agent::keep_parked_calls`](crate::Agent::keep_parked_calls).
+    pub(crate) keep_parked: bool,
     /// What this run's model calls have used.
     pub(crate) usage: Arc<UsageMeter>,
     pub(crate) tools: Arc<ToolSet>,
@@ -143,7 +145,6 @@ pub(crate) struct Launch {
     pub(crate) facts: Arc<Facts>,
     pub(crate) start: Start,
     pub(crate) spawned: AgentSpawned,
-    pub(crate) keep_parked: bool,
     /// The messages the start appends.
     pub(crate) seed: Vec<Arc<Message>>,
     pub(crate) resumed: Option<Resumed>,
@@ -929,9 +930,9 @@ impl Inner {
             after.release(launch);
             return Err(Error::ShutDown);
         }
-        let Launch { facts, start, spawned, keep_parked, seed, resumed, live, running } = launch;
+        let Launch { facts, start, spawned, seed, resumed, live, running } = launch;
         // The kernel is asked with a state apart, which holds what has reached the inbox so far.
-        let mut state = State::new(keep_parked);
+        let mut state = State::new(facts.keep_parked);
         for _ in &self.inbox {
             harness_kernel::step(&mut state, Input::Deliver);
         }

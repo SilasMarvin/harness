@@ -1,15 +1,10 @@
 //! [`TaskTool`]: delegate a prompt to a sub-agent and return its final reply.
 
-use std::sync::Arc;
-
-use futures::TryStreamExt;
 use harness_core::Agent;
 use harness_core::AgentId;
 use harness_core::Cx;
-use harness_core::Event;
-use harness_core::Lifetime;
-use harness_core::Message;
-use harness_core::Record;
+use harness_core::Ended;
+use harness_core::Error;
 use harness_core::Role;
 use harness_core::Tool;
 use harness_core::ToolError;
@@ -40,22 +35,22 @@ pub struct TaskOutput {
     pub reply: String,
 }
 
-/// A tool that delegates to sub-agents. Each call spawns a copy of `agent` as a sub-agent of the
-/// caller, prompts it with the call's `prompt`, and returns its id and final message,
+/// A tool that delegates to sub-agents. Each call runs a copy of `agent` as a sub-agent of the
+/// caller, prompted with the call's `prompt`, and returns its id and final message,
 /// `{"agent_id":…,"reply":…}` ([`TaskOutput`]).
 ///
-/// A sub-agent that cannot be spawned, or whose final message has no text, fails the call with a
+/// A sub-agent that cannot be started, or whose final message has no text, fails the call with a
 /// message. One that fails fails the call with a structured failure,
 /// `{"kind":"sub_agent_failed","agent_id":…,"error":…,"last_reply":…}`, where `last_reply` is the
 /// text of its last assistant message that had any, or null. A cancelled or shut down sub-agent
 /// stops the call instead. The sub-agent runs with whatever tools `agent` holds, unconfined, with
 /// the host process's authority.
 ///
-/// A call a resumed parent's journal left unanswered is answered from the journal of the last
-/// sub-agent it spawned, as the call would have been: its reply once it has finished, or
-/// `sub_agent_failed` if it failed. While that sub-agent is still open, or was cancelled or shut
-/// down, the call reads `unknown outcome`; resume the sub-agent first, let it finish, then resume
-/// the parent.
+/// If the caller [keeps parked calls](Agent::keep_parked_calls), a call that a shutdown or a crash
+/// stopped goes on with its sub-agent once the caller is resumed
+/// ([`Cx::call_agent`](harness_core::Cx::call_agent)). Otherwise it is answered then as the call
+/// would have been if the sub-agent had ended, and with `unknown outcome` if it is still open or
+/// was stopped: resume the sub-agent first, let it finish, then resume the caller.
 pub struct TaskTool {
     name: String,
     description: String,
@@ -87,97 +82,42 @@ impl Tool for TaskTool {
         if prompt.trim().is_empty() {
             return Err(invalid_arguments("prompt must be non-empty"));
         }
-        let handle =
-            cx.spawn(self.agent.clone(), Lifetime::Call).prompt(prompt).execute().await.map_err(
-                |e| match e {
-                    harness_core::Error::Cancelled | harness_core::Error::ShutDown => {
-                        ToolError::from(e)
-                    }
-                    e => execution_failed(format!("could not spawn the sub-agent: {e}")),
-                },
-            )?;
-        let message = match handle.join().await {
-            Ok(message) => message,
-            Err(e @ (harness_core::Error::Cancelled | harness_core::Error::ShutDown)) => {
-                return Err(e.into());
-            }
-            Err(e) => {
-                let snapshot = handle.snapshot();
-                return Err(sub_agent_failed(handle.id(), e, &snapshot.history));
-            }
-        };
-        output(handle.id(), &message)
+        let sub_agent = cx.call_agent("", self.agent.clone()).prompt(prompt);
+        match sub_agent.run().await {
+            Ok(ended) => output(ended),
+            Err(e @ (Error::Cancelled | Error::ShutDown)) => Err(e.into()),
+            Err(e) => Err(execution_failed(format!("could not run the sub-agent: {e}"))),
+        }
     }
 
     async fn recover(&self, call: UnansweredCall) -> Option<Result<TaskOutput, ToolError>> {
-        let spawned: Vec<AgentId> = match call.sub_agents().try_collect().await {
-            Ok(spawned) => spawned,
-            Err(e) => {
-                let e = execution_failed(format!("could not read the journal for sub-agents: {e}"));
-                return Some(Err(e));
-            }
-        };
-        let child = *spawned.last()?;
-        let unreadable = |e| {
-            Some(Err(execution_failed(format!("could not read sub-agent {child}'s journal: {e}"))))
-        };
-        let records: Vec<Record> = match call.journal().load(child).try_collect().await {
-            Ok(records) => records,
-            Err(e) => return unreadable(e),
-        };
-        // The finish of its latest run, if that run has finished.
-        let mut finished = None;
-        for record in &records {
-            match &*record.event {
-                Event::AgentSpawned(_) | Event::ContextCheckpoint(_) => finished = None,
-                Event::AgentFinished(f) => {
-                    finished = Some((f.message.clone(), f.error.clone(), f.cancel_cause))
-                }
-                _ => {}
-            }
-        }
-        match finished? {
-            (Some(message), _, _) => Some(output(child, &message)),
-            (None, _, Some(_)) => None,
-            (None, error, None) => {
-                let history = match harness_core::history(records) {
-                    Ok(history) => history,
-                    Err(e) => return unreadable(e),
-                };
-                let error = error.unwrap_or_default();
-                Some(Err(sub_agent_failed(child, error, &history)))
-            }
+        match call.ended("").await {
+            Ok(ended) => ended.map(output),
+            Err(e) => Some(Err(execution_failed(format!("could not read the sub-agent: {e}")))),
         }
     }
 }
 
-/// What a call returns for a sub-agent that finished with `message`.
-fn output(agent_id: AgentId, message: &Message) -> Result<TaskOutput, ToolError> {
-    let reply = message.text();
-    if reply.is_empty() {
-        return Err(execution_failed("the sub-agent's final message has no text"));
+/// What a call returns for how its sub-agent ended.
+fn output(Ended { agent, result, history }: Ended) -> Result<TaskOutput, ToolError> {
+    match result {
+        Ok(message) => match message.text() {
+            reply if reply.is_empty() => {
+                Err(execution_failed("the sub-agent's final message has no text"))
+            }
+            reply => Ok(TaskOutput { agent_id: agent, reply }),
+        },
+        Err(failure) => {
+            let replies = history.iter().rev().filter(|message| message.role == Role::Assistant);
+            let last_reply = replies.map(|message| message.text()).find(|text| !text.is_empty());
+            Err(failed(json!({
+                "kind": "sub_agent_failed",
+                "agent_id": agent,
+                "error": failure.error,
+                "last_reply": last_reply,
+            })))
+        }
     }
-    Ok(TaskOutput { agent_id, reply })
-}
-
-/// The failure of a call whose sub-agent failed with `error`, leaving `history`.
-fn sub_agent_failed(
-    agent_id: AgentId,
-    error: impl ToString,
-    history: &[Arc<Message>],
-) -> ToolError {
-    let last_reply = history
-        .iter()
-        .rev()
-        .filter(|message| message.role == Role::Assistant)
-        .map(|message| message.text())
-        .find(|text| !text.is_empty());
-    failed(json!({
-        "kind": "sub_agent_failed",
-        "agent_id": agent_id,
-        "error": error.to_string(),
-        "last_reply": last_reply,
-    }))
 }
 
 #[cfg(test)]
@@ -573,7 +513,7 @@ mod tests {
         let cx = Cx::for_test(&harness);
         let err = tool.invoke(json!({ "prompt": "x" }), cx).await.expect_err("spawn must fail");
         let msg = err.to_string();
-        assert!(msg.starts_with("execution failed: could not spawn the sub-agent:"), "{msg}");
+        assert!(msg.starts_with("execution failed: could not run the sub-agent:"), "{msg}");
         assert!(msg.contains("depth"), "the cause must be kept: {msg}");
         harness.shutdown().await;
     }
@@ -611,185 +551,147 @@ mod tests {
         harness.shutdown().await;
     }
 
+    /// What becomes of a call that its parent's journal leaves unanswered.
     mod recover {
         use harness_core::Event;
         use harness_core::Journal;
-        use harness_core::Lineage;
-        use harness_core::ToolResult;
-        use harness_core::ToolUse;
-        use harness_core::event::AgentFinished;
+        use harness_core::ProviderError;
         use harness_core::event::AgentSpawned;
-        use harness_core::event::MessageAppended;
         use harness_core::render_text;
-        use harness_core::text_content;
         use harness_testing::MemoryJournal;
         use serde_json::Value;
 
         use super::*;
 
-        /// `messages` journaled for `agent`, spawned with `lineage` by tool use `tool_use`.
-        async fn journal_agent(
-            journal: &MemoryJournal,
-            agent: AgentId,
-            lineage: Lineage,
-            tool_use: Option<&str>,
-            messages: Vec<Message>,
-            finished: Option<AgentFinished>,
-        ) {
-            let spawned = AgentSpawned {
-                agent,
-                lineage,
-                policy: "Chat".into(),
-                name: None,
-                resumed: false,
-                after: None,
-                tool_use: tool_use.map(Into::into),
-                lifetime: None,
-            };
-            let mut events: Vec<Arc<Event>> = vec![Arc::new(spawned.into())];
-            for message in messages {
-                let message = Arc::new(message);
-                let appended =
-                    MessageAppended { agent, message, usage: None, stop: None, counted: false };
-                events.push(Arc::new(appended.into()));
-            }
-            events.extend(finished.map(|f| Arc::new(Event::from(f))));
-            journal.append(&events).await.unwrap();
-        }
-
-        /// A parent whose call `t1` to `task` the journal left unanswered.
-        async fn parent(journal: &MemoryJournal) -> AgentId {
-            let id = AgentId::new();
-            let call =
-                ToolUse { id: "t1".into(), name: "task".into(), input: json!({"prompt": "p"}) };
-            let calling = Message::new(Role::Assistant, vec![Block::ToolUse(call)]);
-            let messages = vec![Message::user("go"), calling];
-            journal_agent(journal, id, Lineage::root(), None, messages, None).await;
-            id
-        }
-
-        fn finished(agent: AgentId, message: Option<&str>, error: Option<&str>) -> AgentFinished {
-            AgentFinished {
-                agent,
-                message: message.map(|m| Arc::new(Message::assistant(m))),
-                error: error.map(Into::into),
-                error_kind: None,
-                cancel_cause: None,
-            }
-        }
-
-        /// Resume `parent` and return the result its first request holds for `t1`.
-        async fn resumed_result(journal: Arc<MemoryJournal>, parent: AgentId) -> (String, bool) {
-            let harness = Harness::builder(journal).build();
+        /// A parent that calls `task` with the id `t1` in each of its first `calls` replies, to run
+        /// a sub-agent that answers with `steps`.
+        fn parent(calls: usize, steps: impl IntoIterator<Item = Step>) -> Agent {
             let child =
-                Agent::new(Arc::new(ScriptedProvider::new([])), Arc::new(Chat::new(turns())));
-            let provider = Arc::new(ScriptedProvider::new([Step::text("done")]));
-            let agent = Agent::new(provider.clone(), Arc::new(Chat::new(turns())))
-                .tool(Arc::new(TaskTool::new("task", "Delegate a task.", child)));
-            let handle = harness.resume(parent, agent).execute().await.unwrap();
-            assert_eq!(handle.join().await.unwrap().text(), "done");
+                Agent::new(Arc::new(ScriptedProvider::new(steps)), Arc::new(Chat::new(turns())));
+            let call = || Step::tool_use("t1", "task", json!({"prompt": "p"}));
+            let script = (0..calls).map(|_| call()).chain([Step::text("done")]);
+            Agent::new(Arc::new(ScriptedProvider::new(script)), Arc::new(Chat::new(turns())))
+                .tool(Arc::new(TaskTool::new("task", "Delegate a task.", child)))
+        }
+
+        /// The events of `parent`, run to its end, and its id.
+        async fn events_of(parent: Agent) -> (Vec<Arc<Event>>, AgentId) {
+            let journal = Arc::new(MemoryJournal::new());
+            let harness = Harness::builder(journal.clone()).build();
+            let handle = harness.spawn(parent).prompt("go").execute().await.unwrap();
+            handle.join().await.unwrap();
             harness.shutdown().await;
-            let request = &provider.requests()[0];
-            let result = request.messages.last().unwrap().content[0].as_tool_result().unwrap();
-            assert_eq!(result.id, "t1");
-            (render_text(&result.content), result.is_error)
+            (journal.records().into_iter().map(|record| record.event).collect(), handle.id())
         }
 
-        #[tokio::test(flavor = "multi_thread")]
-        async fn a_resumed_parent_reads_its_finished_childs_reply() {
+        /// Resume `id` as `parent` from a journal that holds `events`. Returns its history's
+        /// results of `t1`, and the journal.
+        async fn resumed(
+            events: &[Arc<Event>],
+            id: AgentId,
+            parent: Agent,
+        ) -> (Vec<(String, bool)>, Arc<MemoryJournal>) {
             let journal = Arc::new(MemoryJournal::new());
-            let parent = parent(&journal).await;
-            let child = AgentId::new();
-            let done = finished(child, Some("child reply"), None);
-            let lineage = Lineage::root().child(parent);
-            journal_agent(&journal, child, lineage, Some("t1"), vec![], Some(done)).await;
-
-            let (text, is_error) = resumed_result(journal, parent).await;
-            assert!(!is_error);
-            let value: Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(value, json!({"agent_id": child, "reply": "child reply"}));
+            journal.append(events).await.unwrap();
+            let harness = Harness::builder(journal.clone()).build();
+            let handle = harness.resume(id, parent).execute().await.unwrap();
+            handle.join().await.unwrap();
+            harness.shutdown().await;
+            let history = handle.snapshot().history.clone();
+            let results = history.iter().flat_map(|m| &m.content).filter_map(Block::as_tool_result);
+            let results = results.map(|result| (render_text(&result.content), result.is_error));
+            (results.collect(), journal)
         }
 
-        #[tokio::test(flavor = "multi_thread")]
-        async fn a_resumed_parent_ignores_the_child_of_an_earlier_call_with_the_same_id() {
-            let journal = Arc::new(MemoryJournal::new());
-            let parent = parent(&journal).await;
-            let child = AgentId::new();
-            let done = finished(child, Some("earlier reply"), None);
-            let lineage = Lineage::root().child(parent);
-            journal_agent(&journal, child, lineage, Some("t1"), vec![], Some(done)).await;
-            let result = ToolResult {
-                id: "t1".into(),
-                content: text_content("earlier reply"),
-                is_error: false,
-                error_kind: None,
-            };
-            let call =
-                ToolUse { id: "t1".into(), name: "task".into(), input: json!({"prompt": "q"}) };
-            let calling = Message::new(Role::Assistant, vec![Block::ToolUse(call)]);
-            for message in [Message::tool_results(vec![result]), calling] {
-                let message = Arc::new(message);
-                let appended = MessageAppended {
-                    agent: parent,
-                    message,
-                    usage: None,
-                    stop: None,
-                    counted: false,
-                };
-                journal.append(&[Arc::new(appended.into())]).await.unwrap();
+        fn spawned(event: &Event) -> Option<&AgentSpawned> {
+            match event {
+                Event::AgentSpawned(spawned) => Some(spawned),
+                _ => None,
             }
+        }
 
-            let (text, is_error) = resumed_result(journal, parent).await;
-            assert!(is_error);
+        /// How many events there are up to the first finish of an agent, which is the sub-agent's.
+        fn to_the_finish(events: &[Arc<Event>]) -> usize {
+            1 + events.iter().position(|e| matches!(&**e, Event::AgentFinished(_))).unwrap()
+        }
+
+        fn child(events: &[Arc<Event>]) -> AgentId {
+            let mut starts = events.iter().filter_map(|event| spawned(event));
+            starts.find(|spawned| spawned.tool_use.is_some()).unwrap().agent
+        }
+
+        #[tokio::test]
+        async fn a_resumed_parent_reads_its_finished_childs_reply() {
+            let (events, id) = events_of(parent(1, [Step::text("child reply")])).await;
+            let events = &events[..to_the_finish(&events)];
+            let (results, _) = resumed(events, id, parent(0, [])).await;
+            let [(text, false)] = &results[..] else { panic!("{results:?}") };
+            let value: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(value, json!({"agent_id": child(events), "reply": "child reply"}));
+        }
+
+        #[tokio::test]
+        async fn a_resumed_parent_reads_a_failed_child_as_the_call_did() {
+            let boom = ProviderError::transport("boom");
+            let (events, id) = events_of(parent(1, [Step::provider_error(boom)])).await;
+            let (whole, _) = resumed(&events, id, parent(0, [])).await;
+            let events = &events[..to_the_finish(&events)];
+            let (results, _) = resumed(events, id, parent(0, [])).await;
+            assert!(results[0].1 && results[0].0.contains("sub_agent_failed"), "{results:?}");
+            assert_eq!(results, whole);
+        }
+
+        #[tokio::test]
+        async fn a_resumed_parent_ignores_the_child_of_an_earlier_call_with_the_same_id() {
+            let replies = [Step::text("earlier"), Step::text("later")];
+            let (events, id) = events_of(parent(2, replies)).await;
+            let asks = |event: &Event| match event {
+                Event::MessageAppended(m) => !m.message.tool_uses().is_empty(),
+                _ => false,
+            };
+            let second = events.iter().rposition(|event| asks(event)).unwrap();
+            let (results, _) = resumed(&events[..=second], id, parent(0, [])).await;
+            let [(earlier, false), (unknown, true)] = &results[..] else { panic!("{results:?}") };
+            assert!(earlier.contains("earlier"), "{earlier}");
+            assert!(unknown.starts_with("unknown outcome:"), "{unknown}");
+        }
+
+        #[tokio::test]
+        async fn without_kept_calls_an_open_child_leaves_the_outcome_unknown() {
+            let (events, id) = events_of(parent(1, [Step::text("child reply")])).await;
+            let events = &events[..to_the_finish(&events) - 1];
+            let (results, _) = resumed(events, id, parent(0, [])).await;
+            let [(text, true)] = &results[..] else { panic!("{results:?}") };
             assert!(text.starts_with("unknown outcome:"), "{text}");
         }
 
-        #[tokio::test(flavor = "multi_thread")]
-        async fn a_resumed_parent_reads_a_failed_child_as_sub_agent_failed() {
-            let journal = Arc::new(MemoryJournal::new());
-            let parent = parent(&journal).await;
-            let child = AgentId::new();
-            let messages = vec![Message::user("p"), Message::assistant("partial")];
-            let failed = finished(child, None, Some("boom"));
-            let lineage = Lineage::root().child(parent);
-            journal_agent(&journal, child, lineage, Some("t1"), messages, Some(failed)).await;
-
-            let (text, is_error) = resumed_result(journal, parent).await;
-            assert!(is_error);
-            let value: Value = serde_json::from_str(&text).unwrap();
-            let expected = json!({
-                "kind": "sub_agent_failed",
-                "agent_id": child,
-                "error": "boom",
-                "last_reply": "partial",
-            });
-            assert_eq!(value, expected);
-        }
-
-        #[tokio::test(flavor = "multi_thread")]
-        async fn a_resumed_parent_answers_unknown_outcome_while_the_child_is_open() {
-            let journal = Arc::new(MemoryJournal::new());
-            let parent = parent(&journal).await;
-            let lineage = Lineage::root().child(parent);
-            journal_agent(&journal, AgentId::new(), lineage, Some("t1"), vec![], None).await;
-
-            let (text, is_error) = resumed_result(journal, parent).await;
-            assert!(is_error);
-            assert!(text.starts_with("unknown outcome:"), "{text}");
-        }
-
-        #[tokio::test(flavor = "multi_thread")]
-        async fn a_resumed_parent_ignores_a_child_of_another_parent_with_the_same_tool_use_id() {
-            let journal = Arc::new(MemoryJournal::new());
-            let parent = parent(&journal).await;
-            let other = AgentId::new();
-            let done = finished(other, Some("not yours"), None);
-            let lineage = Lineage::root().child(AgentId::new());
-            journal_agent(&journal, other, lineage, Some("t1"), vec![], Some(done)).await;
-
-            let (text, is_error) = resumed_result(journal, parent).await;
-            assert!(is_error);
-            assert!(text.starts_with("unknown outcome:"), "{text}");
+        /// The process is killed after each write. Once the sub-agent was started, the call is
+        /// answered with its reply, and it replies once.
+        #[tokio::test]
+        async fn with_kept_calls_the_call_goes_on_with_its_child() {
+            let whole = || parent(1, [Step::text("child reply")]).keep_parked_calls();
+            let (events, id) = events_of(whole()).await;
+            let start = events
+                .iter()
+                .position(|event| spawned(event).is_some_and(|spawned| spawned.tool_use.is_some()));
+            let child = child(&events);
+            // Its start and its prompt are one write.
+            for held in start.unwrap() + 2..=events.len() {
+                let again = parent(0, [Step::text("child reply")]).keep_parked_calls();
+                let (results, journal) = resumed(&events[..held], id, again).await;
+                let [(text, false)] = &results[..] else { panic!("{held}: {results:?}") };
+                assert!(text.contains("child reply") && text.contains(&child.to_string()));
+                let records = journal.records();
+                let starts = records.iter().filter_map(|record| spawned(&record.event));
+                assert!(starts.into_iter().all(|start| [id, child].contains(&start.agent)));
+                let replied = records.iter().filter(|record| match &*record.event {
+                    Event::MessageAppended(m) => {
+                        m.agent == child && m.message.role == Role::Assistant
+                    }
+                    _ => false,
+                });
+                assert_eq!(replied.count(), 1, "{held}");
+            }
         }
     }
 }

@@ -15,6 +15,8 @@ use crate::agent::Agent;
 use crate::ask::Requester;
 use crate::ask::reply;
 use crate::ask::request;
+use crate::call_agent::CallAgentBuilder;
+use crate::call_agent::call_agent_id;
 use crate::content::Content;
 use crate::content::text_content;
 use crate::depth::MAX_DEPTH;
@@ -203,6 +205,16 @@ impl Cx {
 
     pub(crate) fn runtime(&self) -> &Arc<RuntimeShared> {
         &self.inner.driver.rt
+    }
+
+    /// Whether this was handed to a tool call, or stands for one.
+    pub(crate) fn is_tool_call(&self) -> bool {
+        self.call_id.is_some() || self.inner._test.is_some()
+    }
+
+    /// Whether this was handed to a call that the agent keeps if it is [`parked`](Self::parked).
+    pub(crate) fn keeps_parked(&self) -> bool {
+        self.answers.is_some() && self.facts().keep_parked
     }
 
     /// Whether this is the agent's own `Cx`, as its policy holds, rather than one handed to a
@@ -651,57 +663,49 @@ impl Cx {
         SpawnBuilder::sub_agent(self, agent, lifetime)
     }
 
+    /// The sub-agent `key` of the tool call this `Cx` was handed to, as a builder that
+    /// [`run`](CallAgentBuilder::run)s it as `agent` and returns how it ended. It is this agent's
+    /// sub-agent for [`Lifetime::Call`](crate::Lifetime::Call).
+    ///
+    /// The same call gives the same key the same sub-agent, also when a resumed agent runs the call
+    /// again after a shutdown or a crash. So a call that does nothing else, of an agent that
+    /// [keeps parked calls](crate::Agent::keep_parked_calls), goes on where it was, and its result
+    /// is that of one sub-agent that ran to its end. No two calls share one, also if the provider
+    /// uses a tool use id again in a later reply. Its id is derived from this agent's id, the
+    /// [`turn`](Self::turn), the call's id and `key`, and
+    /// [`UnansweredCall::call_agent`](crate::UnansweredCall::call_agent) gives the same to a tool
+    /// that recovers the call. `key` tells several sub-agents of one call apart; give a call's only
+    /// one any, such as `""`.
+    ///
+    /// ```
+    /// use harness_core::Agent;
+    /// use harness_core::Cx;
+    /// use harness_core::ToolError;
+    ///
+    /// async fn delegate(cx: &Cx, agent: Agent, task: &str) -> Result<String, ToolError> {
+    ///     let ended = cx.call_agent("", agent).prompt(task).run().await?;
+    ///     let answer = ended.result.map_err(ToolError::message)?;
+    ///     Ok(answer.text())
+    /// }
+    /// ```
+    ///
+    /// A call made with [`invoke_tool`](Self::invoke_tool) has sub-agents of its own, and nothing
+    /// runs it again. Outside a tool call, `run` fails with [`Error::InvalidSpawn`].
+    pub fn call_agent(&self, key: &str, agent: Agent) -> CallAgentBuilder<'_> {
+        let call = self.call_id.as_deref().unwrap_or_default();
+        let id = call_agent_id(self.agent_id(), self.turn(), call, key);
+        CallAgentBuilder::new(self, id, agent)
+    }
+
     /// Begin resuming `id`, a sub-agent of this agent, from the journal as `agent`, under
-    /// `lifetime`, which says what ends it, as for [`spawn`](Self::spawn). So a tool call that a
-    /// resumed agent runs again can go on with the sub-agent it started before, and whatever stops
-    /// the call stops the sub-agent. Any call of this agent may resume it, also to give it a new
-    /// [`prompt`](crate::ResumeBuilder::prompt).
+    /// `lifetime`, which says what ends it, as for [`spawn`](Self::spawn). It is for
+    /// giving one that has finished a new [`prompt`](crate::ResumeBuilder::prompt), and for a
+    /// policy that takes back the sub-agents it had before its agent was resumed. For a call to
+    /// go on with the sub-agent it started itself, use [`call_agent`](Self::call_agent).
     ///
     /// Fails at [`execute`](crate::ResumeBuilder::execute) as `spawn` does for the lifetime, and
     /// with [`Error::InvalidSpawn`], journaling nothing, when the journal holds `id` with another
     /// lineage than a sub-agent of this agent has, such as a root agent's.
-    ///
-    /// For a call to go on with its sub-agent after a shutdown or a crash:
-    ///
-    /// - Give the sub-agent an id that the call finds again, such as a UUIDv5 of this agent's id,
-    ///   [`turn`](Self::turn) and [`tool_use_id`](Self::tool_use_id), and say with
-    ///   [`or_spawn`](crate::ResumeBuilder::or_spawn) what starts it. The turn is needed since a
-    ///   provider may use a tool use id again in a later reply.
-    /// - Resume it inside [`parked`](Self::parked), and join it there. Otherwise the call is
-    ///   answered with `unknown outcome` instead of running again. What the sub-agent does
-    ///   meanwhile is journaled as its own, so the wait for it can be started again.
-    /// - Where several runtimes share the journal, try again after an [`Error::StaleResume`], a
-    ///   bounded number of times: the runtime that had the sub-agent before may have written to it
-    ///   as this one read it.
-    ///
-    /// ```
-    /// use std::sync::Arc;
-    ///
-    /// use harness_core::Agent;
-    /// use harness_core::AgentId;
-    /// use harness_core::Cx;
-    /// use harness_core::Error;
-    /// use harness_core::Lifetime;
-    /// use harness_core::Message;
-    /// use harness_core::Result;
-    ///
-    /// /// Called by a tool of an agent with `keep_parked_calls`.
-    /// async fn delegate(cx: &Cx, id: AgentId, agent: Agent, task: &str) -> Result<Arc<Message>> {
-    ///     cx.parked(async {
-    ///         let mut tries = 0;
-    ///         let sub_agent = loop {
-    ///             let first = vec![Arc::new(Message::user(task))];
-    ///             let resume = cx.resume(id, agent.clone(), Lifetime::Call).or_spawn(first);
-    ///             match resume.execute().await {
-    ///                 Err(Error::StaleResume(_)) if tries < 3 => tries += 1,
-    ///                 started => break started?,
-    ///             }
-    ///         };
-    ///         sub_agent.join().await
-    ///     })
-    ///     .await?
-    /// }
-    /// ```
     ///
     /// A sub-agent that has finished is resumed like any other, and its policy decides what it then
     /// does: `harness_policies::Chat` returns the answer it finds without calling the model. One
@@ -735,6 +739,7 @@ impl Cx {
             name: None,
             lineage: Lineage::root(),
             lifetime: Lifetime::Detached,
+            keep_parked: false,
             usage: Arc::new(UsageMeter::new(None)),
             tools: Arc::new(ToolSet::new(Vec::new()).expect("no tools clash")),
             tool_chain: compose(&rt.tool_mw, &[], rt.tool_terminal.clone()),

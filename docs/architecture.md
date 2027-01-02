@@ -184,8 +184,9 @@ any model middleware sees the reply; after a retry, the reply's `MessageAppended
 
 ## Agents spawning and talking to agents
 
-A tool or policy spawns a sub-agent with `Cx::spawn` and a `Lifetime`, as `TaskTool` does. The
-sub-agent records its parent in its lineage and gets a cancel token derived from its parent's, so
+A tool or policy spawns a sub-agent with `Cx::spawn` and a `Lifetime`. A tool call runs one to its
+end with `Cx::call_agent`, as `TaskTool` does, and finds it again after a restart. A sub-agent
+records its parent in its lineage and gets a cancel token derived from its parent's, so
 cancelling an agent cancels its subtree, detached sub-agents aside. An agent resumed with
 `Harness::resume` runs under the runtime, whatever its lineage. `Cx::resume` resumes an agent's own
 sub-agent under it again, with a `Lifetime`, as `Cx::spawn` spawns one.
@@ -223,12 +224,11 @@ ever started. Then:
   before it appends it. After a crash it looks for each id it has not marked as taken among the
   agent's journaled messages, and appends those that are missing. The journal's records show every
   message; the history leaves out those a checkpoint replaced.
-- **No sub-agent is resumed with its parent.** A tool can keep its sub-agent's work: it parks its
-  call and resumes the sub-agent in it with `Cx::resume`, at an id it finds again, so that when the
-  parent runs the call again it goes on with the sub-agent, and whatever stops the call stops both.
-  The program then resumes only the parent. For other tools, `TaskTool` included, resume the
-  sub-agent first, let it finish, then resume the parent; `TaskTool` answers its call from the
-  sub-agent's `AgentFinished`.
+- **No sub-agent is resumed with its parent.** A tool call run again can go on with its own: a tool
+  that runs its sub-agent with `Cx::call_agent`, as `TaskTool` does, finds it again, and whatever
+  stops the call stops both. The program then resumes only the parent, whose agent must keep parked
+  calls. Otherwise resume the sub-agent first, let it finish, then resume the parent; `TaskTool`
+  answers its call from how the sub-agent ended.
 - **Orphans stay open.** An agent the crash stopped stays open in the journal (`is_open`) until
   the program resumes it or abandons it with `Harness::abandon(id)`, and a new spawn at its id fails
   with `AlreadyJournaled`.

@@ -324,6 +324,14 @@ pub enum Act {
         #[serde(default)]
         join: Option<Micros>,
     },
+    /// Runs the sub-agent `key` of the call it is done in, without parking the call. It is an agent
+    /// of this entry, unless the call started it before.
+    CallAgent {
+        agent: usize,
+        key: u8,
+        #[serde(default)]
+        give_up: Option<Micros>,
+    },
     Abandon {
         agent: usize,
     },
@@ -759,6 +767,7 @@ impl Act {
             Act::Spawn { agent, .. }
             | Act::Join { agent, .. }
             | Act::Resume { agent, .. }
+            | Act::CallAgent { agent, .. }
             | Act::OnFinish { agent, .. }
             | Act::Look(agent)
             | Act::Abandon { agent } => *agent >= agents,
@@ -1125,8 +1134,10 @@ impl Generator {
         if self.parks && self.depth < 2 && self.rng.one_in(5) {
             self.depth += 1;
             let mut acts = self.many(2, Self::tool_act);
-            if self.rng.one_in(3) {
-                acts.push(self.resume_under(Lifetime::Call));
+            match self.rng.below(6) {
+                0 | 1 => acts.push(self.resume_under(Lifetime::Call)),
+                2 | 3 => acts.push(self.call_agent()),
+                _ => {}
             }
             self.depth -= 1;
             return Act::Park { acts, give_up: self.maybe(4, Self::time) };
@@ -1258,6 +1269,15 @@ impl Generator {
             elsewhere: false,
             under: Some(lifetime),
             join: (!self.rng.one_in(4)).then(|| self.time()),
+        }
+    }
+
+    /// Runs a sub-agent of the call.
+    fn call_agent(&mut self) -> Act {
+        Act::CallAgent {
+            agent: self.rng.below(self.agents),
+            key: self.rng.below(2) as u8,
+            give_up: self.maybe(8, Self::time),
         }
     }
 

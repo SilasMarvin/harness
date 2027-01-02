@@ -2,8 +2,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::StreamExt;
-use futures::stream::BoxStream;
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
 use serde::Deserialize;
@@ -11,6 +9,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::call_agent::Ended;
+use crate::call_agent::call_agent_id;
 use crate::content::Block;
 use crate::content::Content;
 use crate::content::Document;
@@ -32,7 +32,6 @@ use crate::foreign::Shared;
 use crate::id::AgentId;
 use crate::journal::Journal;
 use crate::provider::ToolSpec;
-use crate::subscription::Event;
 
 /// A function the model can call, over Rust types. Its input and output schemas are derived from
 /// [`Input`](Self::Input) and [`Output`](Self::Output), so they always match what the tool
@@ -145,6 +144,7 @@ pub trait Tool: Send + Sync + 'static {
 /// ran, passed to [`Tool::recover`].
 pub struct UnansweredCall {
     pub(crate) agent: AgentId,
+    pub(crate) turn: u32,
     pub(crate) tool_use: ToolUse,
     pub(crate) journal: Arc<dyn Journal>,
 }
@@ -165,44 +165,22 @@ impl UnansweredCall {
         &self.journal
     }
 
-    /// The sub-agents the call spawned, in every run of the agent, in the order of their first
-    /// record: every agent whose first record is an `AgentSpawned` that names the resumed agent as
-    /// its parent and this tool use as its `tool_use`, and follows the message with the tool use.
-    /// One spawned before that message belongs to an earlier call with the same id. Reads every
-    /// agent's records.
-    pub fn sub_agents(&self) -> BoxStream<'static, Result<AgentId>> {
-        let (journal, parent, tool_use) =
-            (self.journal.clone(), self.agent, self.tool_use.id.clone());
-        Box::pin(async_stream::try_stream! {
-            // No checkpoint follows the message of an unanswered call.
-            let mut records = journal.load_resume(parent);
-            let mut asked = None;
-            while let Some(record) = records.next().await {
-                let record = record?;
-                if let Event::MessageAppended(appended) = &*record.event
-                    && appended.message.tool_uses().iter().any(|asks| asks.id == tool_use)
-                {
-                    asked = Some(record.seq);
-                }
-            }
-            let mut agents = journal.agents();
-            while let Some(agent) = agents.next().await {
-                let agent = agent?;
-                let mut records = journal.load(agent);
-                while let Some(record) = records.next().await {
-                    let record = record?;
-                    if let Event::AgentSpawned(spawned) = &*record.event {
-                        if spawned.lineage.parent() == Some(parent)
-                            && spawned.tool_use.as_deref() == Some(tool_use.as_str())
-                            && asked.is_some_and(|asked| record.seq > asked)
-                        {
-                            yield agent;
-                        }
-                        break;
-                    }
-                }
-            }
-        })
+    /// The turn whose reply made the call: what [`Cx::turn`] is in it.
+    pub fn turn(&self) -> u32 {
+        self.turn
+    }
+
+    /// The id of the call's sub-agent `key`, which [`Cx::call_agent`] runs, whether or not it was
+    /// started.
+    pub fn call_agent(&self, key: &str) -> AgentId {
+        call_agent_id(self.agent, self.turn, &self.tool_use.id, key)
+    }
+
+    /// How that sub-agent ended, as [`CallAgentBuilder::run`](crate::CallAgentBuilder::run) would
+    /// have returned it. `None` if it was not started, has not ended, or was stopped. Reads the
+    /// journal.
+    pub async fn ended(&self, key: &str) -> Result<Option<Ended>> {
+        Ended::read(&*self.journal, self.call_agent(key)).await
     }
 }
 
