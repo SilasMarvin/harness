@@ -13,7 +13,7 @@ use futures::stream;
 use harness_core::Block;
 use harness_core::Content;
 use harness_core::Error;
-use harness_core::ModelRequest;
+use harness_core::Message;
 use harness_core::Outcome;
 use harness_core::Result;
 use harness_core::Source;
@@ -140,11 +140,12 @@ impl ResolveMedia {
         Self { resolve: Box::new(move |reference| Box::pin(resolve(reference))) }
     }
 
-    /// Resolve the references in `request`. A message that holds none is kept as the same `Arc`.
-    /// If this fails, `request` is as it was.
-    pub async fn apply(&self, request: &mut ModelRequest) -> Result<()> {
+    /// Resolve the references in `messages`, as the middleware does in each request: for a request
+    /// that no middleware sees, such as one that counts tokens. A message that holds none is kept
+    /// as the same `Arc`. If this fails, `messages` are as they were.
+    pub async fn apply(&self, messages: &mut [Arc<Message>]) -> Result<()> {
         let mut references = HashSet::new();
-        for message in &request.messages {
+        for message in &*messages {
             collect(&message.content, &mut references);
         }
         let resolving = references.into_iter().map(|reference| {
@@ -157,7 +158,7 @@ impl ResolveMedia {
         if found.is_empty() {
             return Ok(());
         }
-        for message in &mut request.messages {
+        for message in messages {
             let mut held = HashSet::new();
             collect(&message.content, &mut held);
             if !held.is_empty() {
@@ -221,7 +222,7 @@ fn replace(content: &mut Content, found: &HashMap<String, Found>) {
 #[async_trait]
 impl Middleware<ModelCall> for ResolveMedia {
     async fn handle(&self, mut req: ModelCallReq, next: Next<ModelCall>) -> Result<Outcome> {
-        self.apply(&mut req.request).await?;
+        self.apply(&mut req.request.messages).await?;
         next.run(req).await
     }
 }
