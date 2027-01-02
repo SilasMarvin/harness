@@ -225,7 +225,7 @@ async fn a_sub_agent_whose_spawn_a_stop_dropped_as_it_was_journaled_finishes() {
         let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         gate.reached().await;
         if interrupt {
-            handle.interrupt(None).unwrap();
+            handle.interrupt(None);
         } else {
             handle.cancel();
         }
@@ -452,7 +452,7 @@ async fn a_wait_during_a_step_does_not_take_the_steps_interrupt() {
     let stop = tool("stop", move |_, cx| {
         let tell = tell.clone();
         async move {
-            cx.interrupt(cx.agent_id(), None)?;
+            cx.interrupt(cx.agent_id(), None);
             tell.notify_one();
             std::future::pending().await
         }
@@ -495,7 +495,7 @@ async fn a_wait_that_outlives_the_policy_says_that_the_inbox_is_closed() {
     let policy = policy(move |session| {
         let (cx, reached, tell) = (session.cx().clone(), reached.clone(), tell.clone());
         async move {
-            cx.interrupt(cx.agent_id(), None)?;
+            cx.interrupt(cx.agent_id(), None);
             cx.close_inbox(cx.agent_id())?;
             tokio::spawn(async move { tell.send(cx.wait_for_delivery().await) });
             reached.reached().await;
@@ -536,7 +536,7 @@ async fn an_interrupted_call_dropped_before_its_report_is_written_keeps_its_text
                     tokio::task::yield_now().await;
                 }
                 gate.reached().await;
-                cx.interrupt(cx.agent_id(), None)?;
+                cx.interrupt(cx.agent_id(), None);
                 for _ in 0..5 {
                     assert!(
                         futures::poll!(call.as_mut()).is_pending(),
@@ -584,7 +584,7 @@ async fn an_interrupted_call_leaked_before_its_report_is_written_keeps_its_text(
                 tokio::task::yield_now().await;
             }
             gate.reached().await;
-            cx.interrupt(cx.agent_id(), None)?;
+            cx.interrupt(cx.agent_id(), None);
             for _ in 0..5 {
                 assert!(futures::poll!(call.as_mut()).is_pending(), "its report is not written");
                 tokio::task::yield_now().await;
@@ -647,7 +647,7 @@ async fn an_interrupt_as_a_step_writes_its_reply_fails_the_step_though_the_polic
     let agent = Agent::new(provider([calls("act", &["a"])]), policy).tool(act);
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     gate.reached().await;
-    handle.interrupt(None).unwrap();
+    handle.interrupt(None);
     gate.open();
     handle.join().await.unwrap();
     let stepped = stepped.lock().unwrap().take().unwrap();
@@ -689,7 +689,7 @@ async fn an_interrupt_of_a_delivery_reaches_the_step_that_serves_it_though_the_p
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     let delivery = harness.endpoint().send(handle.id(), text_content("work")).unwrap();
     running.reached().await;
-    handle.interrupt_delivery(delivery, None).unwrap();
+    handle.interrupt_delivery(delivery, None);
     yields().await;
     running.open();
     let joined = handle.join().await;

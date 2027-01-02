@@ -726,7 +726,7 @@ async fn a_delivery_from_before_a_resume_cannot_be_interrupted_by_name() {
     let mut events = harness.subscribe(NonZeroUsize::new(64).unwrap());
     let handle = harness.resume(handle.id(), agent(stalls())).execute().await.unwrap();
     while !is_text(&events.next().await.unwrap()) {}
-    let refused = handle.interrupt_delivery(delivery, None);
+    let refused = handle.interrupt_delivery(delivery, None).await;
     assert!(matches!(refused, Err(Error::Failed(_))), "{refused:?}");
     stop(&handle, Some(delivery));
     handle.close_inbox();

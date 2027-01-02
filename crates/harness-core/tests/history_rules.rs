@@ -284,7 +284,7 @@ async fn a_note_that_holds_a_tool_use_is_refused_and_interrupts_nothing() {
         async move {
             let cx = session.cx().clone();
             let note = Some(vec![tool_use("a")]);
-            let interrupted = cx.interrupt(cx.agent_id(), note);
+            let interrupted = cx.interrupt(cx.agent_id(), note).await;
             let Err(Error::Failed(why)) = interrupted else { panic!("{interrupted:?}") };
             assert!(why.contains("invalid interrupt note"), "{why}");
             let request = session.build_request().await?;

@@ -47,6 +47,7 @@ const SCENARIOS: Plans = scenarios![
     "interrupt-of-another-runtimes-delivery" "wait-as-another-takes" "must-finish"
     "must-finish-inside" "must-finish-in-a-shutdown" "resumed-sub-agent" "resumed-by-a-later-call"
     "call-agent" "call-agents-at-once" "sub-agent-lost-to-the-journal"
+    "interrupt-again-as-its-work-rests"
 ];
 
 /// Programs that do too much to be run in every way: one with a history of thousands of messages,

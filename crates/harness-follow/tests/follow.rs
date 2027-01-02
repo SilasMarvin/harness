@@ -258,7 +258,7 @@ async fn run(harness: &Harness) -> Arc<AgentHandle> {
                 _ => {}
             }
             if text == "thr" {
-                interrupted.interrupt(None).unwrap();
+                interrupted.interrupt(None);
                 break;
             }
         }

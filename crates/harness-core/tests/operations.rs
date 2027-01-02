@@ -134,7 +134,7 @@ async fn an_appended_reply_obeys_the_rules_and_the_stops_of_a_call() {
             assert!(matches!(early, Err(Error::UnansweredToolUses(_))), "{early:?}");
             session.dispatch(ONE).await?;
             let cx = session.cx().clone();
-            cx.interrupt(cx.agent_id(), None)?;
+            cx.interrupt(cx.agent_id(), None);
             let interrupted = session.append_reply(reply(&["c"])).await;
             assert!(matches!(interrupted, Err(Error::Interrupted)), "{interrupted:?}");
             cx.cancel(cx.agent_id())?;
@@ -189,12 +189,12 @@ async fn an_interrupt_of_a_delivery_reaches_the_work_that_serves_it_alone() {
     let [first, second, third] =
         ["one", "two", "three"].map(|text| endpoint.send(handle.id(), text_content(text)).unwrap());
     // Queued deliveries: the work for the second is interrupted when it starts.
-    endpoint.interrupt_delivery(handle.id(), second, Some(text_content("note"))).unwrap();
+    endpoint.interrupt_delivery(handle.id(), second, Some(text_content("note")));
     while handle.snapshot().history.len() < 4 {
         tokio::task::yield_now().await;
     }
     // Served already, so this reaches no later work.
-    endpoint.interrupt_delivery(handle.id(), first, None).unwrap();
+    endpoint.interrupt_delivery(handle.id(), first, None);
     handle.close_inbox();
     handle.join().await.unwrap();
     assert_eq!(
@@ -217,7 +217,7 @@ async fn an_interrupt_reaches_the_work_for_a_delivery_sent_before_the_spawn() {
     let reservation = harness.reserve_inbox();
     let id = reservation.id();
     let [_, second] = ["one", "two"].map(|text| endpoint.send(id, text_content(text)).unwrap());
-    let early = endpoint.interrupt_delivery(id, second, None);
+    let early = endpoint.interrupt_delivery(id, second, None).await;
     assert!(matches!(early, Err(Error::Unreachable(_))), "{early:?}");
     let gate = common::Gate::new();
     let held = gate.clone();
@@ -237,7 +237,7 @@ async fn an_interrupt_reaches_the_work_for_a_delivery_sent_before_the_spawn() {
     let agent = Agent::new(provider([]), serves);
     let handle = harness.spawn(agent).inbox(&reservation).execute().await.unwrap();
     gate.reached().await;
-    handle.interrupt_delivery(second, None).unwrap();
+    handle.interrupt_delivery(second, None);
     gate.open();
     assert_eq!(handle.join().await.unwrap().text(), "[false, true]");
     check_settled(&harness, &journal).await;
@@ -251,7 +251,7 @@ async fn an_interrupt_of_a_delivery_the_agent_never_accepted_fails() {
     let delivery = harness.endpoint().send(one.id(), text_content("one")).unwrap();
     // Each has accepted one, so only what names the inbox tells the two apart.
     harness.endpoint().send(other.id(), text_content("one")).unwrap();
-    assert!(matches!(other.interrupt_delivery(delivery, None), Err(Error::Failed(_))));
+    assert!(matches!(other.interrupt_delivery(delivery, None).await, Err(Error::Failed(_))));
 }
 
 #[tokio::test]
@@ -269,8 +269,8 @@ async fn a_delivery_id_outlives_the_run_it_was_sent_to_and_names_none_of_the_nex
     let kept: DeliveryId = serde_json::from_str(&kept).unwrap();
     assert_eq!(kept, sent);
     assert_ne!(kept, next);
-    assert!(matches!(resumed.interrupt_delivery(kept, None), Err(Error::Failed(_))));
-    resumed.interrupt_delivery(next, None).unwrap();
+    assert!(matches!(resumed.interrupt_delivery(kept, None).await, Err(Error::Failed(_))));
+    resumed.interrupt_delivery(next, None);
 }
 
 /// Counts the timers it is asked for, each of which ends at once.
@@ -701,7 +701,7 @@ async fn a_spawn_whose_middleware_hears_of_the_end_of_its_call_fails_with_cancel
     let (harness, _) = harness();
     let outside = harness.endpoint();
     let interrupts = Arc::new(Stops(Box::new(move |req| {
-        outside.interrupt(req.lineage().parent().unwrap(), None).unwrap();
+        outside.interrupt(req.lineage().parent().unwrap(), None);
         Error::Cancelled
     })));
     let heard = Arc::new(Mutex::new(None));

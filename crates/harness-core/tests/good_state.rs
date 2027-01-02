@@ -266,7 +266,7 @@ async fn run_case(plan: Plan) {
                 tokio::time::sleep(millis(at)).await;
                 match act {
                     Act::Interrupt { note } => {
-                        handle.interrupt(note.then(|| text_content("note"))).unwrap();
+                        handle.interrupt(note.then(|| text_content("note")));
                     }
                     Act::Cancel => handle.cancel(),
                     Act::ShutDown => harness.shutdown().await,

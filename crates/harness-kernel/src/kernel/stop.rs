@@ -80,7 +80,7 @@ impl State {
     }
 
     /// An interrupt now may still be reported.
-    pub(super) fn can_be_interrupted(&self) -> bool {
+    pub fn can_be_interrupted(&self) -> bool {
         self.stop.is_none()
             && !self.failed
             && matches!(self.phase, Phase::New | Phase::Starting | Phase::Running)
@@ -115,6 +115,46 @@ impl State {
         } else {
             self.marks.push(Mark { delivery, interrupt: Interrupt { op, note } });
         }
+    }
+
+    /// The interrupt an [`Input::Interrupt`](crate::Input::Interrupt) now finds of the same work,
+    /// or with `delivery` an
+    /// [`Input::InterruptDelivery`](crate::Input::InterruptDelivery) of it: one that waits for its
+    /// report, or whose report is queued and of which nobody has been told.
+    pub fn interrupt_of(&self, delivery: Option<DeliveryId>) -> Option<Ticket> {
+        if let Some(delivery) = delivery {
+            if delivery <= self.served {
+                return None;
+            }
+            if delivery > self.taken {
+                return self.mark_of(delivery);
+            }
+        }
+        if let Some(interrupt) = &self.interrupt {
+            return Some(interrupt.op);
+        }
+        let mut latest = None;
+        for interrupt in self.untold.iter() {
+            latest = Some(*interrupt);
+        }
+        latest
+    }
+
+    /// The interrupt whose report is queued or in flight.
+    pub fn reporting(&self) -> Option<Ticket> {
+        match self.op {
+            Op::Reporting { interrupt } => Some(interrupt),
+            _ => None,
+        }
+    }
+
+    fn mark_of(&self, delivery: DeliveryId) -> Option<Ticket> {
+        for mark in self.marks.iter() {
+            if mark.delivery == delivery {
+                return Some(mark.interrupt.op);
+            }
+        }
+        None
     }
 
     pub(super) fn is_marked(&self, delivery: DeliveryId) -> bool {

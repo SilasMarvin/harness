@@ -1,0 +1,51 @@
+{
+  "agents": [
+    {
+      "policy": {
+        "Moves": [
+          {
+            "Beside": {
+              "each": [
+                [
+                  {
+                    "Interrupt": {
+                      "note": "None",
+                      "to": "Me"
+                    }
+                  }
+                ]
+              ],
+              "give_up": 0,
+              "op": {
+                "AppendReply": {}
+              },
+              "stays": true
+            }
+          },
+          {
+            "Receive": 0
+          }
+        ]
+      }
+    }
+  ],
+  "append_takes": 50,
+  "clients": [
+    [
+      {
+        "Spawn": {
+          "agent": 0,
+          "lifetime": "detached"
+        }
+      },
+      {
+        "Interrupt": {
+          "note": "None",
+          "to": {
+            "Agent": 0
+          }
+        }
+      }
+    ]
+  ]
+}

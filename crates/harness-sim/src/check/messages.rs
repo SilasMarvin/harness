@@ -614,7 +614,9 @@ impl Checker<'_> {
                     let receives = match self.is_moves(life.agent) {
                         // It may first journal an interrupt it reports.
                         true => {
-                            (receiving > 0 || waiting.values().any(polled)) && busy.has_no_append()
+                            (receiving > 0 || waiting.values().any(polled))
+                                && busy.has_no_append()
+                                && !self.is_to_report(life, i)
                         }
                         false => busy.is_idle() && !self.has_children(life, i),
                     };

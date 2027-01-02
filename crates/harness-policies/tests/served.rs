@@ -112,7 +112,7 @@ async fn an_interrupted_delivery_ends_interrupted_even_before_it_is_received() {
         let main = harness.endpoint();
         // Nothing ran in between, so the agent has yet to receive it.
         let first = main.send(handle.id(), text_content("first")).unwrap();
-        handle.interrupt_delivery(first, None).unwrap();
+        handle.interrupt_delivery(first, None);
         assert_eq!(end_of(&mut events, first).await, ServeEnd::Interrupted);
         let next = main.send(handle.id(), text_content("next")).unwrap();
         let stop = Some(StopReason::EndTurn);

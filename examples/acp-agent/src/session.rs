@@ -143,9 +143,9 @@ pub fn stop(handle: &AgentHandle, delivery: Option<DeliveryId>) {
     if let Some(delivery) = delivery {
         // Refused for a delivery to an earlier run of the agent, whose turn is over unless the
         // agent goes on with it, which the interrupt below stops.
-        let _ = handle.interrupt_delivery(delivery, None);
+        handle.interrupt_delivery(delivery, None);
     }
-    handle.interrupt(None).expect("an interrupt without a note is never refused");
+    handle.interrupt(None);
 }
 
 /// The stop reason for how a turn ended, or the error its prompt fails with.

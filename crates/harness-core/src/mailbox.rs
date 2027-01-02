@@ -26,6 +26,7 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::harness::RuntimeShared;
 use crate::id::AgentId;
+use crate::interrupt::Interrupting;
 use crate::router::Route;
 use crate::router::Router;
 use crate::watched::Signal;
@@ -365,7 +366,7 @@ impl Endpoint {
     /// Interrupt the work agent `to` has in progress, without ending the agent, as
     /// [`AgentHandle::interrupt`](crate::AgentHandle::interrupt) does with `note`. Fails as it
     /// does, and with [`Error::Unreachable`] when no agent is running at `to`.
-    pub fn interrupt(&self, to: AgentId, note: Option<Content>) -> Result<()> {
+    pub fn interrupt(&self, to: AgentId, note: Option<Content>) -> Interrupting {
         self.router.interrupt(to, None, note)
     }
 
@@ -377,7 +378,7 @@ impl Endpoint {
         to: AgentId,
         delivery: DeliveryId,
         note: Option<Content>,
-    ) -> Result<()> {
+    ) -> Interrupting {
         self.router.interrupt(to, Some(delivery), note)
     }
 

@@ -8,6 +8,7 @@ use crate::error::CancelCause;
 use crate::error::Result;
 use crate::foreign::Shared;
 use crate::id::AgentId;
+use crate::interrupt::Interrupting;
 use crate::mailbox::DeliveryId;
 use crate::middleware::ContextUpdate;
 use crate::middleware::Layer;
@@ -175,12 +176,38 @@ impl AgentHandle {
     /// waker that such a token wakes does not wait here for tokens that another is cancelling. An
     /// agent or a call that ends while another is stopping it may be gone by now, and its tokens
     /// are then left to that other.
+    ///
+    /// The cancel is durable once [`join`](Self::join) has returned anything but
+    /// [`Error::Journal`](crate::Error::Journal) or
+    /// [`Error::HeldElsewhere`](crate::Error::HeldElsewhere): the agent then reads as finished. It
+    /// ends this run of the agent, and says nothing to the policy of one that is resumed later,
+    /// which may go on with the work. To stop the work for good,
+    /// [`interrupt`](Self::interrupt) it.
     pub fn cancel(&self) {
         self.driver.cancel();
     }
 
     /// Interrupt the agent's work in progress without ending the agent, with `note`, a message
     /// for the agent's history. What the agent does then is up to its policy.
+    ///
+    /// The work is told to stop before this returns. Await what it returns to learn what became of
+    /// the work; dropping that takes nothing back.
+    ///
+    /// - [`Interrupt::Stopped`](crate::Interrupt::Stopped): the work has stopped for good. That
+    ///   outlives the process.
+    /// - [`Interrupt::AlreadyOver`](crate::Interrupt::AlreadyOver): there was no work to stop any
+    ///   more.
+    /// - An error: the stop is not known to hold. The agent ended first, with this error, which is
+    ///   what [`join`](Self::join) fails with: [`Error::ShutDown`](crate::Error::ShutDown) or
+    ///   [`Error::Cancelled`](crate::Error::Cancelled) for a stop that came before the interrupt
+    ///   was journaled, [`Error::Journal`](crate::Error::Journal) if a write failed, or any other
+    ///   the policy returned. If the agent is resumed, its work goes on, so interrupt it again
+    ///   then. Only after a failed write may the journal hold the interrupt nevertheless.
+    ///
+    /// That takes as long as the work takes to stop: a call that must finish is waited for, and so
+    /// is a policy that is busy with something other than a session call. So whatever the work
+    /// itself waits for must not await it, such as the agent's policy, its middleware, or a call
+    /// of its own that must finish: each would wait for the other.
     ///
     /// The work it interrupts is the agent's work since it last waited for input
     /// ([`Session::recv`](crate::Session::recv), or
@@ -203,12 +230,12 @@ impl AgentHandle {
     /// Before anything fails with `Error::Interrupted`, the interrupt is journaled as an
     /// [`AgentInterrupted`](crate::event::AgentInterrupted) event, in one write after what the
     /// interrupt left and `note`, a user message, if it has one and is not empty. A resumed agent
-    /// reads it with [`Session::is_interrupted`](crate::Session::is_interrupted). That write comes
-    /// once the work has stopped, after this returns: if the process dies before it, a resumed
-    /// agent goes on as if it had not been interrupted, so a program whose stop must outlive the
-    /// process stores it itself. Once the work is interrupted, a further interrupt does nothing, so
-    /// the first note stays, until a session call has failed with the first or each that was to has
-    /// been dropped. One after that is for the work that follows.
+    /// reads it with [`Session::is_interrupted`](crate::Session::is_interrupted), and core leaves
+    /// it to the policy to heed that. If the process dies before that write, a resumed agent goes
+    /// on as if it had not been interrupted. Once the work is interrupted, a further interrupt does
+    /// nothing but wait for the first, whose answer it gets and whose note stays, until a session
+    /// call has failed with the first or each that was to has been dropped. One after that is for
+    /// the work that follows.
     ///
     /// Sub-agents that belong to an interrupted call are cancelled when it ends, and the call
     /// waits for them; ones that belong to the agent or are detached keep running.
@@ -218,7 +245,9 @@ impl AgentHandle {
     /// it has returned, after its result.
     ///
     /// Does nothing while the agent rests, or once it is cancelled or has finished, and its note is
-    /// dropped then, as it is for an interrupt no session call reports, or whose write fails. The
+    /// dropped then, as it is for an interrupt no session call reports, or whose write fails. A
+    /// resting agent's work is over whatever its history ends with: if that is a message the model
+    /// has yet to answer, as after a model call that failed, a resumed agent may call it again. The
     /// agent rests from when it waits for input until it takes a delivery or begins a session call.
     /// It also stops resting when its inbox closes while it waits, and when the policy drops its
     /// wait, or the last of several, before taking a delivery. An interrupt that comes after either
@@ -227,7 +256,7 @@ impl AgentHandle {
     ///
     /// Fails with [`Error::Failed`](crate::Error::Failed), interrupting nothing, for a note that
     /// holds a tool use or a tool result, or nests more than 127 levels deep.
-    pub fn interrupt(&self, note: Option<Content>) -> Result<()> {
+    pub fn interrupt(&self, note: Option<Content>) -> Interrupting {
         self.driver.interrupt(None, note)
     }
 
@@ -235,7 +264,8 @@ impl AgentHandle {
     /// `note`. Work serves the deliveries the policy received since it last waited for input. If
     /// the agent has yet to receive the delivery, it is interrupted as soon as it does, before it
     /// does anything for it. If the work that served it has ended, or was interrupted already, this
-    /// does nothing, so it never reaches work for a later delivery.
+    /// does nothing, so it never reaches work for a later delivery. What this returns waits until
+    /// then for a delivery the agent has yet to receive.
     ///
     /// A policy that selects over a [`Session::step`](crate::Session::step) for the delivery and a
     /// wait for the next must poll the step first, as with `biased` in `tokio::select!`: a wait
@@ -244,7 +274,7 @@ impl AgentHandle {
     /// Fails as `interrupt` does, and with [`Error::Failed`](crate::Error::Failed) when the
     /// agent's inbox accepted no such delivery in this run, as when `delivery` was sent to another
     /// agent, or before the agent was resumed.
-    pub fn interrupt_delivery(&self, delivery: DeliveryId, note: Option<Content>) -> Result<()> {
+    pub fn interrupt_delivery(&self, delivery: DeliveryId, note: Option<Content>) -> Interrupting {
         self.driver.interrupt(Some(delivery), note)
     }
 

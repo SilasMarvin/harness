@@ -671,6 +671,24 @@ fn a_delivery_taken_during_a_report_is_interrupted_by_name_for_the_work_that_fol
     }
 }
 
+#[test]
+fn a_further_interrupt_finds_the_one_that_stopped_its_work() {
+    let mut state = reporting();
+    // The work that served the first delivery ended as its report was queued.
+    let found = |state: &State| {
+        let of = [None, Some(1), Some(2)].map(|delivery| state.interrupt_of(delivery));
+        (of, state.reporting())
+    };
+    assert_eq!(found(&state), ([Some(4), None, None], Some(4)));
+    expect(&mut state, [(interrupt_delivery(8, 2), vec![])]);
+    assert_eq!(found(&state), ([Some(4), None, Some(8)], Some(4)));
+    let took = reply(9, Ok(Outcome::Took(2)));
+    expect(&mut state, [(receive(9, Receive::Take), vec![took])]);
+    assert_eq!(found(&state), ([Some(8), None, Some(8)], Some(4)));
+    expect(&mut state, [(DURABLE, vec![reply(4, REPORTED), reply(3, INTERRUPTED)])]);
+    assert_eq!(found(&state), ([Some(8), None, Some(8)], None));
+}
+
 /// Samples 2 and 3, which interrupt 4 cut. The first has ended, and its report is being written.
 fn sampling() -> State {
     let mut state = running(false, vec![user()]);

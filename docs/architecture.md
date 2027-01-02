@@ -198,8 +198,9 @@ contract. `send` puts a delivery in an inbox. `request` sends and waits, up to a
 for the recipient's `reply`. `close_inbox` makes an inbox take no more input. `cancel` stops an
 agent and its non-detached descendants. `interrupt` stops the agent's current work, and its policy
 decides what happens next (`AgentHandle::interrupt` and each reference policy's rustdoc). Inboxes
-are unbounded, so every verb but `request` returns at once, and can be called from code that
-cannot await. To hand out an agent's id before it exists, spawn it into an `InboxReservation`.
+are unbounded, so every verb but `request` takes effect at once, and can be called from code that
+cannot await. Awaiting an `interrupt` says when the stop is durable. To hand out an agent's id
+before it exists, spawn it into an `InboxReservation`.
 
 ## After a crash
 

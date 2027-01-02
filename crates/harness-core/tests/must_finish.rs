@@ -142,7 +142,7 @@ async fn an_interrupt_is_reported_once_the_call_has_finished() {
     let steps = [Step::tool_uses([("a", "write", json!({})), ("b", "hang", json!({}))])];
     let run = Run::of(looping(steps).tool(document.writer()).tool(hang())).await;
     document.half.reached().await;
-    run.handle.interrupt(None).unwrap();
+    run.handle.interrupt(None);
     yields().await;
     assert!(!run.events().contains(&"interrupted".to_string()));
     document.half.open();
@@ -162,7 +162,7 @@ async fn a_cancel_stops_the_call_also_after_an_interrupt() {
         let run = Run::of(looping(writes()).tool(document.writer())).await;
         document.half.reached().await;
         if interrupted {
-            run.handle.interrupt(None).unwrap();
+            run.handle.interrupt(None);
             yields().await;
         }
         run.handle.cancel();
@@ -203,7 +203,7 @@ async fn a_call_has_started_when_its_tool_has_and_keeps_its_middleware_until_tha
             document.half.open();
             around.1.reached().await;
         }
-        run.handle.interrupt(None).unwrap();
+        run.handle.interrupt(None);
         yields().await;
         around.1.open();
         assert!(matches!(run.join().await, Err(Error::Interrupted)));
@@ -232,7 +232,7 @@ async fn a_call_is_stopped_once_the_calls_in_it_that_must_finish_have() {
     let document = Document::new();
     let run = Run::of(looping([calls("outer", &["a"])]).tool(caller(&document))).await;
     document.half.reached().await;
-    run.handle.interrupt(None).unwrap();
+    run.handle.interrupt(None);
     yields().await;
     document.half.open();
     assert!(matches!(run.join().await, Err(Error::Interrupted)));
@@ -263,7 +263,7 @@ async fn once_a_call_is_to_stop_no_other_call_in_it_starts_that_must_finish() {
     let run = Run::of(looping([calls("both", &["a"])]).tool(both)).await;
     first.half.reached().await;
     ready.reached().await;
-    run.handle.interrupt(None).unwrap();
+    run.handle.interrupt(None);
     ready.open();
     yields().await;
     first.half.open();
@@ -297,7 +297,7 @@ async fn the_calls_of_sub_agents_finish_unless_the_agent_is_cancelled() {
         };
         let run = Run::of(looping([calls("delegate", &["c"])]).tool(delegate(below))).await;
         document.half.reached().await;
-        run.handle.interrupt(None).unwrap();
+        run.handle.interrupt(None);
         yields().await;
         if cancelled {
             run.handle.cancel();
@@ -360,7 +360,7 @@ async fn an_interrupt_waits_for_the_call_of_a_resumed_sub_agent() {
     let writes = move || looping(writes()).tool(write.writer());
     let handle = harness.resume(handle.id(), goes_on(id, writes)).execute().await.unwrap();
     document.half.reached().await;
-    handle.interrupt(None).unwrap();
+    handle.interrupt(None);
     yields().await;
     let events = || {
         let records = journal.records().into_iter();
@@ -562,7 +562,7 @@ async fn a_call_may_be_stopped_while_it_is_parked_and_not_after() {
             approval.open();
             document.half.reached().await;
         }
-        run.handle.interrupt(None).unwrap();
+        run.handle.interrupt(None);
         yields().await;
         document.half.open();
         assert!(matches!(run.join().await, Err(Error::Interrupted)));

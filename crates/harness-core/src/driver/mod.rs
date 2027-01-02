@@ -80,6 +80,9 @@ use crate::harness::LiveReservation;
 use crate::harness::Running;
 use crate::harness::RuntimeShared;
 use crate::id::AgentId;
+use crate::interrupt::Answer as InterruptAnswer;
+use crate::interrupt::Interrupt;
+use crate::interrupt::Interrupting;
 use crate::lineage::Lineage;
 use crate::mailbox::Delivery;
 use crate::mailbox::DeliveryId;
@@ -266,6 +269,11 @@ struct Inner {
     /// Inputs that carrying out an effect gave rise to.
     owed: VecDeque<Input>,
     waiting: HashMap<Ticket, Waiter>,
+    /// For each interrupt the kernel has not answered, those who wait for its report, and what
+    /// each is told once that is durable.
+    interrupts: HashMap<Ticket, Vec<(Interrupt, Arc<InterruptAnswer>)>>,
+    /// Those whose interrupt nothing will report as the agent is ending, which its end answers.
+    interrupted_late: Vec<Arc<InterruptAnswer>>,
     ids: Ids,
 
     /// What a request brought, until the kernel asks for it to be written.
@@ -364,6 +372,8 @@ impl Driver {
                 ticket: 0,
                 owed: VecDeque::new(),
                 waiting: HashMap::new(),
+                interrupts: HashMap::new(),
+                interrupted_late: Vec::new(),
                 ids: Ids::default(),
                 given: HashMap::new(),
                 cut: HashMap::new(),
@@ -545,26 +555,16 @@ impl Driver {
         &self,
         delivery: Option<DeliveryId>,
         note: Option<Content>,
-    ) -> Result<()> {
+    ) -> Interrupting {
         let note = match note.filter(|note| !note.is_empty()) {
-            Some(note) => {
-                let note = checked_content(note, "the interrupt's note")?;
-                Some(Arc::new(Message::new(Role::User, note)))
-            }
+            Some(note) => match checked_content(note, "the interrupt's note") {
+                Ok(note) => Some(Arc::new(Message::new(Role::User, note))),
+                Err(error) => return Interrupting::refused(error),
+            },
             None => None,
         };
-        let bodies = note.iter().cloned().map(Body::Message).collect();
-        let answered = self.ask_now(Asked::Interrupt, bodies, |op, ids| {
-            let note = note.map(|note| ids.shape(&note));
-            match delivery {
-                Some(delivery) => {
-                    let delivery = delivery.number_in(self.inbox);
-                    Input::InterruptDelivery { op, delivery, note }
-                }
-                None => Input::Interrupt { op, note },
-            }
-        });
-        answered.unwrap_or(Ok(Done::Reported)).map(drop)
+        let delivery = delivery.map(|delivery| delivery.number_in(self.inbox));
+        Interrupting::new(self.with(|inner, after| inner.interrupt(delivery, note, after)))
     }
 
     /// Queue `delivery`. Fails with [`Error::Closed`] once the inbox is closed.
@@ -806,6 +806,11 @@ impl Driver {
         inner.silent = true;
         let result = inner.result.clone().unwrap_or_else(|| Err(ended_without_result()));
         let (held, untaken) = (inner.held.take(), std::mem::take(&mut inner.untaken));
+        let mut interrupted = std::mem::take(&mut inner.interrupted_late);
+        interrupted.extend(
+            inner.interrupts.drain().flat_map(|(_, waiting)| waiting).map(|(_, answer)| answer),
+        );
+        let late = inner.late_interrupt();
         // Before anyone learns of the end, as is its id below.
         drop(inner.reserved.take());
         after.release(inner.start.take());
@@ -816,6 +821,11 @@ impl Driver {
         after.release_held(held);
         self.over.fire(after);
         after.release(untaken);
+        for answer in interrupted {
+            answer.give(late.clone(), after);
+            after.release(answer);
+        }
+        after.release(late);
         self.finished.change(after, |finished| {
             finished.get_or_insert_with(|| {
                 Guarded::new(result.map_err(|failure| failure.error.into_inner()))
@@ -939,6 +949,79 @@ impl Inner {
         let input = input(op, &mut self.ids);
         self.step(input, after);
         op
+    }
+
+    /// Interrupt the work in progress, or the work that serves the delivery numbered `delivery`.
+    fn interrupt(
+        &mut self,
+        delivery: Option<harness_kernel::DeliveryId>,
+        note: Option<Arc<Message>>,
+        after: &mut After,
+    ) -> Arc<InterruptAnswer> {
+        let bodies = note.iter().cloned().map(Body::Message).collect();
+        let input = |op, ids: &mut Ids| {
+            let note = note.map(|note| ids.shape(&note));
+            match delivery {
+                Some(delivery) => Input::InterruptDelivery { op, delivery, note },
+                None => Input::Interrupt { op, note },
+            }
+        };
+        let op = self.ask(Asked::Interrupt, bodies, input, after);
+        let waiter = self.waiting.remove(&op).expect("it was just asked");
+        let reported_by = match waiter.reply {
+            Some(Err(error)) => return InterruptAnswer::given(Err(error)),
+            Some(Ok(_)) => self.state.interrupt_of(delivery),
+            None => Some(op),
+        };
+        let answer = Arc::<InterruptAnswer>::default();
+        match reported_by {
+            // One that was answered, and that the kernel still has, was reported.
+            Some(first) if first != op && !self.interrupts.contains_key(&first) => {
+                answer.give(Ok(Interrupt::Stopped), after);
+            }
+            Some(first) => self.await_report(first, Interrupt::Stopped, answer.clone()),
+            None => self.unreported(answer.clone(), after),
+        }
+        answer
+    }
+
+    fn await_report(&mut self, of: Ticket, then: Interrupt, answer: Arc<InterruptAnswer>) {
+        self.interrupts.entry(of).or_default().push((then, answer));
+    }
+
+    /// Nothing will report the interrupt whose caller waits for `answer`: its work has ended, or
+    /// the agent is ending.
+    fn unreported(&mut self, answer: Arc<InterruptAnswer>, after: &mut After) {
+        if self.ended {
+            answer.give(self.late_interrupt(), after);
+        } else if !self.state.can_be_interrupted() {
+            return self.interrupted_late.push(answer);
+        } else if let Some(reporting) = self.state.reporting() {
+            // An interrupt ended the work, and until its report is durable a resume goes on with
+            // it.
+            return self.await_report(reporting, Interrupt::AlreadyOver, answer);
+        } else {
+            answer.give(Ok(Interrupt::AlreadyOver), after);
+        }
+        after.release(answer);
+    }
+
+    /// What an interrupt that nothing reported before the agent's end came to.
+    fn late_interrupt(&self) -> Result<Interrupt> {
+        match &self.result {
+            Some(Ok(_)) => Ok(Interrupt::AlreadyOver),
+            // An earlier interrupt stopped the work, and nothing followed it.
+            _ if self.failure.is_none() && self.state.history().is_interrupted() => {
+                Ok(Interrupt::Stopped)
+            }
+            Some(Err(failure)) => Err((*failure.error).clone()),
+            // Its start came to nothing.
+            None => Err(match (&self.failure, self.state.stop()) {
+                (Some(failure), _) => (*failure.error).clone(),
+                (None, Some(cause)) => crate::error::CancelCause::from(cause).into(),
+                (None, None) => lost_task(),
+            }),
+        }
     }
 
     /// Start the agent. A start the kernel refuses changes nothing here.
@@ -1112,6 +1195,14 @@ impl Inner {
             self.abandoned.push((op, self.ticket, ended));
         } else {
             self.forget(op, &ended, after);
+        }
+        for (then, answer) in self.interrupts.remove(&op).unwrap_or_default() {
+            if let Ok(Done::Reported) = reply {
+                answer.give(Ok(then), after);
+                after.release(answer);
+            } else {
+                self.unreported(answer, after);
+            }
         }
         if let Some(waiter) = self.waiting.get_mut(&op) {
             waiter.reply = Some(reply.map_err(|failure| failure.error.into_inner()));
