@@ -1057,18 +1057,19 @@ mod tests {
         assert!(first.iter().any(|order| order[0].0 == 1), "the order varies");
     }
 
-    /// Whether a task sees one child of a token cancelled and another not.
+    /// Whether a task sees one token under another cancelled and a second not.
     fn half_cancelled(sim: &Sim) -> bool {
         let root = CancellationToken::new();
         let children: Vec<_> = (0..4).map(|_| root.child_token()).collect();
         let grandchildren: Vec<_> = children.iter().map(CancellationToken::child_token).collect();
+        let tokens = [children, grandchildren].concat();
         let seen = Arc::new(AtomicBool::new(false));
         let (saw, s) = (seen.clone(), sim.clone());
         let end = sim.run(async move {
             s.spawn_task(async move { root.cancel() });
             s.spawn_task(async move {
-                let cancelled = grandchildren.iter().filter(|c| c.is_cancelled()).count();
-                saw.store((1..4).contains(&cancelled), Ordering::SeqCst);
+                let cancelled = tokens.iter().filter(|token| token.is_cancelled()).count();
+                saw.store((1..tokens.len()).contains(&cancelled), Ordering::SeqCst);
             });
             s.settled().await;
         });

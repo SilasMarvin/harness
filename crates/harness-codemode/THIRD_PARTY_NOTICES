@@ -4,7 +4,7 @@ a choice of licenses, it is redistributed here under the MIT license.
 
 --------------------------------------------------------------------------------
 
-QuickJS-NG 0.16.2, as vendored by rquickjs-sys 0.14.0
+QuickJS-NG 0.18.0, as vendored by rquickjs-sys 0.15.0
 https://github.com/quickjs-ng/quickjs
 License: MIT
 
@@ -15,7 +15,7 @@ Copyright (c) 2023-2026 Saúl Ibarra Corretgé
 
 --------------------------------------------------------------------------------
 
-rquickjs, rquickjs-core and rquickjs-sys 0.14.0
+rquickjs, rquickjs-core and rquickjs-sys 0.15.0
 https://github.com/DelSkayn/rquickjs
 License: MIT
 
@@ -24,7 +24,7 @@ Copyright (c) 2025 Rquickjs Contributors
 
 --------------------------------------------------------------------------------
 
-wasi-libc, from wasi-sdk 24, as vendored (libc.a) by rquickjs-sys 0.14.0
+wasi-libc, from wasi-sdk 24, as vendored (libc.a) by rquickjs-sys 0.15.0
 https://github.com/WebAssembly/wasi-libc
 License: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 
@@ -37,12 +37,12 @@ and the memory allocator dlmalloc by Doug Lea, released to the public domain
 
 --------------------------------------------------------------------------------
 
-serde_json 1.0.151 and serde_core 1.0.229
+serde_json 1.0.158 and serde_core 1.0.230
 https://github.com/serde-rs/json, https://github.com/serde-rs/serde
 License: MIT OR Apache-2.0
 Authors: Erick Tryzelaar, David Tolnay
 
-itoa 1.0.18
+itoa 1.0.19
 https://github.com/dtolnay/itoa
 License: MIT OR Apache-2.0
 Author: David Tolnay
@@ -54,7 +54,7 @@ Author: David Tolnay
 
 --------------------------------------------------------------------------------
 
-memchr 2.8.3
+memchr 2.8.4
 https://github.com/BurntSushi/memchr
 License: Unlicense OR MIT
 
@@ -62,18 +62,18 @@ Copyright (c) 2015 Andrew Gallant
 
 --------------------------------------------------------------------------------
 
-hashbrown 0.17.1
+hashbrown 0.17.2
 https://github.com/rust-lang/hashbrown
 License: MIT OR Apache-2.0
 
 Copyright (c) 2016 Amanieu d'Antras
 
-allocator-api2 0.2.21
+allocator-api2 0.2.22
 https://github.com/zakarumych/allocator-api2
 License: MIT OR Apache-2.0
 Author: Zakarum
 
-equivalent 1.0.2
+equivalent 1.0.3
 https://github.com/indexmap-rs/equivalent
 License: Apache-2.0 OR MIT
 

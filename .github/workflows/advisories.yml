@@ -1,0 +1,26 @@
+name: Advisories
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  pull_request:
+    paths: ["**/Cargo.toml", "**/Cargo.lock", .github/workflows/advisories.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      # The guest is a workspace of its own, built into guest.wasm.
+      - name: Check both lock files for known vulnerabilities
+        run: |
+          cargo audit
+          cargo audit --file crates/harness-codemode/guest/Cargo.lock
