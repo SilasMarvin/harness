@@ -432,7 +432,7 @@ impl Inner {
                 let failed = match &result {
                     Err(agent)
                         if !matches!(*agent.error, Error::Journal(_))
-                            && !self.is_held_elsewhere(failure) =>
+                            && !matches!(*failure.error, Error::HeldElsewhere(_)) =>
                     {
                         let both =
                             format!("{} (the agent had failed: {})", failure.text, agent.text);

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -147,6 +148,8 @@ pub struct UnansweredCall {
     pub(crate) turn: u32,
     pub(crate) tool_use: ToolUse,
     pub(crate) journal: Arc<dyn Journal>,
+    /// The first error of the journal as it read a sub-agent of the call.
+    pub(crate) unread: Arc<OnceLock<Error>>,
 }
 
 impl UnansweredCall {
@@ -177,10 +180,15 @@ impl UnansweredCall {
     }
 
     /// How that sub-agent ended, as [`CallAgentBuilder::run`](crate::CallAgentBuilder::run) would
-    /// have returned it. `None` if it was not started, has not ended, or was stopped. Reads the
-    /// journal.
+    /// have returned it. `None` if it was not started, has not ended, was stopped, or was lost to
+    /// the journal. Reads the journal, and if that fails with an [`Error::Journal`] the resume does
+    /// too, whatever the tool returns, rather than answer the call with it.
     pub async fn ended(&self, key: &str) -> Result<Option<Ended>> {
-        Ended::read(&*self.journal, self.call_agent(key)).await
+        let ended = Ended::read(&*self.journal, self.call_agent(key)).await;
+        if let Err(error @ Error::Journal(_)) = &ended {
+            let _ = self.unread.set(error.clone());
+        }
+        ended
     }
 }
 

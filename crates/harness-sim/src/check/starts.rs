@@ -454,29 +454,34 @@ impl Checker<'_> {
                 self.appends.range(asked..i).any(|(_, append)| append.failed())
                     || agent.is_some_and(|agent| self.fired(agent, Io::Load, &[], asked..i))
             };
+            let cancelled = || {
+                self.between(asked, i).any(|(_, what)| {
+                    matches!(what, What::Stopping { runtime: r, stop: Stopping::Cancel(a) }
+                        if (*r, Some(*a)) == (runtime, agent))
+                })
+            };
             let good = match error {
                 Error::ShutDown => self.is_going_down(runtime, seen.phase, i),
                 Error::Cancelled => match &self.w.seen[asked].what {
                     What::Spawning { parent: Some(_), lifetime, .. }
                     | What::Resuming { parent: Some(_), lifetime, .. } => {
-                        self.spawner(asked).is_none_or(|life| {
-                            let stopped = self.cause_of(life).and_then(|(_, cause, _)| cause);
-                            let down = self.shutting_down(runtime, seen.phase);
-                            let over = self.call_over(life, i)
-                                || life.ended.is_some_and(|ended| ended < i);
-                            let by = if over { asked } else { i };
-                            // Of what stops an agent only the first counts, also for its spawns.
-                            let of_agent = *lifetime == Lifetime::Agent && !over;
-                            let shut_down = stopped == Some(CancelCause::ShutDown)
-                                && (of_agent
-                                    || down.is_some_and(|down| self.at(down) < self.at(by)));
-                            !shut_down && (self.may_stop(life, i) || over)
-                        })
+                        cancelled()
+                            || self.spawner(asked).is_none_or(|life| {
+                                let stopped = self.cause_of(life).and_then(|(_, cause, _)| cause);
+                                let down = self.shutting_down(runtime, seen.phase);
+                                let over = self.call_over(life, i)
+                                    || life.ended.is_some_and(|ended| ended < i);
+                                let by = if over { asked } else { i };
+                                // Of what stops an agent only the first counts, also for its
+                                // spawns.
+                                let of_agent = *lifetime == Lifetime::Agent && !over;
+                                let shut_down = stopped == Some(CancelCause::ShutDown)
+                                    && (of_agent
+                                        || down.is_some_and(|down| self.at(down) < self.at(by)));
+                                !shut_down && (self.may_stop(life, i) || over)
+                            })
                     }
-                    What::Resuming { agent, .. } => self.between(asked, i).any(|(_, what)| {
-                        matches!(what, What::Stopping { runtime: r, stop: Stopping::Cancel(a) }
-                            if (r, a) == (&runtime, agent))
-                    }),
+                    What::Resuming { .. } => cancelled(),
                     _ => false,
                 },
                 Error::AlreadyFinished(finished) => {
@@ -677,6 +682,13 @@ impl Checker<'_> {
                     d > from || self.at(d) == self.at(from)
                 })
         });
+        // `Cx::call_agent` claims the id before it is seen to start or resume the agent.
+        let calls = self.between(0, to).any(|(run, what)| {
+            let ended = |(_, what): (usize, &What)| matches!(what, What::CallAgentEnded { run: r, .. } if *r == run);
+            matches!(what, What::CallAgent { runtime: r, id, .. } if (*id, *r) == (agent, runtime))
+                && self.w.seen[run].phase == phase
+                && !self.between(run, from).any(ended)
+        });
         // Whoever asked for a write may have dropped the start it is part of.
         let writes = self.appends.range(..to).any(|(at, append)| {
             (append.agent, append.runtime, append.phase) == (agent, runtime, phase)
@@ -702,7 +714,7 @@ impl Checker<'_> {
                     returned > from || self.at(returned) == self.at(from)
                 })
         });
-        runs || writes || starting
+        runs || writes || starting || calls
     }
 
     /// Whoever cancels or interrupts an agent, or closes its inbox, is told whether it reached a

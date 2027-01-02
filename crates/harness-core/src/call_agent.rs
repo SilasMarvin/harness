@@ -8,7 +8,9 @@ use uuid::Uuid;
 use crate::agent::Agent;
 use crate::content::Message;
 use crate::cx::Cx;
+use crate::error::CancelCause;
 use crate::error::Error;
+use crate::error::ErrorKind;
 use crate::error::Result;
 use crate::event::RunEnd;
 use crate::event::RunFailure;
@@ -47,7 +49,8 @@ pub struct Ended {
 }
 
 impl Ended {
-    /// How the last run of `agent` ended, by its `records`, unless it was stopped or has not ended.
+    /// How the last run of `agent` ended, by its `records`, unless its work has not: it was stopped
+    /// or lost to its journal, or runs.
     pub(crate) fn of(agent: AgentId, records: &[Record]) -> Result<Option<Self>> {
         let end = records.iter().rev().find_map(|record| match &*record.event {
             Event::AgentSpawned(_) | Event::ContextCheckpoint(_) => Some(None),
@@ -57,7 +60,7 @@ impl Ended {
         let result = match end.flatten() {
             Some(RunEnd::Done(message)) => Ok(message),
             Some(RunEnd::Failed(failure)) => Err(failure),
-            Some(RunEnd::Stopped(_)) | None => return Ok(None),
+            Some(RunEnd::Stopped(_) | RunEnd::Lost(_)) | None => return Ok(None),
         };
         Ok(Some(Self { agent, result, history: history(records.iter().cloned())? }))
     }
@@ -119,6 +122,12 @@ impl<'a> CallAgentBuilder<'a> {
     /// stopped before it ended: as [`ResumeBuilder::execute`] and [`Cx::parked`] do, and with
     /// [`Error::Cancelled`] or [`Error::ShutDown`] if it was cancelled or shut down, which the end
     /// of the call does too. A sub-agent stopped so goes on when the call runs again.
+    ///
+    /// If the sub-agent is lost to its journal, or cannot be read from it, this fails with that
+    /// [`Error::Journal`] or [`Error::HeldElsewhere`], and so does the calling agent at its next
+    /// write: what the tool returns then is not journaled, and the call stays unanswered. So no
+    /// tool has to tell an outage of the journal from an answer, and whoever runs the root agent
+    /// resumes it ([`RunEnd::Lost`]), which goes on with the sub-agent if the call is parked.
     pub async fn run(self) -> Result<Ended> {
         let cx = self.cx;
         match cx.keeps_parked() {
@@ -139,6 +148,25 @@ impl<'a> CallAgentBuilder<'a> {
     /// }
     /// ```
     pub async fn run_unparked(self) -> Result<Ended> {
+        let (cx, id) = (self.cx, self.id);
+        match self.until_it_ends().await {
+            Err(error @ (Error::Journal(_) | Error::HeldElsewhere(_))) => {
+                let lost = match &error {
+                    Error::Journal(why) => {
+                        Error::Journal(format!("sub-agent {id} was lost: {why}"))
+                    }
+                    _ => error.clone(),
+                };
+                match cx.driver().lose_sub_agent(lost) {
+                    Ok(()) => Err(error),
+                    Err(cause) => Err(CancelCause::from(cause).into()),
+                }
+            }
+            result => result,
+        }
+    }
+
+    async fn until_it_ends(self) -> Result<Ended> {
         let Self { cx, id, agent, seed } = self;
         if !cx.is_tool_call() {
             return Err(Error::InvalidSpawn("only a tool call has sub-agents of its own".into()));
@@ -155,9 +183,9 @@ impl<'a> CallAgentBuilder<'a> {
         };
         let result = match handle.join().await {
             Ok(message) => Ok(message),
-            Err(error @ (Error::Journal(_) | Error::HeldElsewhere(_))) => return Err(error),
             Err(error) => match handle.stop_cause() {
                 Some(cause) => return Err(cause.into()),
+                None if error.kind() == ErrorKind::Journal => return Err(error),
                 None => Err(RunFailure { error: foreign::text(&error), kind: Some(error.kind()) }),
             },
         };

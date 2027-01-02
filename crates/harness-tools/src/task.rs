@@ -43,8 +43,9 @@ pub struct TaskOutput {
 /// message. One that fails fails the call with a structured failure,
 /// `{"kind":"sub_agent_failed","agent_id":…,"error":…,"last_reply":…}`, where `last_reply` is the
 /// text of its last assistant message that had any, or null. A cancelled or shut down sub-agent
-/// stops the call instead. The sub-agent runs with whatever tools `agent` holds, unconfined, with
-/// the host process's authority.
+/// stops the call instead, and one that the journal failed fails the caller too
+/// ([`CallAgentBuilder::run`](harness_core::CallAgentBuilder::run)). The sub-agent runs with
+/// whatever tools `agent` holds, unconfined, with the host process's authority.
 ///
 /// If the caller [keeps parked calls](Agent::keep_parked_calls), a call that a shutdown or a crash
 /// stopped goes on with its sub-agent once the caller is resumed

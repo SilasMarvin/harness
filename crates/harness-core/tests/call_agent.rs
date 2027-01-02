@@ -6,10 +6,12 @@ mod common;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::SeqCst;
 
 use async_trait::async_trait;
+use common::Fault;
 use common::FaultyJournal;
 use common::ONE;
 use common::calls;
@@ -17,9 +19,11 @@ use common::check_settled;
 use common::looping;
 use common::policy;
 use common::provider;
+use common::starts;
 use common::tool;
 use common::waiting;
 use futures::FutureExt;
+use futures::StreamExt;
 use futures::stream::BoxStream;
 use harness_core::*;
 use harness_testing::MemoryJournal;
@@ -240,6 +244,211 @@ async fn a_call_is_recovered_from_sub_agents_that_ended() {
         }
     }
     assert!(recovered.iter().all(|times| *times > 0), "{recovered:?}");
+}
+
+/// A journal that fails one append of a sub-agent, or two in a row, and then works again: no call
+/// is answered with that, and once the root is resumed each sub-agent goes on where it was.
+#[tokio::test]
+async fn a_sub_agent_lost_to_its_journal_goes_on_once_the_root_is_resumed() {
+    let id = AgentId::new();
+    let whole = Arc::new(MemoryJournal::new());
+    run(&whole, id, parent(false, true)).await;
+    let answers = results(&whole, id);
+    for (stored, refused) in [(false, 1), (false, 2), (true, 1), (true, 2)] {
+        for at_once in [false, true] {
+            for first in 1.. {
+                let journal = Arc::new(MemoryJournal::new());
+                let appends = AtomicUsize::new(0);
+                let faulty = FaultyJournal::new(&journal, move |_, events| {
+                    if events[0].agent() == Some(id) {
+                        return None;
+                    }
+                    let append = appends.fetch_add(1, SeqCst) + 1;
+                    let fault = if stored { Fault::FailOnceStored } else { Fault::Fail };
+                    (first..first + refused).contains(&append).then_some(fault)
+                });
+                let harness = Harness::builder(faulty).build();
+                let mut resumes = 0;
+                loop {
+                    let seed =
+                        if resumes == 0 { vec![Arc::new(Message::user("go"))] } else { vec![] };
+                    let agent = harness.resume(id, parent(at_once, true)).or_spawn(seed);
+                    match agent.execute().await.unwrap().join().await {
+                        Ok(message) => break assert_eq!(message.text(), "done"),
+                        Err(error) => assert_eq!(error.kind(), ErrorKind::Journal, "{error}"),
+                    }
+                    resumes += 1;
+                    assert!(resumes <= refused, "it fails again");
+                }
+                harness.shutdown().await;
+                let what =
+                    format!("append {first}, {refused} refused, stored: {stored}, {at_once}");
+                assert_eq!(results(&journal, id), answers, "{what}");
+                for (agent, found) in sub_agents(&journal, id) {
+                    assert_eq!(found, (2, 0), "{what}, {agent}");
+                }
+                if resumes == 0 {
+                    assert!(first > 4 * 5, "{what}");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// A tool that runs a sub-agent through another tool, and hides how that went.
+fn nested() -> Arc<dyn DynTool> {
+    tool("nested", |_, cx| {
+        async move {
+            let inner: Arc<dyn DynTool> =
+                Arc::new(Delegate { keys: &["x"], at_once: false, parks: false });
+            let tools = Arc::new(ToolSet::new(vec![inner]).unwrap());
+            _ = cx.invoke_tool(tools, "delegate", json!({})).await;
+            Ok(ToolValue::text("fine"))
+        }
+        .boxed()
+    })
+}
+
+#[tokio::test]
+async fn a_call_whose_sub_agent_was_lost_is_not_answered_whatever_its_tool_returns() {
+    for (name, held) in [("delegate", false), ("nested", false), ("delegate", true)] {
+        let id = AgentId::new();
+        let journal = Arc::new(MemoryJournal::new());
+        let faulty: Arc<dyn Journal> = match held {
+            true => Arc::new(Taken { memory: journal.clone(), root: id }),
+            false => FaultyJournal::new(&journal, move |_, events| {
+                taken(id, events).map(|_| Fault::Fail)
+            }),
+        };
+        let harness = Harness::builder(faulty).build();
+        let agent = scripted(vec![calls(name, &["a"]), Step::text("done")])
+            .tool(nested())
+            .tool(Arc::new(Delegate { keys: &["x"], at_once: false, parks: false }));
+        let go = vec![Arc::new(Message::user("go"))];
+        let handle = harness.resume(id, agent).or_spawn(go).execute().await.unwrap();
+        let error = handle.join().await.unwrap_err();
+        match held {
+            true => assert!(matches!(error, Error::HeldElsewhere(sub) if sub != id), "{error:?}"),
+            false => assert!(matches!(error, Error::Journal(_)), "{error:?}"),
+        }
+        assert_eq!(results(&journal, id), [""; 0], "{name}");
+        let finished = journal.events_of(id).into_iter().find_map(|event| match &*event {
+            Event::AgentFinished(finished) => Some(finished.end()),
+            _ => None,
+        });
+        let Some(RunEnd::Lost(failure)) = finished else { panic!("{finished:?}") };
+        assert_eq!(failure.error, error.to_string());
+        harness.shutdown().await;
+    }
+}
+
+/// The sub-agent of `root` that `events` go on with.
+fn taken(root: AgentId, events: &[Arc<Event>]) -> Option<AgentId> {
+    events[0].agent().filter(|agent| *agent != root && !starts(events))
+}
+
+/// A journal from which another runtime takes each sub-agent of `root` once it has started.
+struct Taken {
+    memory: Arc<MemoryJournal>,
+    root: AgentId,
+}
+
+#[async_trait]
+impl Journal for Taken {
+    async fn append(&self, events: &[Arc<Event>]) -> Result<()> {
+        match taken(self.root, events) {
+            Some(agent) => Err(Error::HeldElsewhere(agent)),
+            None => self.memory.append(events).await,
+        }
+    }
+
+    fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record>> {
+        self.memory.load(agent)
+    }
+
+    fn agents(&self) -> BoxStream<'static, Result<AgentId>> {
+        self.memory.agents()
+    }
+}
+
+/// Cannot read any agent but `readable`, until `works`.
+struct Unreadable {
+    memory: Arc<MemoryJournal>,
+    readable: AgentId,
+    works: AtomicBool,
+}
+
+#[async_trait]
+impl Journal for Unreadable {
+    async fn append(&self, events: &[Arc<Event>]) -> Result<()> {
+        self.memory.append(events).await
+    }
+
+    fn load(&self, agent: AgentId) -> BoxStream<'static, Result<Record>> {
+        if agent == self.readable || self.works.load(SeqCst) {
+            return self.memory.load(agent);
+        }
+        futures::stream::iter([Err(Error::Journal("the read failed".into()))]).boxed()
+    }
+
+    fn agents(&self) -> BoxStream<'static, Result<AgentId>> {
+        self.memory.agents()
+    }
+}
+
+/// Recovers a call with what its sub-agent said, and with an error if it cannot be read.
+struct Recovers;
+
+#[async_trait]
+impl DynTool for Recovers {
+    fn spec(&self) -> ToolSpec {
+        let input_schema = json!({"type": "object"});
+        ToolSpec { name: "delegate".into(), description: "Runs a sub-agent.".into(), input_schema }
+    }
+
+    fn output_schema(&self) -> Value {
+        json!({})
+    }
+
+    async fn invoke(&self, _: Value, cx: Cx) -> Result<ToolValue, ToolError> {
+        let ended = cx.call_agent("", worker()).prompt("task").run().await?;
+        Ok(ToolValue::text(told(ended)))
+    }
+
+    async fn recover(&self, call: UnansweredCall) -> Option<Result<ToolValue, ToolError>> {
+        match call.ended("").await {
+            Ok(ended) => ended.map(|ended| Ok(ToolValue::text(told(ended)))),
+            Err(error) => Some(Err(error.into())),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_resume_that_cannot_read_a_calls_sub_agent_fails_and_can_be_made_again() {
+    let id = AgentId::new();
+    let agent =
+        || scripted(vec![calls("delegate", &["a"]), Step::text("done")]).tool(Arc::new(Recovers));
+    let whole = Arc::new(MemoryJournal::new());
+    run(&whole, id, agent()).await;
+    let answers = results(&whole, id);
+    let answered = whole.records().iter().position(|record| {
+        record.event.agent() == Some(id)
+            && matches!(&*record.event, Event::MessageAppended(m) if m.message.role == Role::Tool)
+    });
+    let memory = cut(&whole, answered.unwrap()).await;
+    let held = memory.records().len();
+    let works = AtomicBool::new(false);
+    let journal = Arc::new(Unreadable { memory: memory.clone(), readable: id, works });
+    let harness = Harness::builder(journal.clone()).build();
+    let failed = harness.resume(id, agent()).execute().await.map(|_| ()).unwrap_err();
+    assert!(matches!(&failed, Error::Journal(why) if why.contains("the read failed")), "{failed}");
+    assert_eq!(memory.records().len(), held, "it journals nothing");
+    journal.works.store(true, SeqCst);
+    let handle = harness.resume(id, agent()).execute().await.unwrap();
+    assert_eq!(handle.join().await.unwrap().text(), "done");
+    assert_eq!(results(&memory, id), answers);
+    harness.shutdown().await;
 }
 
 /// Journals hold these ids.
