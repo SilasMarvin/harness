@@ -77,8 +77,10 @@
 //! record than the resume read. So of several processes starting one agent, or resuming it from the
 //! same records, exactly one succeeds.
 //!
-//! These rules are between open journals. Two runtimes that share one, clones included, are one
-//! owner, so give each [`Harness`](harness_core::Harness) a journal of its own.
+//! These rules are between open journals. Runtimes that share one, clones included, are one owner,
+//! and nothing refuses one of them an agent that another runs. Several
+//! [`Harness`](harness_core::Harness)es may share one if no two ever run the same agent at once,
+//! sub-agents included; otherwise give each a journal of its own.
 //!
 //! # Reading
 //!

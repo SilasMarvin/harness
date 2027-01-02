@@ -470,9 +470,16 @@ impl RecoveryGuard {
         };
         let (Some(tool), Some(tool_use)) = (tool, tool_use) else { return };
         let (agent, journal) = (self.driver.id, self.driver.rt.journal());
-        let call = UnansweredCall { agent, turn: self.driver.turn(), tool_use, journal };
+        let unread = Arc::default();
+        let turn = self.driver.turn();
+        let call = UnansweredCall { agent, turn, tool_use, journal, unread: Arc::clone(&unread) };
         let recover = || tool.recover(call);
         let Some(recovered) = foreign::run_until(stop.signal(), recover).await else { return };
+        if let Some(error) = unread.get() {
+            // What stopped the agent ends the resume too.
+            let _ = self.driver.lose_sub_agent(error.clone());
+            return;
+        }
         let answer = match recovered {
             Ok(None | Some(Err(ToolError::Cancelled(_)))) => return,
             Ok(Some(result)) => answer(checked_value(result)),

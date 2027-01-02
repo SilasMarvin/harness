@@ -112,15 +112,21 @@ pub struct AgentFinished {
 }
 
 impl AgentFinished {
-    /// How the run ended. A cancelled agent whose policy still returned a message is done.
+    /// How the run ended, and so whether its work is: an agent that was
+    /// [`Stopped`](RunEnd::Stopped) or [`Lost`](RunEnd::Lost) goes on when it is resumed. A
+    /// cancelled agent whose policy still returned a message is done.
     pub fn end(&self) -> RunEnd {
         match (&self.message, self.cancel_cause) {
             (Some(message), _) => RunEnd::Done(message.clone()),
             (None, Some(cause)) => RunEnd::Stopped(cause),
-            (None, None) => RunEnd::Failed(RunFailure {
-                error: self.error.clone().unwrap_or_default(),
-                kind: self.error_kind.clone(),
-            }),
+            (None, None) => {
+                let error = self.error.clone().unwrap_or_default();
+                let failure = RunFailure { error, kind: self.error_kind.clone() };
+                match failure.kind {
+                    Some(ErrorKind::Journal) => RunEnd::Lost(failure),
+                    _ => RunEnd::Failed(failure),
+                }
+            }
         }
     }
 }
@@ -135,6 +141,10 @@ pub enum RunEnd {
     /// The agent failed, and nothing had stopped it. Whether a resume would fare better depends on
     /// the kind of the failure and on the program.
     Failed(RunFailure),
+    /// A journal write failed, of the agent or of a sub-agent that one of its calls ran with
+    /// [`Cx::call_agent`](crate::Cx::call_agent), and nothing had stopped the agent. That says
+    /// nothing of its work, which a resume goes on with.
+    Lost(RunFailure),
 }
 
 /// Why an agent's run failed.
@@ -600,15 +610,18 @@ mod tests {
 
     #[test]
     fn a_run_is_done_if_it_has_a_message_and_stopped_if_only_a_cause() {
-        let (done, error) = (Arc::new(Message::assistant("ok")), || Some("no".to_owned()));
-        let failed = RunFailure { error: "no".into(), kind: Some(ErrorKind::Other) };
-        for (message, error, cancel_cause, end) in [
+        let (done, shut_down) = (Arc::new(Message::assistant("ok")), Some(CancelCause::ShutDown));
+        let failure = |kind| RunFailure { error: "no".into(), kind: Some(kind) };
+        let (other, journal) = (Some(ErrorKind::Other), Some(ErrorKind::Journal));
+        for (message, error_kind, cancel_cause, end) in [
             (Some(done.clone()), None, None, RunEnd::Done(done.clone())),
-            (Some(done.clone()), None, Some(CancelCause::ShutDown), RunEnd::Done(done)),
-            (None, error(), Some(CancelCause::ShutDown), RunEnd::Stopped(CancelCause::ShutDown)),
-            (None, error(), None, RunEnd::Failed(failed)),
+            (Some(done.clone()), None, shut_down, RunEnd::Done(done)),
+            (None, other.clone(), shut_down, RunEnd::Stopped(CancelCause::ShutDown)),
+            (None, journal.clone(), shut_down, RunEnd::Stopped(CancelCause::ShutDown)),
+            (None, other, None, RunEnd::Failed(failure(ErrorKind::Other))),
+            (None, journal, None, RunEnd::Lost(failure(ErrorKind::Journal))),
         ] {
-            let error_kind = error.is_some().then_some(ErrorKind::Other);
+            let error = error_kind.is_some().then(|| "no".to_owned());
             let agent = AgentId::new();
             let finished = AgentFinished { agent, message, error, error_kind, cancel_cause };
             assert_eq!(finished.end(), end);

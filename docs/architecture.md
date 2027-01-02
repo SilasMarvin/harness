@@ -230,6 +230,10 @@ ever started. Then:
   stops the call stops both. The program then resumes only the parent, whose agent must keep parked
   calls. Otherwise resume the sub-agent first, let it finish, then resume the parent; `TaskTool`
   answers its call from how the sub-agent ended.
+- **An outage of the journal looks the same.** A failed write fails the agent, and a sub-agent that
+  a call runs with `Cx::call_agent` fails its parent with it, so the call stays unanswered. The
+  program resumes the root once the journal works again. `AgentFinished::end` tells such a run
+  (`RunEnd::Lost`) from one that failed for good.
 - **Orphans stay open.** An agent the crash stopped stays open in the journal (`is_open`) until
   the program resumes it or abandons it with `Harness::abandon(id)`, and a new spawn at its id fails
   with `AlreadyJournaled`.

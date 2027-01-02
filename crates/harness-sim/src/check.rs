@@ -3,11 +3,13 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 use harness_core::AgentId;
 use harness_core::CancelCause;
 use harness_core::Error;
+use harness_core::ErrorKind;
 use harness_core::Event;
 use harness_core::Lifetime;
 use harness_core::Message;
@@ -287,7 +289,8 @@ struct Life {
     /// The append of its `AgentFinished`, unless an abandon made it: only an agent that was left
     /// open can be abandoned.
     finish: Option<usize>,
-    /// Its first append that failed.
+    /// Its first append that failed, or where a call of it was told before that that the journal
+    /// had failed a sub-agent it ran with `Cx::call_agent`.
     failure: Option<usize>,
     /// Where its policy dropped a session call.
     dropped: Option<usize>,
@@ -648,7 +651,43 @@ impl Checker<'_> {
                 life.finish = Some(i);
             }
         }
+        let lost = self.lost_sub_agents(life, life.from..end).next();
+        if let Some(lost) = lost {
+            life.failure = Some(life.failure.map_or(lost, |failure| failure.min(lost)));
+        }
         life.to = end;
+    }
+
+    /// Where a call of `life` was told that the journal had failed its sub-agent.
+    fn lost_sub_agents(&self, life: &Life, seen: Range<usize>) -> impl Iterator<Item = usize> {
+        let by = Some((life.runtime, life.agent));
+        self.between(seen.start, seen.end)
+            .filter_map(move |(i, what)| (self.lost_sub_agent(what) == by).then_some(i))
+    }
+
+    /// The agent, and its runtime, a call of which `what` tells that the journal had failed its
+    /// sub-agent.
+    fn lost_sub_agent(&self, what: &What) -> Option<(usize, AgentId)> {
+        match what {
+            What::CallAgentEnded { run, result: Outcome::Err(error) }
+                if error.kind() == ErrorKind::Journal =>
+            {
+                match &self.w.seen[*run].what {
+                    What::CallAgent { runtime, agent, .. } => Some((*runtime, *agent)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Where the write that failed `life` ended, if it did.
+    fn failed_at(&self, life: &Life) -> Option<usize> {
+        let failure = life.failure?;
+        match self.appends.get(&failure) {
+            Some(append) => append.done.map(|(done, _)| done),
+            None => Some(failure),
+        }
     }
 
     /// Where the same runtime next starts the life's agent, or its process ends.
@@ -1190,7 +1229,7 @@ impl Checker<'_> {
     fn failed_before(&self, life: &Life, at: Option<usize>) -> Option<usize> {
         let at = at?;
         let failed = life.failure?;
-        let (done, _) = self.appends[&failed].done?;
+        let done = self.failed_at(life)?;
         if done > at {
             return None;
         }
@@ -1396,6 +1435,10 @@ impl Checker<'_> {
             What::Stopping { stop: Stopping::Interrupt(agent, ..), .. } => *agent == parent,
             // Its result could not be journaled, or another call's could not.
             What::Appended { append, ok: false } => self.appends[append].agent == parent,
+            // The journal failed the sub-agent of that call or of another.
+            What::CallAgentEnded { .. } => {
+                self.lost_sub_agent(what).is_some_and(|by| by.1 == parent)
+            }
             _ => false,
         })
     }

@@ -167,7 +167,11 @@ impl Checker<'_> {
                 .iter()
                 .any(|seen| matches!(seen.what, What::Recorded { number: n, .. } if n == number))
         };
-        let failed = || self.appends.values().any(|a| a.agent == agent && a.failed());
+        let failed = || {
+            let fails = |life: &Life| life.agent == agent && life.failure.is_some();
+            self.lives.iter().any(fails)
+                || self.appends.values().any(|a| a.agent == agent && a.failed())
+        };
         let sound = |life: &Life| {
             life.agent != agent
                 || life.phase != phase

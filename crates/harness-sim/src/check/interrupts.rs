@@ -344,11 +344,11 @@ impl Checker<'_> {
     /// An operation begun after a write failed says that, whatever else ended it, and one begun
     /// after a stop does not say that it was interrupted.
     fn first_ends(&self, life: &Life, ops: &[Op<'_>], found: &mut Found) {
-        let failed = life.failure.and_then(|failure| self.appends[&failure].done);
+        let failed = self.failed_at(life);
         for op in ops {
             let Some(error) = op.error else { continue };
             let after = |at: usize| self.at(at) < self.at(op.begun);
-            let failed = failed.is_some_and(|(failed, _)| after(failed));
+            let failed = failed.is_some_and(after);
             let stopped = self
                 .stops(life, op.begun)
                 .iter()

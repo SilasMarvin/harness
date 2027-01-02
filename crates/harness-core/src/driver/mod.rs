@@ -337,6 +337,10 @@ struct Inner {
     finishing: bool,
     /// The error of the first write that failed.
     failure: Option<Failure>,
+    /// A sub-agent that one of its calls waits for was lost to its journal with this. The next
+    /// write is not made, and counts as one that failed with it. If that is the finish it is made,
+    /// and says so.
+    lost: Option<Failure>,
     /// Nothing more happens to it.
     over: bool,
     /// Those who wait for its end have been told.
@@ -400,6 +404,7 @@ impl Driver {
                 result: None,
                 finishing: false,
                 failure: None,
+                lost: None,
                 over: false,
                 ended: false,
                 silent: false,
@@ -603,6 +608,19 @@ impl Driver {
         self.with(|inner, after| {
             inner.hear(after);
             inner.state.stop()
+        })
+    }
+
+    /// A sub-agent that one of the agent's calls waits for was lost to its journal with `error`, or
+    /// could not be read from it. The agent fails as if its own next write had, so what the call
+    /// makes of that is not journaled. Fails with what stopped the agent, if anything did: that
+    /// ends the call already.
+    pub(crate) fn lose_sub_agent(&self, error: Error) -> Result<(), Cause> {
+        self.with(|inner, after| {
+            inner.hear(after);
+            inner.state.stop().map_or(Ok(()), Err)?;
+            inner.lost.get_or_insert(Failure::of_core(error));
+            Ok(())
         })
     }
 
@@ -1001,9 +1019,17 @@ impl Inner {
                     self.forget_before(newest, after);
                 }
                 let starts = matches!(items[..], [Item { entry: Entry::Spawned { .. }, .. }, ..]);
+                let finishes =
+                    matches!(items[..], [.., Item { entry: Entry::Finished { .. }, .. }]);
                 if self.test && starts {
                     self.owed.push_back(Input::Written(Written::Durable));
+                } else if let Some(lost) = self.lost.take_if(|_| !finishes) {
+                    self.lose_changes(lost, after);
+                    self.owed.push_back(Input::Written(Written::Failed));
                 } else {
+                    if let Some(lost) = self.lost.take() {
+                        self.failure.get_or_insert(lost);
+                    }
                     match self.batch(items, after) {
                         Ok(batch) => self.push_work(Work::Write(batch), after),
                         Err(missing) => {
