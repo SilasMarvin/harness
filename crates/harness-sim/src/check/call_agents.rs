@@ -4,9 +4,7 @@ use std::collections::BTreeMap;
 
 use harness_core::AgentId;
 use harness_core::Event;
-use harness_core::LastRun;
-use harness_core::Record;
-use harness_core::last_run;
+use harness_core::RunEnd;
 
 use super::Checker;
 use super::of;
@@ -66,17 +64,17 @@ impl Checker<'_> {
                     if self.shared.contains(&life.agent) {
                         continue;
                     }
-                    let run = self.last_run(life.agent, life.from);
-                    if matches!(run, Some(LastRun::Done(_) | LastRun::Failed(_))) {
+                    let end = self.last_end(life.agent, life.from);
+                    if matches!(end, Some(RunEnd::Done(_) | RunEnd::Failed(_))) {
                         let name = self.name(life.agent);
-                        found.push(("again", format!("{name} had ended before #{start}: {run:?}")));
+                        found.push(("again", format!("{name} had ended before #{start}: {end:?}")));
                     }
                 }
                 What::CallAgentEnded { run, result: Outcome::Ok(result) } => {
                     let What::CallAgent { id, .. } = &self.w.seen[*run].what else { continue };
-                    let said = match self.last_run(*id, i) {
-                        Some(LastRun::Done(message)) => Some(Ok(message.text())),
-                        Some(LastRun::Failed(failure)) => Some(Err(failure.error)),
+                    let said = match self.last_end(*id, i) {
+                        Some(RunEnd::Done(message)) => Some(Ok(message.text())),
+                        Some(RunEnd::Failed(failure)) => Some(Err(failure.error)),
                         _ => None,
                     };
                     if said.as_ref() != Some(result) {
@@ -93,13 +91,18 @@ impl Checker<'_> {
         }
     }
 
-    /// What the records that the journal held of `agent` at `at` say of its last run.
-    fn last_run(&self, agent: AgentId, at: usize) -> Option<LastRun> {
-        let records = of(&self.w.records, agent)
-            .filter(|record| self.appends[&record.append].kept.is_some_and(|(kept, _)| kept < at));
-        last_run(records.map(|record| {
-            let (seq, ts_millis) = (record.seq, record.at);
-            Record { seq, ts_millis, event: record.event.clone() }
-        }))
+    /// How the last run of `agent` ended, by the records that the journal held at `at`.
+    fn last_end(&self, agent: AgentId, at: usize) -> Option<RunEnd> {
+        let kept = |append| self.appends[append].kept.is_some_and(|(kept, _)| kept < at);
+        let last = of(&self.w.records, agent)
+            .filter(|record| kept(&record.append))
+            .filter(|record| {
+                matches!(&*record.event, Event::AgentSpawned(_) | Event::AgentFinished(_))
+            })
+            .last()?;
+        match &*last.event {
+            Event::AgentFinished(finished) => Some(finished.end()),
+            _ => None,
+        }
     }
 }

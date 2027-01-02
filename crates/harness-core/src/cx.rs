@@ -698,8 +698,9 @@ impl Cx {
     }
 
     /// Begin resuming `id`, a sub-agent of this agent, from the journal as `agent`, under
-    /// `lifetime`, which says what ends it, as for [`spawn`](Self::spawn). Any call of this agent
-    /// may resume it, also to give it a new [`prompt`](crate::ResumeBuilder::prompt). For a call to
+    /// `lifetime`, which says what ends it, as for [`spawn`](Self::spawn). It is for
+    /// giving one that has finished a new [`prompt`](crate::ResumeBuilder::prompt), and for a
+    /// policy that takes back the sub-agents it had before its agent was resumed. For a call to
     /// go on with the sub-agent it started itself, use [`call_agent`](Self::call_agent).
     ///
     /// Fails at [`execute`](crate::ResumeBuilder::execute) as `spawn` does for the lifetime, and

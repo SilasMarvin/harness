@@ -9,8 +9,6 @@ use serde::Serialize;
 
 use crate::Error;
 use crate::content::Message;
-use crate::error::CancelCause;
-use crate::error::ErrorKind;
 use crate::event::ContextCheckpoint;
 use crate::event::CustomEvent;
 use crate::foreign;
@@ -267,51 +265,12 @@ pub fn history(records: impl IntoIterator<Item = Record>) -> Result<Vec<Arc<Mess
 
 /// Whether the agent whose records these are, as [`Journal::load`] or [`Journal::load_resume`]
 /// return them, is open: its last `AgentSpawned` or context checkpoint has no `AgentFinished`
-/// after it, so its [`last_run`] is [`LastRun::Open`].
+/// after it.
 pub fn is_open(records: impl IntoIterator<Item = Record>) -> bool {
-    matches!(last_run(records), Some(LastRun::Open))
-}
-
-/// What an agent's records say of its last run.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LastRun {
-    /// It has not finished. It is running, or its process stopped or its journal failed first.
-    Open,
-    /// It was cancelled or shut down before its policy returned a message.
-    Stopped(CancelCause),
-    /// Its policy returned this message.
-    Done(Arc<Message>),
-    /// It failed, and nothing had stopped it. Whether a resume would fare better depends on the
-    /// kind of the failure and on the program.
-    Failed(RunFailure),
-}
-
-/// Why an agent's run failed.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{error}")]
-pub struct RunFailure {
-    /// The text of its error, as in [`AgentFinished::error`](crate::event::AgentFinished::error).
-    pub error: String,
-    /// The kind of that error; `None` if the journal does not say it.
-    pub kind: Option<ErrorKind>,
-}
-
-/// How the last run of the agent whose records these are ended, if it has. Pass the records of one
-/// agent, as [`Journal::load`] or [`Journal::load_resume`] return them. `None` if they hold no run.
-pub fn last_run(records: impl IntoIterator<Item = Record>) -> Option<LastRun> {
-    records.into_iter().fold(None, |last, record| match &*record.event {
-        Event::AgentSpawned(_) | Event::ContextCheckpoint(_) => Some(LastRun::Open),
-        Event::AgentFinished(finished) => {
-            last.map(|_| match (&finished.message, finished.cancel_cause) {
-                (Some(message), _) => LastRun::Done(message.clone()),
-                (None, Some(cause)) => LastRun::Stopped(cause),
-                (None, None) => LastRun::Failed(RunFailure {
-                    error: finished.error.clone().unwrap_or_default(),
-                    kind: finished.error_kind.clone(),
-                }),
-            })
-        }
-        _ => last,
+    records.into_iter().fold(false, |open, record| match &*record.event {
+        Event::AgentSpawned(_) | Event::ContextCheckpoint(_) => true,
+        Event::AgentFinished(_) => false,
+        _ => open,
     })
 }
 

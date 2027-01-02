@@ -10,18 +10,18 @@ use crate::content::Message;
 use crate::cx::Cx;
 use crate::error::Error;
 use crate::error::Result;
+use crate::event::RunEnd;
+use crate::event::RunFailure;
 use crate::foreign;
 use crate::id::AgentId;
 use crate::journal::Journal;
-use crate::journal::LastRun;
 use crate::journal::Record;
-use crate::journal::RunFailure;
 use crate::journal::history;
 use crate::journal::journal_error;
-use crate::journal::last_run;
 use crate::spawn::Lifetime;
 use crate::spawn::ResumeBuilder;
 use crate::spawn::Started;
+use crate::subscription::Event;
 
 /// How often a call reads its sub-agent again after another runtime wrote to it meanwhile.
 const TRIES: usize = 4;
@@ -49,10 +49,15 @@ pub struct Ended {
 impl Ended {
     /// How the last run of `agent` ended, by its `records`, unless it was stopped or has not ended.
     pub(crate) fn of(agent: AgentId, records: &[Record]) -> Result<Option<Self>> {
-        let result = match last_run(records.iter().cloned()) {
-            Some(LastRun::Done(message)) => Ok(message),
-            Some(LastRun::Failed(failure)) => Err(failure),
-            Some(LastRun::Open | LastRun::Stopped(_)) | None => return Ok(None),
+        let end = records.iter().rev().find_map(|record| match &*record.event {
+            Event::AgentSpawned(_) | Event::ContextCheckpoint(_) => Some(None),
+            Event::AgentFinished(finished) => Some(Some(finished.end())),
+            _ => None,
+        });
+        let result = match end.flatten() {
+            Some(RunEnd::Done(message)) => Ok(message),
+            Some(RunEnd::Failed(failure)) => Err(failure),
+            Some(RunEnd::Stopped(_)) | None => return Ok(None),
         };
         Ok(Some(Self { agent, result, history: history(records.iter().cloned())? }))
     }
