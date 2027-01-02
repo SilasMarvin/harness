@@ -261,7 +261,7 @@ impl Vm {
 fn compile(bytes: &[u8], limits: &VmLimits) -> anyhow::Result<InstancePre<HostState>> {
     let mut config = Config::new();
     // A trap's cause is what the model needs; its backtrace would run to hundreds of frames.
-    config.consume_fuel(true).max_wasm_stack(limits.max_wasm_stack).wasm_backtrace(false);
+    config.consume_fuel(true).max_wasm_stack(limits.max_wasm_stack).wasm_backtrace_max_frames(None);
     config.async_stack_size(limits.max_wasm_stack + HOST_STACK);
     let engine = Engine::new(&config)?;
     let module = Module::new(&engine, bytes)?;

@@ -11,6 +11,7 @@ use rquickjs::Runtime;
 use rquickjs::Value;
 use rquickjs::context::EvalOptions;
 use rquickjs::promise::PromiseState;
+use rquickjs::qjs;
 
 #[link(wasm_import_module = "harness")]
 unsafe extern "C" {
@@ -48,6 +49,16 @@ pub unsafe extern "C" fn release(ptr: *mut u8, len: usize) {
 
 type SavedValue = Persistent<Value<'static>>;
 type Rejections = Rc<RefCell<Vec<(SavedValue, SavedValue)>>>;
+
+/// Run one queued job. Returns whether it succeeded; if not, its exception is pending in `cx`.
+/// `Ctx::drain_jobs` would run them all, and so more than the bound on them.
+fn run_job(cx: &Ctx<'_>) -> bool {
+    let mut ran = std::ptr::null_mut();
+    // SAFETY: `cx` keeps its runtime alive and locked, and nothing keeps `ran`.
+    let status =
+        unsafe { qjs::JS_ExecutePendingJob(qjs::JS_GetRuntime(cx.as_raw().as_ptr()), &mut ran) };
+    status >= 0
+}
 
 fn describe<'js>(cx: &Ctx<'js>, api: &Object<'js>, error: rquickjs::Error) -> String {
     let exception = cx.catch();
@@ -248,12 +259,13 @@ fn drive(
             if jobs > max_jobs {
                 return Err(format!("Promise job count exceeds bound ({max_jobs})"));
             }
-            if let Err(error) = rt.execute_pending_job() {
-                return Err(error.0.with(|cx| {
-                    let api = api.clone().restore(&cx).unwrap();
-                    describe(&cx, &api, rquickjs::Error::Exception)
-                }));
-            }
+            context.with(|cx| {
+                if run_job(&cx) {
+                    return Ok(());
+                }
+                let api = api.clone().restore(&cx).unwrap();
+                Err(describe(&cx, &api, rquickjs::Error::Exception))
+            })?;
             continue;
         }
         let pending = context.with(|cx| {
