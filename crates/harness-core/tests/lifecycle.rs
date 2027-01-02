@@ -730,7 +730,7 @@ impl Policy for InterruptedAtFirst {
 
     async fn run(&self, session: &mut Session) -> Result<Arc<Message>> {
         if !session.is_interrupted() && session.restored_len() == 0 {
-            session.cx().interrupt(session.cx().agent_id(), None)?;
+            session.cx().interrupt(session.cx().agent_id(), None);
             assert!(matches!(session.build_request().await, Err(Error::Interrupted)));
         }
         Ok(Arc::new(Message::assistant(session.is_interrupted().to_string())))

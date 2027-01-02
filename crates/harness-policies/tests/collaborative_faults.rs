@@ -13,6 +13,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use common::continuing;
 use common::turns;
+use futures::FutureExt;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use harness_core::*;
@@ -103,7 +104,13 @@ impl World {
                 let text = format!("delivery {}", sent.len());
                 me.send(self.agent, text_content(text.clone())).map(|id| sent.push((id, text)))
             }
-            Action::Interrupt => me.interrupt(self.agent, None).map(drop),
+            Action::Interrupt => {
+                // Refused at once if the agent is gone.
+                match me.interrupt(self.agent, None).now_or_never() {
+                    Some(Err(error @ Error::Unreachable(_))) => Err(error),
+                    _ => Ok(()),
+                }
+            }
             Action::Close => me.close_inbox(self.agent),
         };
         if done.is_ok() {

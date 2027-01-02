@@ -236,7 +236,7 @@ async fn an_interrupt_during_the_backoff_ends_the_call_without_retrying() {
         Agent::new(provider.clone(), Arc::new(Chat::new(turns()))).layer_model(Arc::new(slow));
     let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
     while !matches!(&*events.recv().await.unwrap(), Event::ModelAttemptFailed(_)) {}
-    handle.interrupt(None).unwrap();
+    handle.interrupt(None);
 
     let result = tokio::time::timeout(Duration::from_secs(60), handle.join()).await.unwrap();
     assert!(matches!(result, Err(harness_core::Error::Interrupted)), "got: {result:?}");
@@ -292,7 +292,7 @@ async fn the_text_a_failed_attempt_streamed_stays_out_of_the_history() {
         let handle = harness.spawn(agent).prompt("go").execute().await.unwrap();
         while !matches!(&*events.recv().await.unwrap(), Event::ModelAttemptFailed(_)) {}
         if interrupted {
-            handle.interrupt(None).unwrap();
+            handle.interrupt(None);
         }
         let result = handle.join().await;
         assert_eq!(result.is_err(), interrupted, "{result:?}");

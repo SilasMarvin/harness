@@ -317,7 +317,7 @@ async fn an_interrupted_sample_shows_the_note() {
                 let before = session.history();
                 let interrupt = async {
                     tokio::task::yield_now().await;
-                    held.agent.interrupt(Some(text_content("stop"))).unwrap();
+                    held.agent.interrupt(Some(text_content("stop")));
                 };
                 let sampled = futures::join!(session.sample(request), interrupt).0;
                 assert!(matches!(sampled, Err(Error::Interrupted)));
@@ -343,14 +343,14 @@ async fn a_checkpoint_does_not_lose_a_note_that_a_wait_elsewhere_reports() {
                 held.agent.close_inbox();
                 // The checkpoint waits for the report of an interrupt that leaves the history as
                 // it is, and is not polled between that and the report of one that has a note.
-                held.agent.interrupt(None)?;
+                held.agent.interrupt(None);
                 let mut first = pin!(cx.wait_for_delivery());
                 assert!(poll!(first.as_mut()).is_pending());
                 let mut made = session.checkpoint_context(summary()).boxed();
                 assert!(poll!(&mut made).is_pending());
                 held.gate.open();
                 assert!(matches!(first.await, Err(Error::Interrupted)));
-                held.agent.interrupt(Some(text_content("note")))?;
+                held.agent.interrupt(Some(text_content("note")));
                 let mut second = pin!(cx.wait_for_delivery());
                 assert!(poll!(second.as_mut()).is_pending());
                 assert!(poll!(&mut made).is_pending());

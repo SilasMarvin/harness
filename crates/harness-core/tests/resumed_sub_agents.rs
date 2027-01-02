@@ -196,7 +196,7 @@ async fn what_stops_the_call_after_a_restart_stops_its_sub_agent() {
         let handle = harness.resume(id, parent(child, waits)).execute().await.unwrap();
         until(&journal, child, "resumed").await;
         let stopped = if interrupt {
-            handle.interrupt(None).unwrap();
+            handle.interrupt(None);
             handle.join().await
         } else {
             handle.cancel();

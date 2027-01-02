@@ -165,7 +165,7 @@ fn drops_an_interrupted_call(gate: Arc<Gate>, waits: bool) -> Arc<dyn Policy> {
                     assert!(futures::poll!(call.as_mut()).is_pending());
                     tokio::task::yield_now().await;
                 }
-                cx.interrupt(cx.agent_id(), None)?;
+                cx.interrupt(cx.agent_id(), None);
                 for _ in 0..5 {
                     assert!(
                         futures::poll!(call.as_mut()).is_pending(),
@@ -328,7 +328,7 @@ async fn what_the_cx_of_a_finished_agent_still_does() {
     let invoked = cx.invoke_tool(tools, "ok", serde_json::json!({})).await;
     assert!(matches!(invoked, Err(ToolError::Cancelled(_))), "{invoked:?}");
     let me = cx.agent_id();
-    for own in [cx.close_inbox(me), cx.cancel(me), cx.interrupt(me, None)] {
+    for own in [cx.close_inbox(me), cx.cancel(me), cx.interrupt(me, None).await.map(drop)] {
         assert!(matches!(own, Err(Error::Unreachable(id)) if id == me), "{own:?}");
     }
     harness.shutdown().await;

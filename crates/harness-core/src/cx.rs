@@ -46,6 +46,7 @@ use crate::harness::Harness;
 use crate::harness::LiveAgent;
 use crate::harness::RuntimeShared;
 use crate::id::AgentId;
+use crate::interrupt::Interrupting;
 use crate::lineage::Lineage;
 use crate::mailbox::Delivery;
 use crate::mailbox::DeliveryId;
@@ -329,7 +330,7 @@ impl Cx {
     /// Interrupt the work agent `to`, which may be this agent, has in progress, without ending
     /// the agent, as [`AgentHandle::interrupt`](crate::AgentHandle::interrupt) does with `note`.
     /// Fails as it does, and with [`Error::Unreachable`] when no agent is running at `to`.
-    pub fn interrupt(&self, to: AgentId, note: Option<Content>) -> Result<()> {
+    pub fn interrupt(&self, to: AgentId, note: Option<Content>) -> Interrupting {
         self.runtime().router.interrupt(to, None, note)
     }
 
@@ -341,7 +342,7 @@ impl Cx {
         to: AgentId,
         delivery: DeliveryId,
         note: Option<Content>,
-    ) -> Result<()> {
+    ) -> Interrupting {
         self.runtime().router.interrupt(to, Some(delivery), note)
     }
 

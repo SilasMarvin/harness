@@ -15,6 +15,7 @@ use crate::executor::Executor;
 use crate::foreign::Shared;
 use crate::harness::LiveAgent;
 use crate::id::AgentId;
+use crate::interrupt::Interrupting;
 use crate::mailbox::Delivery;
 use crate::mailbox::DeliveryId;
 use crate::mailbox::EndpointInbox;
@@ -189,7 +190,10 @@ impl Router {
         to: AgentId,
         delivery: Option<DeliveryId>,
         note: Option<Content>,
-    ) -> Result<()> {
-        self.agent(to)?.interrupt(delivery, note)
+    ) -> Interrupting {
+        match self.agent(to) {
+            Ok(agent) => agent.interrupt(delivery, note),
+            Err(error) => Interrupting::refused(error),
+        }
     }
 }

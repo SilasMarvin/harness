@@ -517,7 +517,7 @@ async fn carry_out(
         let interrupts = async {
             loop {
                 stalled.notified().await;
-                handle.interrupt(None).unwrap();
+                handle.interrupt(None);
             }
         };
         let ended = tokio::select! {

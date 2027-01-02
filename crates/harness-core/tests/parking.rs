@@ -181,7 +181,7 @@ async fn a_cancel_or_an_interrupt_answers_a_parked_call() {
     for interrupt in [true, false] {
         let run = parked(true).await;
         if interrupt {
-            run.handle.interrupt(None).unwrap();
+            run.handle.interrupt(None);
         } else {
             run.handle.cancel();
         }

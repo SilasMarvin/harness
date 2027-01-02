@@ -195,7 +195,7 @@ async fn a_viewer_shows_each_reply_once() {
             viewer.on(&event).await;
             received.push(event.clone());
             if viewer.draft.as_ref().is_some_and(|draft| draft.text == "sec") {
-                handle.interrupt(None).unwrap();
+                handle.interrupt(None);
             }
             if matches!(&*event, Event::AgentFinished(_)) {
                 break;

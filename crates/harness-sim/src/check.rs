@@ -51,6 +51,7 @@ use crate::world::message;
 mod call_agents;
 mod calls;
 mod errors;
+mod interrupt_answers;
 mod interrupts;
 mod messages;
 mod must_finish;
@@ -359,6 +360,7 @@ pub fn all(
     checker.refusals();
     checker.interrupts();
     checker.reported_interrupts();
+    checker.interrupt_answers();
     checker.requests();
     checker.messages();
     checker.tools();

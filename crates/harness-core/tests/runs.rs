@@ -148,9 +148,9 @@ async fn calling(session: &mut Session, number: usize) -> Result<ModelRequest> {
     Ok(request)
 }
 
-fn interrupt(session: &Session, note: Option<usize>) -> Result<()> {
+fn interrupt(session: &Session, note: Option<usize>) {
     let note = note.map(|number| text_content(format!("note {number}")));
-    session.cx().interrupt(session.cx().agent_id(), note)
+    session.cx().interrupt(session.cx().agent_id(), note);
 }
 
 /// Do `act`, the `number`th of its agent, which leaves every tool use answered.
@@ -231,13 +231,13 @@ async fn run(session: &mut Session, act: Act, number: usize) -> Result<()> {
         }
         Act::Record => session.cx().clone().record(&Mark(number)).await?,
         Act::Interrupt | Act::InterruptWithNote => {
-            interrupt(session, matches!(act, Act::InterruptWithNote).then_some(number))?;
+            interrupt(session, matches!(act, Act::InterruptWithNote).then_some(number));
             assert!(matches!(session.build_request().await, Err(Error::Interrupted)));
         }
         Act::InterruptOpenCalls => {
             let request = calling(session, number).await?;
             session.call(request).await?;
-            interrupt(session, Some(number))?;
+            interrupt(session, Some(number));
             assert!(matches!(session.dispatch(ONE).await, Err(Error::Interrupted)));
         }
     }

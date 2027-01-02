@@ -33,6 +33,8 @@ use harness_core::Event;
 use harness_core::Events;
 use harness_core::Harness;
 use harness_core::InboxReservation;
+use harness_core::Interrupt;
+use harness_core::Interrupting;
 use harness_core::Lifetime;
 use harness_core::Message;
 use harness_core::RedactedThinking;
@@ -394,6 +396,11 @@ pub enum What {
         listed: Option<bool>,
         waiting: Option<bool>,
     },
+    /// What the interrupt seen at `stop`, which was not refused, said became of the work.
+    BecameOf {
+        stop: usize,
+        result: Result<Interrupt, Error>,
+    },
     /// The operation seen at `stop` returned.
     Stopped {
         stop: usize,
@@ -740,6 +747,16 @@ pub struct World {
     state: Mutex<State>,
 }
 
+/// Whether `error`, that of an interrupt, says that it was not made, rather than how its agent
+/// ended.
+fn is_refusal(error: &Error) -> bool {
+    match error {
+        Error::Unreachable(_) => true,
+        Error::Failed(why) => why.contains("interrupt") || why.contains("never held this delivery"),
+        _ => false,
+    }
+}
+
 impl World {
     pub fn new(plan: Plan) -> Arc<Self> {
         let latest = vec![None; plan.agents.len()];
@@ -1009,7 +1026,7 @@ impl World {
     }
 
     pub fn interrupt(
-        &self,
+        self: &Arc<Self>,
         runtime: usize,
         agent: AgentId,
         note: Note,
@@ -1021,15 +1038,39 @@ impl World {
             note.clone().map(|note| Arc::new(Message::new(harness_core::Role::User, note)));
         let stop = Stopping::Interrupt(agent, message, delivery);
         let before = self.waits(runtime, agent);
-        let interrupt = || match delivery {
-            None => endpoint.interrupt(agent, note),
-            Some(delivery) => endpoint.interrupt_delivery(agent, delivery, note),
+        let mut made = None;
+        let interrupt = || {
+            let mut interrupt = match delivery {
+                None => endpoint.interrupt(agent, note),
+                Some(delivery) => endpoint.interrupt_delivery(agent, delivery, note),
+            };
+            match (&mut interrupt).now_or_never() {
+                Some(Err(refused)) if is_refusal(&refused) => return Err(refused),
+                Some(became) => made = Some(Either::Left(became)),
+                None => made = Some(Either::Right(interrupt)),
+            }
+            Ok(())
         };
         let (stop, _) = self.stop(runtime, stop, interrupt);
+        match made {
+            Some(Either::Left(result)) => {
+                self.saw(What::BecameOf { stop, result });
+            }
+            Some(Either::Right(interrupt)) => self.await_interrupt(stop, interrupt),
+            None => {}
+        }
         let after = self.waits(runtime, agent);
         let waiting = before.zip(after).map(|(before, after)| before || after);
         let listed = self.harness(runtime).map(|_| after.is_some());
         self.saw(What::Interrupted { stop, listed, waiting });
+    }
+
+    fn await_interrupt(self: &Arc<Self>, stop: usize, interrupt: Interrupting) {
+        let world = self.clone();
+        self.sim().spawn_task(async move {
+            let result = world.sim().hot_async(interrupt).await;
+            world.saw(What::BecameOf { stop, result });
+        });
     }
 
     /// Runs `f`, which does `stop`, noting when it starts and ends, and returns where it was seen
@@ -1385,6 +1426,7 @@ impl What {
             What::Interrupted { stop, waiting, .. } => {
                 format!("interrupt #{stop} found the agent waiting: {waiting:?}")
             }
+            What::BecameOf { stop, result } => format!("interrupt #{stop} became {result:?}"),
             What::Uncancelled { stop, settled, agents } => {
                 let agents: Vec<_> = agents.iter().map(name).collect();
                 let when = if *settled { "leaves" } else { "left" };

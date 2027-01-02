@@ -613,7 +613,7 @@ async fn an_interrupted_call_whose_future_panics_when_dropped_waits_for_its_sub_
             let _guard = PanicsOnDrop;
             let child = cx.spawn(lingering(), Lifetime::Call).execute().await?;
             *spawned.lock().unwrap() = Some(child.id());
-            cx.interrupt(cx.agent_id(), None)?;
+            cx.interrupt(cx.agent_id(), None);
             std::future::pending().await
         }
         .boxed()

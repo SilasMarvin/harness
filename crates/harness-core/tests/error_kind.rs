@@ -137,7 +137,9 @@ async fn a_call_that_is_stopped_says_so_and_one_that_is_lost_says_what_it_recove
         while !matches!(&*events.recv().await.unwrap(), Event::ToolCallStarted(_)) {}
         match stop {
             "cancel" => handle.cancel(),
-            "interrupt" => handle.interrupt(None).unwrap(),
+            "interrupt" => {
+                assert_eq!(handle.interrupt(None).await.unwrap(), Interrupt::Stopped);
+            }
             _ => harness.shutdown().await,
         }
         let _ = handle.join().await;

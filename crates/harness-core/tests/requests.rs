@@ -338,7 +338,7 @@ async fn an_interrupt_withdraws_the_request_of_the_tool_it_stops() {
     let asks = Agent::new(provider(steps), goes_on).tool(ask);
     let asks = harness.spawn(asks).prompt("go").execute().await.unwrap();
     gate.reached().await;
-    asks.interrupt(Some(text_content("try again"))).unwrap();
+    asks.interrupt(Some(text_content("try again")));
     while asks.snapshot().history.len() < 4 {
         tokio::task::yield_now().await;
     }

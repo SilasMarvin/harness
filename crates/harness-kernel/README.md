@@ -32,7 +32,7 @@ sends `Input::Drop`.
 | `wait_for_delivery` | sends `Receive` with `Ready` for the policy, with `Peek` for a tool |
 | `record` | sends `Record` and awaits the reply |
 | `parked` | sends `Park`, awaits the reply, awaits what it guards, sends `Unpark` and awaits the reply; if dropped in between, sends `Unpark` |
-| A handle's `send`, `close_inbox`, `cancel`, `interrupt` | sends `Deliver`, `CloseInbox`, `Stop`, `Interrupt` or `InterruptDelivery` |
+| A handle's `send`, `close_inbox`, `cancel`, `interrupt` | sends `Deliver`, `CloseInbox`, `Stop`, `Interrupt` or `InterruptDelivery`; an interrupt that is `Ignored` asks `interrupt_of` and `reporting` whose report it is to wait for |
 | `join` | waits for `Over` |
 | The policy's end | sends `Returned`, also after a panic |
 | Sub-agents | stops them on `Stopped`, `Abort`, `AbortCall` and `CloseChildren`, each with the cause given; ends a call only after its sub-agents, and answers `CloseChildren` only after all of them |

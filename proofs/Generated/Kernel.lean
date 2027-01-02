@@ -4214,7 +4214,8 @@ def kernel.stop.State.stopped
         kernel.write.State.over { self3 with resume := o1 } false out6
 
 /-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::can_be_interrupted]:
-    Source: 'crates/harness-kernel/src/kernel/stop.rs' -/
+    Source: 'crates/harness-kernel/src/kernel/stop.rs'
+    Visibility: public -/
 def kernel.stop.State.can_be_interrupted
   (self : kernel.State) : Result Bool := do
   let b := core.option.Option.is_none self.stop
@@ -4344,6 +4345,136 @@ def kernel.stop.State.interrupt_delivery
     let r1 ← kernel.invalid rule
     let out1 ← kernel.tell out op r1
     ok (self, out1)
+
+/-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::mark_of]: loop body 0:
+    Source: 'crates/harness-kernel/src/kernel/stop.rs' -/
+@[rust_loop_body]
+def kernel.stop.State.mark_of_loop.body
+  (delivery : Std.U64) (iter : core.slice.iter.Iter kernel.Mark) :
+  Result (ControlFlow (core.slice.iter.Iter kernel.Mark) (Option Std.U64))
+  := do
+  let (o, iter1) ← core.slice.iter.IteratorSliceIter.next iter
+  match o with
+  | none => ok (done none)
+  | some mark =>
+    if mark.delivery = delivery
+    then ok (done (some mark.interrupt.op))
+    else ok (cont iter1)
+
+/-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::mark_of]: loop 0:
+    Source: 'crates/harness-kernel/src/kernel/stop.rs' -/
+@[rust_loop]
+def kernel.stop.State.mark_of_loop
+  (iter : core.slice.iter.Iter kernel.Mark) (delivery : Std.U64) :
+  Result (Option Std.U64)
+  := do
+  loop
+    (fun iter1 => kernel.stop.State.mark_of_loop.body delivery iter1)
+    iter
+
+/-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::mark_of]:
+    Source: 'crates/harness-kernel/src/kernel/stop.rs' -/
+def kernel.stop.State.mark_of
+  (self : kernel.State) (delivery : Std.U64) : Result (Option Std.U64) := do
+  let s := alloc.vec.Vec.deref self.marks
+  let iter ← core.slice.Slice.iter s
+  kernel.stop.State.mark_of_loop iter delivery
+
+/-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::interrupt_of]: loop body 0:
+    Source: 'crates/harness-kernel/src/kernel/stop.rs'
+    Visibility: public -/
+@[rust_loop_body]
+def kernel.stop.State.interrupt_of_loop0.body
+  (iter : core.slice.iter.Iter Std.U64) (latest : Option Std.U64) :
+  Result (ControlFlow ((core.slice.iter.Iter Std.U64) × (Option Std.U64))
+    (Option Std.U64))
+  := do
+  let (o, iter1) ← core.slice.iter.IteratorSliceIter.next iter
+  match o with
+  | none => ok (done latest)
+  | some _ => ok (cont (iter1, o))
+
+/-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::interrupt_of]: loop 0:
+    Source: 'crates/harness-kernel/src/kernel/stop.rs'
+    Visibility: public -/
+@[rust_loop]
+def kernel.stop.State.interrupt_of_loop0
+  (iter : core.slice.iter.Iter Std.U64) (latest : Option Std.U64) :
+  Result (Option Std.U64)
+  := do
+  loop
+    (fun (iter1, latest1) => kernel.stop.State.interrupt_of_loop0.body iter1
+      latest1)
+    (iter, latest)
+
+/-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::interrupt_of]: loop body 1:
+    Source: 'crates/harness-kernel/src/kernel/stop.rs'
+    Visibility: public -/
+@[rust_loop_body]
+def kernel.stop.State.interrupt_of_loop1.body
+  (iter : core.slice.iter.Iter Std.U64) (latest : Option Std.U64) :
+  Result (ControlFlow ((core.slice.iter.Iter Std.U64) × (Option Std.U64))
+    (Option Std.U64))
+  := do
+  let (o, iter1) ← core.slice.iter.IteratorSliceIter.next iter
+  match o with
+  | none => ok (done latest)
+  | some _ => ok (cont (iter1, o))
+
+/-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::interrupt_of]: loop 1:
+    Source: 'crates/harness-kernel/src/kernel/stop.rs'
+    Visibility: public -/
+@[rust_loop]
+def kernel.stop.State.interrupt_of_loop1
+  (iter : core.slice.iter.Iter Std.U64) (latest : Option Std.U64) :
+  Result (Option Std.U64)
+  := do
+  loop
+    (fun (iter1, latest1) => kernel.stop.State.interrupt_of_loop1.body iter1
+      latest1)
+    (iter, latest)
+
+/-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::interrupt_of]:
+    Source: 'crates/harness-kernel/src/kernel/stop.rs'
+    Visibility: public -/
+def kernel.stop.State.interrupt_of
+  (self : kernel.State) (delivery : Option Std.U64) :
+  Result (Option Std.U64)
+  := do
+  match delivery with
+  | none =>
+    match self.interrupt with
+    | none =>
+      let s := alloc.vec.Vec.deref self.untold
+      let iter ← core.slice.Slice.iter s
+      kernel.stop.State.interrupt_of_loop0 iter none
+    | some interrupt => ok (some interrupt.op)
+  | some delivery1 =>
+    if delivery1 <= self.served
+    then ok none
+    else
+      if delivery1 > self.taken
+      then kernel.stop.State.mark_of self delivery1
+      else
+        match self.interrupt with
+        | none =>
+          let s := alloc.vec.Vec.deref self.untold
+          let iter ← core.slice.Slice.iter s
+          kernel.stop.State.interrupt_of_loop1 iter none
+        | some interrupt => ok (some interrupt.op)
+
+/-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::reporting]:
+    Source: 'crates/harness-kernel/src/kernel/stop.rs'
+    Visibility: public -/
+def kernel.stop.State.reporting
+  (self : kernel.State) : Result (Option Std.U64) := do
+  match self.op with
+  | kernel.Op.None => ok none
+  | kernel.Op.Context _ _ => ok none
+  | kernel.Op.Call _ _ => ok none
+  | kernel.Op.Dispatch _ _ => ok none
+  | kernel.Op.Writing _ => ok none
+  | kernel.Op.Reporting interrupt => ok (some interrupt)
 
 /-- [harness_kernel::kernel::stop::{harness_kernel::kernel::State}::is_to_be_told]: loop body 0:
     Source: 'crates/harness-kernel/src/kernel/stop.rs' -/

@@ -214,7 +214,7 @@ async fn an_interrupted_call_records_what_it_had_used() {
         let streamed =
             async { while !matches!(&*events.recv().await.unwrap(), Event::TextDelta(_)) {} };
         tokio::select! { () = streamed => {}, () = replied.notified() => {} }
-        handle.interrupt(None).unwrap();
+        handle.interrupt(None);
         assert_eq!(told(&journal, &handle).await, [expected]);
         harness.shutdown().await;
     }
